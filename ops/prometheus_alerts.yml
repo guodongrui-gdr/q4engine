@@ -1,0 +1,474 @@
+# Q4Engine (q4_serve) Production Prometheus Alert Rules
+# Metric names match native/engine/core/server.cpp, native/engine/apps/serve.cpp,
+# and native/engine/core/app_backend.hpp verbatim.
+# GPU hardware rules expect NVIDIA DCGM Exporter (DCGM_FI_DEV_*).
+
+groups:
+  - name: q4engine_availability_and_errors
+    interval: 15s
+    rules:
+      - alert: Q4ServeDown
+        expr: up{job="q4-serve"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve target {{ $labels.instance }} is down"
+          description: "Prometheus failed to scrape /metrics on {{ $labels.instance }} for 30s."
+
+      - alert: Q4ServeUnexpectedRestart
+        expr: resets(q4engine_uptime_seconds[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve restarted on {{ $labels.instance }}"
+          description: "q4engine_uptime_seconds reset {{ $value }} time(s) in the last 15m."
+
+      - alert: Q4ServeDryRunEnabled
+        expr: q4engine_dry_run == 1
+        for: 1m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve running in CPU dry-run mode on {{ $labels.instance }}"
+          description: "q4engine_dry_run is 1; verify this is intentional and not a misconfigured production unit."
+
+      - alert: Q4ServeHighErrorRate
+        expr: |
+          (
+            rate(q4engine_requests_error_total[5m])
+            / clamp_min(rate(q4engine_requests_total[5m]), 0.001)
+          ) > 0.05
+          and rate(q4engine_requests_total[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve HTTP error rate > 5% on {{ $labels.instance }}"
+          description: "HTTP error ratio is {{ $value | humanizePercentage }} over the last 5m."
+
+      - alert: Q4ServeElevatedErrorRate
+        expr: |
+          (
+            rate(q4engine_requests_error_total[5m])
+            / clamp_min(rate(q4engine_requests_total[5m]), 0.001)
+          ) > 0.01
+          and rate(q4engine_requests_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve HTTP error rate > 1% on {{ $labels.instance }}"
+          description: "HTTP error ratio is {{ $value | humanizePercentage }} over the last 5m."
+
+      - alert: Q4ServeBackpressure503Burst
+        expr: rate(q4engine_requests_rejected_503_total[2m]) > 0.1
+        for: 1m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve HTTP 503 backpressure burst on {{ $labels.instance }}"
+          description: "Rejecting {{ $value | printf \"%.2f\" }} req/s with HTTP 503 over the last 2m."
+
+      - alert: Q4ServeBackpressure503Critical
+        expr: rate(q4engine_requests_rejected_503_total[2m]) > 1.0
+        for: 1m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve sustained HTTP 503 rejection storm on {{ $labels.instance }}"
+          description: "Rejecting {{ $value | printf \"%.2f\" }} req/s with HTTP 503; check connection pool and readiness."
+
+      - alert: Q4ServeHighCancelRate
+        expr: |
+          (
+            rate(q4engine_requests_cancelled_total[5m])
+            / clamp_min(rate(q4engine_requests_total[5m]), 0.001)
+          ) > 0.15
+          and rate(q4engine_requests_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve client cancellation rate > 15% on {{ $labels.instance }}"
+          description: "{{ $value | humanizePercentage }} of requests were cancelled over 5m; check upstream client timeouts."
+
+      - alert: Q4ServeStuckActiveRequests
+        expr: |
+          q4engine_scheduler_active_requests > 0
+          and rate(q4engine_backend_decode_tokens_total[2m]) == 0
+          and rate(q4engine_backend_prefill_tokens_total[2m]) == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve has active requests with zero token progress on {{ $labels.instance }}"
+          description: "Scheduler reports {{ $value }} active request(s) with 0 prefill and 0 decode tokens/s for 2m."
+
+  - name: q4engine_latency_slo
+    interval: 15s
+    rules:
+      - alert: Q4ServeTTFTSloWarning
+        expr: |
+          (
+            rate(q4engine_ttft_seconds_sum[5m])
+            / clamp_min(rate(q4engine_ttft_seconds_count[5m]), 0.001)
+          ) > 2.0
+          and rate(q4engine_ttft_seconds_count[5m]) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+          service: q4-serve
+          slo: ttft
+        annotations:
+          summary: "q4_serve mean TTFT > 2.0s over 5m on {{ $labels.instance }}"
+          description: "Windowed mean TTFT is {{ $value | printf \"%.3f\" }}s (warning SLO: 2.0s)."
+
+      - alert: Q4ServeTTFTSloCritical
+        expr: |
+          (
+            rate(q4engine_ttft_seconds_sum[5m])
+            / clamp_min(rate(q4engine_ttft_seconds_count[5m]), 0.001)
+          ) > 5.0
+          and rate(q4engine_ttft_seconds_count[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          service: q4-serve
+          slo: ttft
+        annotations:
+          summary: "q4_serve mean TTFT > 5.0s over 5m on {{ $labels.instance }}"
+          description: "Windowed mean TTFT is {{ $value | printf \"%.3f\" }}s (critical SLO: 5.0s)."
+
+      - alert: Q4ServeTPOTSloWarning
+        expr: |
+          (
+            rate(q4engine_tpot_seconds_sum[5m])
+            / clamp_min(rate(q4engine_tpot_seconds_count[5m]), 0.001)
+          ) > 0.050
+          and rate(q4engine_tpot_seconds_count[5m]) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+          service: q4-serve
+          slo: tpot
+        annotations:
+          summary: "q4_serve mean TPOT > 50 ms/tok (< 20 tok/s) on {{ $labels.instance }}"
+          description: "Windowed mean TPOT is {{ $value | printf \"%.4f\" }}s/tok (warning SLO: 0.050s/tok)."
+
+      - alert: Q4ServeTPOTSloCritical
+        expr: |
+          (
+            rate(q4engine_tpot_seconds_sum[5m])
+            / clamp_min(rate(q4engine_tpot_seconds_count[5m]), 0.001)
+          ) > 0.100
+          and rate(q4engine_tpot_seconds_count[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          service: q4-serve
+          slo: tpot
+        annotations:
+          summary: "q4_serve mean TPOT > 100 ms/tok (< 10 tok/s) on {{ $labels.instance }}"
+          description: "Windowed mean TPOT is {{ $value | printf \"%.4f\" }}s/tok (critical SLO: 0.100s/tok)."
+
+      - alert: Q4ServeMtpAcceptRateLow
+        expr: |
+          q4engine_mtp_accept_rate < 0.25
+          and (
+            rate(q4engine_mtp_accepted_tokens_total[10m])
+            + rate(q4engine_mtp_rejected_tokens_total[10m])
+          ) > 1
+        for: 10m
+        labels:
+          severity: info
+          service: q4-serve
+        annotations:
+          summary: "q4_serve MTP accept rate < 25% on {{ $labels.instance }}"
+          description: "Cumulative MTP accept rate dropped to {{ $value | humanizePercentage }}."
+
+  - name: q4engine_capacity_saturation
+    interval: 15s
+    rules:
+      - alert: Q4ServeKvPoolNearFull
+        expr: |
+          (
+            q4engine_kv_pages_used
+            / clamp_min(q4engine_kv_pages_total, 1)
+          ) > 0.90
+        for: 3m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve KV page pool utilization > 90% on {{ $labels.instance }}"
+          description: "KV pool usage is {{ $value | humanizePercentage }}. Note: idle cached tails are LRU-evictable; check queue backlog."
+
+      - alert: Q4ServeKvPoolExhausted
+        expr: |
+          (
+            q4engine_kv_pages_used
+            / clamp_min(q4engine_kv_pages_total, 1)
+          ) > 0.98
+          and q4engine_scheduler_waiting_requests > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve KV page pool exhausted (> 98%) with waiting requests on {{ $labels.instance }}"
+          description: "KV pool utilization is {{ $value | humanizePercentage }} while requests are queued in scheduler."
+
+      - alert: Q4ServeResidentStatesNearFull
+        expr: |
+          (
+            q4engine_resident_states_used
+            / clamp_min(q4engine_resident_states_total, 1)
+          ) > 0.90
+        for: 3m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve resident state slot pool > 90% on {{ $labels.instance }}"
+          description: "Resident GDN/Conv/PLE state slot usage is {{ $value | humanizePercentage }}."
+
+      - alert: Q4ServeResidentStatesExhausted
+        expr: |
+          (
+            q4engine_resident_states_used
+            / clamp_min(q4engine_resident_states_total, 1)
+          ) > 0.98
+          and q4engine_scheduler_waiting_requests > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve resident state slots exhausted (> 98%) with waiting requests on {{ $labels.instance }}"
+          description: "Resident state pool usage is {{ $value | humanizePercentage }} while requests are queued."
+
+      - alert: Q4ServeConnectionPoolNearFull
+        expr: |
+          (
+            q4engine_connections_active
+            / clamp_min(q4engine_connections_max, 1)
+          ) > 0.85
+        for: 1m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve TCP connection pool > 85% on {{ $labels.instance }}"
+          description: "Active connections reached {{ $value | humanizePercentage }} of configured --max-connections."
+
+      - alert: Q4ServeQueueBacklog
+        expr: q4engine_scheduler_waiting_requests > 16
+        for: 2m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve scheduler waiting queue > 16 on {{ $labels.instance }}"
+          description: "{{ $value }} requests waiting in scheduler queue for 2m."
+
+  - name: q4engine_session_cache_and_scheduler
+    interval: 15s
+    rules:
+      - alert: Q4ServeSchedulerBackpressureWarning
+        expr: rate(q4engine_scheduler_rejected_backpressure_total[2m]) > 0.1
+        for: 1m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve scheduler backpressure rejections on {{ $labels.instance }}"
+          description: "Scheduler rejected {{ $value | printf \"%.2f\" }} req/s due to queue cap over the last 2m."
+
+      - alert: Q4ServeSchedulerBackpressureCritical
+        expr: rate(q4engine_scheduler_rejected_backpressure_total[2m]) > 1.0
+        for: 1m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve sustained scheduler backpressure rejections on {{ $labels.instance }}"
+          description: "Scheduler rejected {{ $value | printf \"%.2f\" }} req/s due to queue cap over the last 2m; scale capacity or shed upstream load."
+
+      - alert: Q4ServeSchedulerDeadlineAgingSpike
+        expr: rate(q4engine_scheduler_deadline_aging_promotions_total[5m]) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve anti-starvation deadline aging spike on {{ $labels.instance }}"
+          description: "Scheduler performed {{ $value | printf \"%.2f\" }} deadline aging promotion(s)/s over 5m; check long prefill/decode queue interference."
+
+      - alert: Q4ServePrefixCacheEvictionNoHits
+        expr: |
+          rate(q4engine_session_prefix_evictions_total[5m]) > 5.0
+          and rate(q4engine_session_prefix_hits_total[5m]) < 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve prefix cache eviction churn without hits on {{ $labels.instance }}"
+          description: "Evicting {{ $value | printf \"%.1f\" }} prefix-cached KV page(s)/s with < 0.05 prefix hit(s)/s over 5m."
+
+      - alert: Q4ServePrefixCacheTokenReuseLow
+        expr: |
+          (
+            rate(q4engine_session_prefix_tokens_matched_total[10m])
+            / clamp_min(rate(q4engine_prompt_tokens_total[10m]), 1)
+          ) < 0.10
+          and rate(q4engine_session_prefix_evictions_total[10m]) > 1.0
+          and rate(q4engine_prompt_tokens_total[10m]) > 100
+        for: 10m
+        labels:
+          severity: info
+          service: q4-serve
+        annotations:
+          summary: "q4_serve prefix cache matched token ratio < 10% under eviction on {{ $labels.instance }}"
+          description: "Prefix cache matched only {{ $value | humanizePercentage }} of prompt tokens while evicting cached KV pages; evaluate KV sizing or --ple-on-cpu."
+
+      - alert: Q4ServeIdleStateEvictionSpike
+        expr: rate(q4engine_session_idle_state_evictions_total[5m]) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve idle resident state eviction spike on {{ $labels.instance }}"
+          description: "Evicting {{ $value | printf \"%.2f\" }} idle resident GDN/Conv/PLE state slot(s)/s over 5m; consider raising --max-resident-states."
+
+      - alert: Q4ServeIdlePageEvictionSpike
+        expr: rate(q4engine_session_idle_page_evictions_total[5m]) > 10.0
+        for: 5m
+        labels:
+          severity: info
+          service: q4-serve
+        annotations:
+          summary: "q4_serve idle KV page eviction spike on {{ $labels.instance }}"
+          description: "Reclaiming {{ $value | printf \"%.1f\" }} idle KV page(s)/s over 5m; verify KV pool headroom if tail reuse drops."
+
+  - name: q4engine_kv_tier
+    interval: 15s
+    rules:
+      - alert: Q4ServeKvTierL4CircuitOpen
+        expr: q4engine_kv_tier_l4_circuit_open == 1
+        for: 30s
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve L4 remote KV tier circuit breaker open on {{ $labels.instance }}"
+          description: "L4 remote LAN SSD KV cache circuit breaker is open; serving continues without L4 hits."
+
+      - alert: Q4ServeKvTierPromoteCrcErrors
+        expr: increase(q4engine_kv_tier_promote_crc_errors_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "q4_serve KV tier promotion CRC/envelope errors on {{ $labels.instance }}"
+          description: "Detected {{ $value }} CRC/envelope verification failure(s) while promoting tiered KV/State entries in 5m."
+
+      - alert: Q4ServeKvTierL4IoErrors
+        expr: rate(q4engine_kv_tier_l4_io_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve L4 remote KV tier I/O errors on {{ $labels.instance }}"
+          description: "L4 remote KV tier experienced {{ $value | printf \"%.3f\" }} I/O error(s)/s over 5m."
+
+      - alert: Q4ServeKvTierWriteThroughDropped
+        expr: rate(q4engine_kv_tier_write_through_dropped_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "q4_serve async L2/L4 KV write-through drops on {{ $labels.instance }}"
+          description: "Async KV tier write-through is dropping {{ $value | printf \"%.2f\" }} op(s)/s over 5m; check L2 staging capacity or L4 latency."
+
+  - name: q4engine_gpu_hardware
+    interval: 15s
+    rules:
+      - alert: Q4ServeGpuTempWarning
+        expr: DCGM_FI_DEV_GPU_TEMP > 85
+        for: 2m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "GPU temperature > 85C on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} temperature is {{ $value }}C; check cooling and fan profile."
+
+      - alert: Q4ServeGpuTempCritical
+        expr: DCGM_FI_DEV_GPU_TEMP > 90
+        for: 1m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "GPU temperature > 90C on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} temperature reached {{ $value }}C; thermal throttling or shutdown imminent."
+
+      - alert: Q4ServeGpuEccUncorrected
+        expr: increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "Uncorrected double-bit GPU ECC error on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} reported {{ $value }} uncorrected volatile DBE(s) in 5m; drain node immediately."
+
+      - alert: Q4ServeGpuXidError
+        expr: increase(DCGM_FI_DEV_XID_ERRORS[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: q4-serve
+        annotations:
+          summary: "NVIDIA GPU Xid error detected on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} logged Xid error(s) in the last 5m; inspect dmesg and journalctl."
+
+      - alert: Q4ServeGpuVramNearFull
+        expr: |
+          (
+            DCGM_FI_DEV_FB_USED
+            / clamp_min(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE, 1)
+          ) > 0.95
+        for: 2m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "GPU VRAM utilization > 95% on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} framebuffer usage is {{ $value | humanizePercentage }}."
+
+      - alert: Q4ServeGpuClockThrottling
+        expr: DCGM_FI_DEV_CLOCK_THROTTLE_REASONS > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: q4-serve
+        annotations:
+          summary: "GPU clock throttling active on {{ $labels.instance }}"
+          description: "GPU {{ $labels.gpu }} throttle bitmask={{ $value }} for 5m; check thermal/power caps."

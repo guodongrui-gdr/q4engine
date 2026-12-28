@@ -1,0 +1,36 @@
+# Exclude hidden workspace metadata and local configuration.
+.*
+
+# Build outputs & compiler artifacts
+build*
+compile_commands.json
+*.o
+*.obj
+*.so
+*.so.*
+*.a
+*.d
+*.pch
+
+# Local benchmark artifacts, logs & secrets
+.local
+*.log
+.env
+.env.*
+
+# Python caches & virtual environments
+__pycache__
+**/__pycache__
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.pyc
+*.pyo
+.venv
+venv
+
+# Editor & OS clutter
+*.swp
+*.swo
+*~
+.DS_Store

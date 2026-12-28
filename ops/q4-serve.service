@@ -1,0 +1,167 @@
+[Unit]
+Description=Q4Engine Native SM120 Inference Server (Qwen4-35B-A3B-FP8)
+Documentation=file:///srv/q4engine/docs/PRODUCTION_RUNBOOK.md
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=q4serve
+Group=q4serve
+SupplementaryGroups=video render
+WorkingDirectory=/srv/q4engine
+
+# Safe production defaults (override in /etc/default/q4-serve; configure Q4_PORT and Q4_MODEL_DIR there)
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=RAYON_NUM_THREADS=2
+Environment=MALLOC_MMAP_THRESHOLD_=16777216
+# Set CUDA_VISIBLE_DEVICES in the environment file to select a device.
+Environment=Q4_HOST=127.0.0.1
+Environment=Q4_PORT=30099
+# Set Q4_MODEL_DIR in /etc/default/q4-serve and align ReadOnlyPaths= via a systemd drop-in.
+Environment=Q4_MODEL_DIR=/path/to/model
+# Optional explicit weight index (q4_serve loads *.safetensors directly from Q4_MODEL_DIR when omitted):
+# Environment=Q4_WEIGHTS_INDEX=/etc/q4engine/weights.tsv
+Environment=Q4_MODEL_ID=Qwen4-35B-A3B-FP8
+Environment=Q4_MTP_DEPTH=3
+Environment=Q4_MAX_BATCH_SIZE=32
+Environment=Q4_GPU_MEMORY_UTILIZATION=0.92
+# Optional explicit KV page cap (uncomment only if capping auto-sizing below Q4_GPU_MEMORY_UTILIZATION):
+# Environment=Q4_MAX_KV_PAGES=2048
+Environment=Q4_MAX_PREFILL_CHUNK=4096
+Environment=Q4_DECODE_GRACE_STEPS=2
+Environment=Q4_MAX_PREFILL_CHUNK_WITH_DECODE=1024
+Environment=Q4_DECODE_STEPS_PER_PREFILL=2
+Environment=Q4_SHORT_PREFILL_FAST_TOKENS=512
+Environment=Q4_KV_ADMISSION_WATERMARK=0.90
+Environment=Q4_PREFIX_COALESCE_MIN_TOKENS=4096
+Environment=Q4_MAX_RESIDENT_STATES=64
+Environment=Q4_SCRATCH_BYTES=536870912
+Environment=Q4_MAX_CONNECTIONS=128
+Environment=Q4_MAX_BODY_BYTES=16777216
+Environment=Q4_READ_TIMEOUT_MS=30000
+Environment=Q4_WRITE_TIMEOUT_MS=30000
+Environment=Q4_SHUTDOWN_TIMEOUT_MS=15000
+Environment=Q4_LOG_FORMAT=json
+# Security setup (recommended when exposing beyond loopback / behind a reverse proxy):
+# Prefer setting Q4_API_KEY in /etc/default/q4-serve (chmod 0640, root:q4serve;
+# or chmod 0600, root:root since systemd reads EnvironmentFile as root) so the token
+# is not visible in process argv via ps/procfs. Alternatively pass --api-key ${Q4_API_KEY} in ExecStart.
+# Environment=Q4_API_KEY=replace-with-strong-random-token
+# CORS tightening: default is '*' wildcard; restrict to explicit origin(s) or empty string "" to disable ACAO.
+# Environment=Q4_CORS_ORIGIN=https://your-app.example
+EnvironmentFile=-/etc/default/q4-serve
+
+# Pre-flight validation before allocating GPU VRAM
+ExecStartPre=/usr/bin/test -x /srv/q4engine/build/q4_serve
+ExecStartPre=/bin/sh -c 'test -r "$1/tokenizer.json" || test -r "$1/tokenizer-compat/tokenizer.json"' _ ${Q4_MODEL_DIR}
+
+# For multi-700K long-context deployments, add --ple-on-cpu to ExecStart below
+# to keep the 19 GiB PLE table in Host RAM and maximize GPU KV cache capacity.
+# To cap auto-sized KV pages, also add --max-kv-pages ${Q4_MAX_KV_PAGES} below.
+# Optional architecture / DFlash2 / KV-tier flags supported by q4_serve:
+#   --index ${Q4_WEIGHTS_INDEX}   Optional explicit weight index (omit to auto-scan *.safetensors)
+#   --arch <name>                 Override auto-detected architecture (e.g. qwen4, muse_glimmer)
+#   --dflash-model <dir>          DFlash2 drafter directory (mutually exclusive with --mtp-depth > 0)
+#   --dflash-block-size <2..16>   DFlash2 speculative block size (default: 8; 16 for Muse)
+#   --l2-kv-cache-gb <float>      L2 Host RAM KV/State tier GiB in [0.0, 1024.0] (or Q4_L2_KV_CACHE_GB)
+#   --l2-staging-mb <16..4096>    L2 staging buffer MiB (default: 256)
+#   --l2-write-through / --no-l2-write-through   (toggle background backup to host RAM cache)
+#   --l4-kv-endpoint <host:port>  Optional L4 remote LAN SSD node endpoint
+#   --l4-bandwidth-mbps <float>   L4 LAN bandwidth MB/s (default: 100.0)
+#   --kv-cache-dtype <bf16|nvfp4> Global KV cache dtype for Muse Glimmer (default: bf16)
+# Security setup template (do not place # comments inside backslash-continued ExecStart):
+#   --api-key ${Q4_API_KEY} \          # prefer Q4_API_KEY env var in /etc/default/q4-serve (0600)
+#   --cors-origin "${Q4_CORS_ORIGIN}" \ # tighten from default '*' (or "" to disable ACAO)
+ExecStart=/srv/q4engine/build/q4_serve \
+  --host ${Q4_HOST} \
+  --port ${Q4_PORT} \
+  --model ${Q4_MODEL_DIR} \
+  --model-id ${Q4_MODEL_ID} \
+  --mtp-depth ${Q4_MTP_DEPTH} \
+  --max-batch-size ${Q4_MAX_BATCH_SIZE} \
+  --gpu-memory-utilization ${Q4_GPU_MEMORY_UTILIZATION} \
+  --enable-mixed-batch \
+  --max-prefill-chunk ${Q4_MAX_PREFILL_CHUNK} \
+  --decode-grace-steps ${Q4_DECODE_GRACE_STEPS} \
+  --prewarm-graphs \
+  --max-prefill-chunk-with-decode ${Q4_MAX_PREFILL_CHUNK_WITH_DECODE} \
+  --decode-steps-per-prefill ${Q4_DECODE_STEPS_PER_PREFILL} \
+  --short-prefill-fast-tokens ${Q4_SHORT_PREFILL_FAST_TOKENS} \
+  --kv-admission-watermark ${Q4_KV_ADMISSION_WATERMARK} \
+  --prefix-coalesce-min-tokens ${Q4_PREFIX_COALESCE_MIN_TOKENS} \
+  --max-resident-states ${Q4_MAX_RESIDENT_STATES} \
+  --scratch-bytes ${Q4_SCRATCH_BYTES} \
+  --max-connections ${Q4_MAX_CONNECTIONS} \
+  --max-body-bytes ${Q4_MAX_BODY_BYTES} \
+  --read-timeout-ms ${Q4_READ_TIMEOUT_MS} \
+  --write-timeout-ms ${Q4_WRITE_TIMEOUT_MS} \
+  --shutdown-timeout-ms ${Q4_SHUTDOWN_TIMEOUT_MS} \
+  --log-format ${Q4_LOG_FORMAT}
+
+# Graceful SIGTERM drain: /ready flips immediately to 503 + Retry-After,
+# active streams drain up to Q4_SHUTDOWN_TIMEOUT_MS (15s), TimeoutStopSec gives 30s headroom.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStartSec=180
+TimeoutStopSec=30
+SendSIGKILL=yes
+
+# Gradually increase wait time on repeated restarts (paired with [Unit] StartLimitBurst=5 / StartLimitIntervalSec=300)
+Restart=on-failure
+RestartSec=5
+
+# Resource limits & out-of-memory protection (host PLE table uses ~20.5 GB RAM)
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+LimitNPROC=4096
+OOMScoreAdjust=-500
+
+# Structured JSON journal logging (without prompt leakage).
+# Retention/rotation guidance (/etc/systemd/journald.conf.d/q4-serve.conf):
+#   [Journal]
+#   SystemMaxUse=2G
+#   MaxFileSec=1day
+#   MaxRetentionSec=14day
+#   RateLimitIntervalSec=30s
+#   RateLimitBurst=10000
+# Inspect JSONL logs with: journalctl -u q4-serve -o cat --since "1 hour ago"
+# Reload journald limits: sudo systemctl restart systemd-journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=q4-serve
+
+# Security restrictions compatible with NVIDIA CUDA device access (/dev/nvidia*)
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+DeviceAllow=/dev/nvidia* rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-caps/* rw
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+# Keep ReadOnlyPaths aligned with Q4_MODEL_DIR when you set it in /etc/default/q4-serve
+# (e.g. via a systemd drop-in: `systemctl edit q4-serve.service`, setting ReadOnlyPaths=/your/model/dir).
+ReadOnlyPaths=/path/to/model
+
+[Install]
+WantedBy=multi-user.target

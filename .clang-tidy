@@ -1,0 +1,22 @@
+Checks: >
+  -*,
+  bugprone-*,
+  concurrency-*,
+  performance-*,
+  modernize-use-override,
+  modernize-use-nullptr,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -bugprone-reserved-identifier,
+  -modernize-use-trailing-return-type,
+  -performance-no-int-to-ptr
+WarningsAsErrors: ''
+HeaderFilterRegex: '^native/'
+FormatStyle: file
+CheckOptions:
+  - key: performance-for-range-copy.WarnOnAllAutoCopies
+    value: 'false'
+  - key: performance-unnecessary-value-param.AllowedTypes
+    value: 'std::string_view;std::span'

@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a bug, crash, numerical mismatch, or unexpected behavior in Q4Engine.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please fill in the fields below so we can reproduce and investigate it quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clearly describe what happened and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Hardware, toolchain, and OS details.
+      placeholder: |
+        - OS / Kernel: Ubuntu 24.04 (Linux x86_64)
+        - GPU: NVIDIA RTX PRO 6000 Blackwell (SM120) / CPU-only
+        - NVIDIA Driver: e.g. 570.xx
+        - CUDA Toolkit: e.g. 12.8 / 13.0 (or N/A)
+        - Compiler / CMake: e.g. g++ 13.x / CMake 3.28
+        - Python (if applicable): e.g. 3.12
+        - Q4Engine commit / version: e.g. 0.1.0 (<commit>)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model / Component
+      description: Which model plugin or component is affected?
+      options:
+        - Qwen4-35B-A3B-FP8
+        - Muse-Glimmer-1.5-30B-NVFP4 (+ DFlash2-16)
+        - Hy4.1-flash-INT4 (+ Engram / DFly2.1)
+        - q4_serve / HTTP / SSE
+        - Python SDK (q4engine_client)
+        - Build / CMake / Scripts / CI
+        - Other (specify in description)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact build flags, CLI command, API request, or minimal script to reproduce the issue.
+      placeholder: |
+        1. Configure & build: ...
+        2. Run command: ...
+        3. Observe: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Output
+      description: Paste relevant terminal output, error messages, or stack traces (please redact any API keys or secrets).
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I have redacted any API keys, tokens, or sensitive prompts/data from logs.
+          required: true
+        - label: I searched existing issues to confirm this is not a duplicate.
+          required: false

@@ -1,0 +1,346 @@
+# Q4Engine (q4_serve) Production Reference Stack: GPU Inference + Prometheus + Grafana
+# Default host port is 30099 (override via Q4_PORT).
+# Optional GPU hardware exporter: `docker compose -f ops/docker-compose.prod.yml --profile gpu-metrics up -d`
+
+name: q4engine-prod
+
+services:
+  q4-serve:
+    # Build the server locally. Q4_IMAGE selects a local tag.
+    image: ${Q4_IMAGE:-q4engine-local:0.1.0}
+    pull_policy: never
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile
+      args:
+        CUDA_DEVEL_IMAGE: ${Q4_CUDA_DEVEL_IMAGE:-nvidia/cuda:13.0.0-devel-ubuntu24.04}
+        CUDA_RUNTIME_IMAGE: ${Q4_CUDA_RUNTIME_IMAGE:-nvidia/cuda:13.0.0-runtime-ubuntu24.04}
+        CMAKE_BUILD_JOBS: ${Q4_CMAKE_BUILD_JOBS:-4}
+    container_name: q4-serve
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # Do not set ipc: host (single-GPU server does not need host IPC namespace).
+    shm_size: "16gb"
+    pids_limit: ${Q4_PIDS_LIMIT:-4096}
+    mem_limit: "${Q4_MEM_LIMIT:-64g}"
+    cap_drop:
+      - ALL
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      RAYON_NUM_THREADS: "2"
+      MALLOC_MMAP_THRESHOLD_: "16777216"
+      # The reservation below exposes only the device selected by Q4_GPU_ID.
+      Q4_GPU_MEMORY_UTILIZATION: "${Q4_GPU_MEMORY_UTILIZATION:-0.92}"
+      # Note: q4_serve configures log format via CLI --log-format (not a Q4_LOG_FORMAT env var).
+      # Security setup: set a strong random token in .env (chmod 0600) or via Docker secrets.
+      # Prefer Q4_API_KEY env var over --api-key argv so the token is not exposed via ps/procfs.
+      Q4_API_KEY: "${Q4_API_KEY:-}"
+      Q4_KV_MODEL_REVISION: "${Q4_KV_MODEL_REVISION:-}"
+      # CORS tightening: default is '*' wildcard; set explicit origin(s) or "" to disable ACAO.
+      # Q4_CORS_ORIGIN: "${Q4_CORS_ORIGIN:-https://your-app.example}"
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "30099"
+      - --model
+      - /models
+      # Optional explicit weight index (q4_serve loads *.safetensors directly from --model when omitted):
+      # - --index
+      # - /etc/q4engine/weights.tsv
+      - --model-id
+      - "${Q4_MODEL_ID:-Qwen4-35B-A3B-FP8}"
+      - --mtp-depth
+      - "${Q4_MTP_DEPTH:-3}"
+      - --max-batch-size
+      - "${Q4_MAX_BATCH_SIZE:-32}"
+      - --gpu-memory-utilization
+      - "${Q4_GPU_MEMORY_UTILIZATION:-0.92}"
+      - --enable-mixed-batch
+      - --max-prefill-chunk
+      - "${Q4_MAX_PREFILL_CHUNK:-4096}"
+      - --decode-grace-steps
+      - "${Q4_DECODE_GRACE_STEPS:-2}"
+      - --prewarm-graphs
+      # Optional Bearer API key CLI template (prefer Q4_API_KEY env var above for argv hygiene):
+      # - --api-key
+      # - "${Q4_API_KEY}"
+      # Optional CORS tightening (default is '*'; set explicit origin or "" to disable ACAO):
+      # - --cors-origin
+      # - "${Q4_CORS_ORIGIN:-}"
+      # Optional explicit KV page cap (uncomment only if capping auto-sizing below Q4_GPU_MEMORY_UTILIZATION):
+      # - --max-kv-pages
+      # - "${Q4_MAX_KV_PAGES:-2048}"
+      # Optional for multi-700K long-context deployments: keep 19 GiB PLE table in Host RAM to maximize GPU KV cache.
+      # - --ple-on-cpu
+      # Optional architecture / DFlash2 / L2+L4 KV-tier / KV-dtype flags supported by q4_serve:
+      # - --arch
+      # - "${Q4_ARCH:-qwen4}"                  # auto-detected from config.json when omitted
+      # - --dflash-model
+      # - /models-dflash2                      # mount /path/to/dflash2-drafter:/models-dflash2:ro; mutually exclusive with --mtp-depth > 0
+      # - --dflash-block-size
+      # - "${Q4_DFLASH_BLOCK_SIZE:-8}"         # integer in [2, 16] (default 8; 16 for Muse)
+      # - --l2-kv-cache-gb
+      # - "${Q4_L2_KV_CACHE_GB:-0.0}"          # Host RAM KV/State tier GiB in [0.0, 1024.0]
+      # - --l2-staging-mb
+      # - "${Q4_L2_STAGING_MB:-256}"           # L2 staging buffer MiB in [16, 4096]
+      # - --l2-write-through                   # or --no-l2-write-through (background backup to host RAM cache)
+      # - --l4-kv-endpoint
+      # - "${Q4_L4_KV_ENDPOINT:-host:port}"    # optional L4 remote LAN SSD node endpoint
+      # - --l4-bandwidth-mbps
+      # - "${Q4_L4_BANDWIDTH_MBPS:-100.0}"     # L4 LAN bandwidth MB/s in (0.0, 100000.0]
+      # - --kv-cache-dtype
+      # - "${Q4_KV_CACHE_DTYPE:-bf16}"         # bf16 or nvfp4 (Muse Glimmer global KV cache)
+      - --max-prefill-chunk-with-decode
+      - "${Q4_MAX_PREFILL_CHUNK_WITH_DECODE:-1024}"
+      - --decode-steps-per-prefill
+      - "${Q4_DECODE_STEPS_PER_PREFILL:-2}"
+      - --short-prefill-fast-tokens
+      - "${Q4_SHORT_PREFILL_FAST_TOKENS:-512}"
+      - --kv-admission-watermark
+      - "${Q4_KV_ADMISSION_WATERMARK:-0.90}"
+      - --prefix-coalesce-min-tokens
+      - "${Q4_PREFIX_COALESCE_MIN_TOKENS:-4096}"
+      - --max-resident-states
+      - "${Q4_MAX_RESIDENT_STATES:-64}"
+      - --scratch-bytes
+      - "${Q4_SCRATCH_BYTES:-536870912}"
+      - --max-connections
+      - "${Q4_MAX_CONNECTIONS:-128}"
+      - --max-body-bytes
+      - "${Q4_MAX_BODY_BYTES:-16777216}"
+      - --read-timeout-ms
+      - "${Q4_READ_TIMEOUT_MS:-30000}"
+      - --write-timeout-ms
+      - "${Q4_WRITE_TIMEOUT_MS:-30000}"
+      - --shutdown-timeout-ms
+      - "${Q4_SHUTDOWN_TIMEOUT_MS:-15000}"
+      - --log-format
+      - "${Q4_LOG_FORMAT:-json}"
+    ports:
+      - "${Q4_BIND_HOST:-127.0.0.1}:${Q4_PORT:-30099}:30099"
+    volumes:
+      - "${Q4_MODEL_DIR:?Set Q4_MODEL_DIR to your local model directory}:/models:ro"
+      # Optional weights.tsv bind mount (not required; q4_serve loads *.safetensors directly from --model).
+      # If enabled, ensure the file already exists on the host before `docker compose up`
+      # so Docker mounts the file instead of auto-creating an empty directory:
+      # - "${Q4_WEIGHTS_INDEX:?Set the index path}:/etc/q4engine/weights.tsv:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${Q4_GPU_ID:-0}"]
+              capabilities: [gpu]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:30099/ready | grep -q '\"ready\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+    # Log rotation for structured JSONL logs (q4_serve emits --log-format json).
+    # Switch driver to journald if centralizing via systemd journald.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+    networks:
+      - q4net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: q4-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "${PROMETHEUS_BIND_HOST:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+    secrets:
+      # Mounted as a Docker secret file rather than an inline Compose config.
+      # Ensure the host file exists with the raw Bearer token and restrictive permissions
+      # (chmod 0400, readable by Prometheus uid 65534/nobody).
+      - source: q4_metrics_token
+        target: q4_metrics_token
+        uid: "65534"
+        gid: "65534"
+        mode: 0400
+    volumes:
+      - ./prometheus_alerts.yml:/etc/prometheus/rules/prometheus_alerts.yml:ro
+      - prometheus_data:/prometheus
+    pids_limit: ${PROMETHEUS_PIDS_LIMIT:-512}
+    mem_limit: "${PROMETHEUS_MEM_LIMIT:-4g}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Scrape and report startup failures even while q4-serve is unready.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - q4net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: q4-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/q4engine_dashboard.json
+    ports:
+      - "${GRAFANA_BIND_HOST:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    configs:
+      - source: grafana_datasource
+        target: /etc/grafana/provisioning/datasources/prometheus.yml
+      - source: grafana_dashboard_provider
+        target: /etc/grafana/provisioning/dashboards/q4engine.yml
+    volumes:
+      - ./grafana_q4engine_dashboard.json:/var/lib/grafana/dashboards/q4engine_dashboard.json:ro
+      - grafana_data:/var/lib/grafana
+    pids_limit: ${GRAFANA_PIDS_LIMIT:-512}
+    mem_limit: "${GRAFANA_MEM_LIMIT:-1g}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - q4net
+
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8-3.6.0-ubuntu22.04
+    container_name: q4-dcgm-exporter
+    profiles: ["gpu-metrics"]
+    restart: unless-stopped
+    pids_limit: ${DCGM_PIDS_LIMIT:-256}
+    mem_limit: "${DCGM_MEM_LIMIT:-512m}"
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${DCGM_BIND_HOST:-127.0.0.1}:${DCGM_PORT:-9400}:9400"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${Q4_GPU_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9400/metrics >/dev/null || wget -q --spider http://127.0.0.1:9400/metrics"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    networks:
+      - q4net
+
+secrets:
+  # File-mounted secret for Prometheus Bearer scraping of q4-serve /metrics.
+  # Create it before starting the stack, e.g.:
+  #   install -m 0400 -o 65534 -g 65534 /dev/null .local/q4_metrics_token
+  #   printf '%s\n' "$Q4_API_KEY" > .local/q4_metrics_token
+  q4_metrics_token:
+    file: ${Q4_METRICS_TOKEN_FILE:-../.local/q4_metrics_token}
+
+configs:
+  prometheus_config:
+    content: |
+      global:
+        scrape_interval: 15s
+        evaluation_interval: 15s
+
+      rule_files:
+        - /etc/prometheus/rules/prometheus_alerts.yml
+
+      scrape_configs:
+        - job_name: q4-serve
+          metrics_path: /metrics
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/q4_metrics_token
+          static_configs:
+            - targets: ["q4-serve:30099"]
+
+        - job_name: dcgm-exporter
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["dcgm-exporter:9400"]
+
+  grafana_datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          uid: prometheus
+          access: proxy
+          url: http://prometheus:9090
+          isDefault: true
+          editable: false
+
+  grafana_dashboard_provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: Q4Engine
+          orgId: 1
+          folder: Q4Engine
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards
+
+volumes:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  q4net:
+    driver: bridge

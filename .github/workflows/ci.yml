@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+
+jobs:
+  cpu-build-and-test:
+    name: CPU Build & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            libssl-dev \
+            ninja-build
+
+      - name: Configure (CPU-only, Ninja)
+        run: |
+          cmake -S . -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQ4_CUDA=OFF \
+            -DBUILD_TESTING=ON
+
+      - name: Build engine_all
+        run: cmake --build build-cpu -j4 --target engine_all
+
+      - name: Run CPU CTest suite
+        run: |
+          ctest --test-dir build-cpu -L cpu --no-tests=error --output-on-failure
+
+      - name: Check installed executables and notices
+        run: |
+          cmake --install build-cpu --prefix "$RUNNER_TEMP/q4"
+          for binary in q4_cli q4_serve q4_bench; do
+            test -x "$RUNNER_TEMP/q4/bin/$binary"
+          done
+          for notice in LICENSE THIRD_PARTY_NOTICES.md; do
+            cmp "$notice" "$RUNNER_TEMP/q4/share/doc/q4engine/$notice"
+          done
+
+  python-and-scripts:
+    name: Python (${{ matrix.python-version }}) & Scripts
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: python3 -m pytest -q
+
+      - name: Run ruff
+        run: ruff check python scripts tests examples
+
+      - name: Run mypy
+        run: mypy python/q4engine_client
+
+      - name: Run SDK quickstart self-test
+        run: python3 examples/q4_sdk_quickstart.py --self-test
+
+      - name: Test the SDK distribution outside the source checkout
+        run: |
+          python3 -m pip install build
+          python3 -m build
+          python3 -m venv "$RUNNER_TEMP/sdk"
+          "$RUNNER_TEMP/sdk/bin/python" -m pip install --no-index dist/*.whl
+          cp examples/q4_sdk_quickstart.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          sdk/bin/python -I q4_sdk_quickstart.py --self-test
+
+      - name: Check shell script syntax
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+
+  asan-cpu:
+    name: CPU ASan / LSan / UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            libssl-dev \
+            ninja-build
+
+      - name: Run CPU sanitizer sweep (ASan)
+        run: |
+          ./scripts/run_ci_sanitizers.sh \
+            --sanitizer asan \
+            --jobs 4 \
+            --remove-build \
+            --skip-py-compile \
+            --skip-bash-check \
+            --skip-pytest \
+            --skip-lint

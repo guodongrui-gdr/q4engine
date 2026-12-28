@@ -1,0 +1,68 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (Unix Makefiles, SM120 CUDA)",
+      "description": "Default SM120 CUDA Release build using Unix Makefiles.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "Q4_CUDA": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "release-ninja-ccache",
+      "displayName": "Release (Ninja + ccache, SM120 CUDA)",
+      "description": "SM120 CUDA Release build using Ninja with ccache compiler launchers (limit_cuda_compile.sh delegates via CCACHE_PREFIX).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "Q4_CUDA": "ON",
+        "BUILD_TESTING": "ON",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CUDA_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "cpu-only",
+      "displayName": "CPU-Only (Unix Makefiles, Q4_CUDA=OFF)",
+      "description": "Pure CPU Release build without CUDA toolchain.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-cpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "Q4_CUDA": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "jobs": 4
+    },
+    {
+      "name": "release-ninja-ccache",
+      "configurePreset": "release-ninja-ccache",
+      "jobs": 4
+    },
+    {
+      "name": "cpu-only",
+      "configurePreset": "cpu-only",
+      "jobs": 4
+    }
+  ]
+}

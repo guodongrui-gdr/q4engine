@@ -1,0 +1,4 @@
+# The SDK source distribution only needs the client tests and offline example.
+exclude tests/test_*.py
+include tests/test_prod_client_sdk.py
+include examples/q4_sdk_quickstart.py
