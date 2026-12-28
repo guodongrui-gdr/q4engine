@@ -3365,29 +3365,43 @@ void test_prod_openai_features_and_verifier_fixes() {
         }
         ::close(out_pipe[1]);
 
-        std::string child_log;
-        uint16_t child_port = 0;
-        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (child_port == 0 && std::chrono::steady_clock::now() < wait_deadline) {
-            pollfd pfd{};
-            pfd.fd = out_pipe[0];
-            pfd.events = POLLIN;
-            if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
-                char buf[512];
-                const ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+        // The port precedes the auth and CORS fields. A pipe read can stop anywhere
+        // in the line, so wait for its newline before checking the startup log.
+        const auto read_auth_startup = [](int fd, pid_t child, std::string& log) -> uint16_t {
+            constexpr std::string_view prefix = "listening on http://127.0.0.1:";
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                pollfd pfd{fd, POLLIN, 0};
+                const int ready = ::poll(&pfd, 1, 100);
+                if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+                if (ready < 0 || !(pfd.revents & POLLIN)) break;
+
+                // Force fragmented reads even when the server writes the line at once.
+                char buf[64];
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
-                child_log.append(buf, static_cast<size_t>(n));
-                const size_t pos = child_log.find("listening on http://127.0.0.1:");
-                if (pos != std::string::npos) {
-                    const size_t pstart = pos + std::strlen("listening on http://127.0.0.1:");
-                    const size_t pend = child_log.find_first_not_of("0123456789", pstart);
-                    if (pend != std::string::npos && pend > pstart) {
-                        child_port = static_cast<uint16_t>(
-                            std::stoul(child_log.substr(pstart, pend - pstart)));
-                    }
-                }
+                log.append(buf, static_cast<size_t>(n));
+                const size_t pos = log.find(prefix);
+                if (pos == std::string::npos) continue;
+                const size_t start = pos + prefix.size();
+                if (log.find('\n', start) == std::string::npos) continue;
+
+                const size_t end = log.find_first_not_of("0123456789", start);
+                if (end == start || end - start > 5) break;
+                const auto port = std::stoul(log.substr(start, end - start));
+                if (port > 0 && port <= 65535) return static_cast<uint16_t>(port);
+                break;
             }
-        }
+            ::kill(child, SIGKILL);
+            while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+            ::close(fd);
+            log = "missing or invalid startup line";
+            return 0;
+        };
+
+        std::string child_log;
+        const uint16_t child_port = read_auth_startup(out_pipe[0], pid, child_log);
         check(child_port > 0,
               "q4_serve bound ephemeral port with Q4_API_KEY: " + child_log);
         check(child_log.find("test-only-env-key") == std::string::npos,
@@ -3468,33 +3482,14 @@ void test_prod_openai_features_and_verifier_fixes() {
         ::close(out_pipe2[1]);
 
         std::string child_log2;
-        uint16_t child_port2 = 0;
-        const auto wait_deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (child_port2 == 0 && std::chrono::steady_clock::now() < wait_deadline2) {
-            pollfd pfd{};
-            pfd.fd = out_pipe2[0];
-            pfd.events = POLLIN;
-            if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
-                char buf[512];
-                const ssize_t n = ::read(out_pipe2[0], buf, sizeof(buf));
-                if (n <= 0) break;
-                child_log2.append(buf, static_cast<size_t>(n));
-                const size_t pos = child_log2.find("listening on http://127.0.0.1:");
-                if (pos != std::string::npos) {
-                    const size_t pstart = pos + std::strlen("listening on http://127.0.0.1:");
-                    const size_t pend = child_log2.find_first_not_of("0123456789", pstart);
-                    if (pend != std::string::npos && pend > pstart) {
-                        child_port2 = static_cast<uint16_t>(
-                            std::stoul(child_log2.substr(pstart, pend - pstart)));
-                    }
-                }
-            }
-        }
+        const uint16_t child_port2 = read_auth_startup(out_pipe2[0], pid2, child_log2);
         check(child_port2 > 0,
               "q4_serve bound ephemeral port with --api-key: " + child_log2);
         check(child_log2.find("test-only-cli-key") == std::string::npos &&
                   child_log2.find("test-only-overridden") == std::string::npos,
               "q4_serve startup log NEVER prints --api-key or Q4_API_KEY");
+        check(child_log2.find("auth=bearer") != std::string::npos,
+              "q4_serve startup log reports bearer auth with --api-key");
         // Old env key must be rejected; CLI key must succeed.
         check(http_exchange(child_port2,
                             make_req("GET", "/v1/models", "Authorization: Bearer test-only-overridden\r\n"))
