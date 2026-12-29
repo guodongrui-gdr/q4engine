@@ -329,7 +329,7 @@ Compare median `elapsed_ms` and `gb_s`. Check `direct_bytes`, `buffered_bytes` a
 
 ### Container & Production Ops (`ops/`)
 
-- **Docker image**: [ops/Dockerfile](ops/Dockerfile) — build locally with `docker build -f ops/Dockerfile -t q4engine-local:0.1.0 .`. The Compose server uses this local image by default.
+- **Docker image**: [ops/Dockerfile](ops/Dockerfile) — build locally with `docker build -f ops/Dockerfile -t q4engine-local:0.2.0 .`. The Compose server uses this local image by default.
 - **Docker Compose monitoring stack**: [ops/docker-compose.prod.yml](ops/docker-compose.prod.yml).
 - **systemd unit**: [ops/q4-serve.service](ops/q4-serve.service).
 - **Observability**: [ops/prometheus_alerts.yml](ops/prometheus_alerts.yml) (37 alert rules) and [ops/grafana_q4engine_dashboard.json](ops/grafana_q4engine_dashboard.json) (49 panels: 37 chart/stat panels + 12 row headers).

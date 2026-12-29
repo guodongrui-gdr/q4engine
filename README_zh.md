@@ -212,7 +212,7 @@ CPU 检查脚本的 `--clean` 和 `--remove-build` 只清理脚本自己创建�
 
 原始基准报告可能包含模型路径、服务地址、请求内容和启动参数。对外分享前，可运行 `python3 scripts/share_bench.py .local/raw.json .local/public.json` 提取汇总指标，再检查输出。回归对比仍需使用原始报告。
 
-在项目根目录运行 `docker build -f ops/Dockerfile -t q4engine-local:0.1.0 .` 可构建 Compose 默认使用的本地服务镜像。
+在项目根目录运行 `docker build -f ops/Dockerfile -t q4engine-local:0.2.0 .` 可构建 Compose 默认使用的本地服务镜像。
 
 所有实际使用 GPU 的示例均需独占 GPU 空闲窗口。贪心验证必须逐词一致，`--allow-tie-mismatch` 仅供诊断。
 

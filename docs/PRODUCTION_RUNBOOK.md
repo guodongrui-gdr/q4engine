@@ -316,7 +316,7 @@ WantedBy=multi-user.target
 
 The example above restarts `q4-serve.service` only after three consecutive `/ready` probes report unavailable, connection refused, or timeout. Graceful draining, connection-pool saturation, probe misconfiguration, metrics scrape failures (including `401` and `403`), cache or queue pressure, and GPU diagnostic warnings trigger alerts only. KV pressure calculations subtract reclaimable idle pages. During a sustained alert episode, `--alert-cmd` is invoked once while per-cycle details continue to be logged. `--once` exits non-zero on probe or diagnostic failure and never restarts the service.
 
-Build the server from the checkout with `docker compose -f ops/docker-compose.prod.yml build q4-serve` after setting the required environment variables. The service uses the local tag `q4engine-local:0.1.0` and does not pull a server image. Set `Q4_GPU_ID` to select the single GPU exposed to the container.
+Build the server from the checkout with `docker compose -f ops/docker-compose.prod.yml build q4-serve` after setting the required environment variables. The service uses the local tag `q4engine-local:0.2.0` and does not pull a server image. Set `Q4_GPU_ID` to select the single GPU exposed to the container.
 
 With the [Compose template](../ops/docker-compose.prod.yml), `Q4_API_KEY` is shared between `q4-serve` and Prometheus. Prometheus reads the token from `/run/q4_metrics_token` and configures authentication solely for the `q4-serve` scrape job. Protect the environment file and avoid logging rendered Compose output. Validate the file with `docker compose -f ops/docker-compose.prod.yml config --quiet`.
 

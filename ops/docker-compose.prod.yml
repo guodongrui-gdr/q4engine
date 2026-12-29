@@ -7,7 +7,7 @@ name: q4engine-prod
 services:
   q4-serve:
     # Build the server locally. Q4_IMAGE selects a local tag.
-    image: ${Q4_IMAGE:-q4engine-local:0.1.0}
+    image: ${Q4_IMAGE:-q4engine-local:0.2.0}
     pull_policy: never
     build:
       context: ..
