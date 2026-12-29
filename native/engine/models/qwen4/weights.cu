@@ -1,4 +1,5 @@
 #include "engine/models/qwen4/weights.hpp"
+#include "engine/core/fast_loader.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -890,14 +891,15 @@ struct RingBufferedWorker {
     std::array<std::unique_ptr<PinnedStaging>, kSlots> staging{};
     std::array<CudaEvent, kSlots> events{};
     std::array<bool, kSlots> in_flight{};
-    std::unique_ptr<q4::Stream> stream;
+    std::shared_ptr<q4::Stream> stream;
     size_t slot_bytes{};
     size_t slot{0};
     size_t cursor{0};
     bool slot_open{false};
 
-    RingBufferedWorker(size_t staging_bytes, bool enable_readahead)
-        : stream(std::make_unique<q4::Stream>()), slot_bytes(staging_bytes) {
+    RingBufferedWorker(size_t staging_bytes, bool enable_readahead,
+                       std::shared_ptr<q4::Stream> copy_stream)
+        : stream(std::move(copy_stream)), slot_bytes(staging_bytes) {
         for (size_t s = 0; s < kSlots; ++s) {
             staging[s] = std::make_unique<PinnedStaging>(staging_bytes, enable_readahead);
             events[s] = CudaEvent::create(cudaEventDisableTiming);
@@ -1345,7 +1347,10 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
     // Complete padding memsets before parallel H2D uploads.
     init_stream.wait();
 
-    const size_t workers = std::max<size_t>(1, opts.num_threads);
+    const auto tuning = loader_tuning_from_env();
+    StartupTimer transfer_timer;
+    const size_t workers = tuning.threads ? tuning.threads : std::max<size_t>(1, opts.num_threads);
+    const size_t streams = tuning.streams ? std::min(tuning.streams, workers) : workers;
     constexpr size_t kMatBytes = q4::Expert::matrix; // 1 MiB
     constexpr size_t kExpertBytes = 3u * kMatBytes;  // 3 MiB
     constexpr size_t kScaleElems = q4::Expert::groups; // 64 floats
@@ -1355,13 +1360,18 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
     const size_t min_staging = opts.load_experts
         ? std::max<size_t>(kExpertBytes, kLayerScaleBytes)
         : size_t(4096);
-    const size_t staging_bytes = std::max(opts.io_chunk_bytes, min_staging);
+    const size_t staging_bytes = std::max(
+        tuning.chunk_bytes ? tuning.chunk_bytes : opts.io_chunk_bytes, min_staging);
+    const size_t ahead_count = tuning.readahead_bytes
+        ? std::max<size_t>(1, tuning.readahead_bytes / staging_bytes) : 2u;
 
     std::vector<std::unique_ptr<RingBufferedWorker>> io_workers;
     io_workers.reserve(workers);
     for (size_t t = 0; t < workers; ++t) {
-        io_workers.push_back(
-            std::make_unique<RingBufferedWorker>(staging_bytes, opts.enable_readahead));
+        // Every reader owns its staging slots and events, even when streams are shared.
+        auto stream = t < streams ? std::make_shared<q4::Stream>() : io_workers[t % streams]->stream;
+        io_workers.push_back(std::make_unique<RingBufferedWorker>(
+            staging_bytes, opts.enable_readahead, std::move(stream)));
     }
 
     // 第一步：按分片磁盘偏移排序、切分大块并合并上传 BF16 稠密权重。
@@ -1392,8 +1402,8 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
             auto& worker = *io_workers[tid];
 
             // Issue read-ahead a few chunks ahead in sequential shard order.
-            if (idx + 2u < dense_chunks.size()) {
-                const auto& ahead = dense_chunks[idx + 2u];
+            if (idx + ahead_count < dense_chunks.size()) {
+                const auto& ahead = dense_chunks[idx + ahead_count];
                 reader.advise_willneed(ahead.shard, ahead.file_offset, ahead.chunk_bytes);
             }
 
@@ -1457,8 +1467,8 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
             const auto& eg = layer_experts_[layer_idx];
             auto& worker = *io_workers[tid];
 
-            if (idx + 2u < scale_tasks.size()) {
-                const auto& ahead = scale_tasks[idx + 2u];
+            if (idx + ahead_count < scale_tasks.size()) {
+                const auto& ahead = scale_tasks[idx + ahead_count];
                 reader.advise_willneed(ahead.shard, ahead.file_offset, kLayerScaleBytes);
             }
 
@@ -1548,8 +1558,8 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
             const auto& eg = layer_experts_[bt.layer_idx];
             auto& worker = *io_workers[tid];
 
-            if (idx + 2u < weight_tasks.size()) {
-                const auto& ahead = weight_tasks[idx + 2u];
+            if (idx + ahead_count < weight_tasks.size()) {
+                const auto& ahead = weight_tasks[idx + ahead_count];
                 reader.advise_willneed(ahead.shard, ahead.file_offset,
                                        ahead.exp_count * kExpertBytes);
             }
@@ -1630,8 +1640,8 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
             const auto& task = ple_chunks[idx];
             auto& worker = *io_workers[tid];
 
-            if (idx + 2u < ple_chunks.size()) {
-                const auto& ahead = ple_chunks[idx + 2u];
+            if (idx + ahead_count < ple_chunks.size()) {
+                const auto& ahead = ple_chunks[idx + ahead_count];
                 reader.advise_willneed(ahead.shard, ahead.file_offset, ahead.chunk_bytes);
             }
 
@@ -1650,6 +1660,12 @@ EngineWeights::EngineWeights(const q4::Model& model, const LoadOptions& opts)
 
     // 统一等待全部异步主机到显存传输完成。
     for (auto& w : io_workers) w->flush();
+    if (tuning.profile) {
+        std::fprintf(stderr,
+                     "Qwen4 weight transfer threads=%zu streams=%zu staging_bytes=%zu "
+                     "readahead_tasks=%zu elapsed_ms=%.1f\n",
+                     workers, streams, staging_bytes, ahead_count, transfer_timer.elapsed_ms());
+    }
 }
 
 void EngineWeights::stage_ple_ids_gpu_async(std::span<const int64_t> ids, cudaStream_t stream) {

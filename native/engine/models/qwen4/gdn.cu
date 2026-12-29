@@ -10869,7 +10869,8 @@ void launch_gdn_chunked_prefill_cp(
         launch_gdn_pdl_kernel(
             gdn_cp_chunk_local_kernel, dim3(kGdnNumVHeads, total_chunks), dim3(256), 0, stream,
             q, k, v, g, beta, cu_seqlens, chunk_offsets, num_seqs,
-            cp_ws.G, cp_ws.dH, cp_ws.U_tmp, static_cast<float*>(nullptr), cp_ws.Q_eff, cp_ws.O_local, scale);
+            cp_ws.G, cp_ws.dH, static_cast<float*>(nullptr), static_cast<float*>(nullptr),
+            cp_ws.Q_eff, cp_ws.O_local, scale);
     } else {
         launch_gdn_pdl_kernel(
             gdn_cp_chunk_local_wide_kernel, dim3(kGdnNumVHeads, total_chunks), dim3(512), kGdnCpLocalWideSmemBytes, stream,
@@ -10920,7 +10921,7 @@ void launch_gdn_chunked_prefill_cp_fused_norm(
     float scale,
     float eps) {
     if (num_seqs <= 0 || total_chunks <= 0) return;
-    if (cp_ws.W_tmp == nullptr || z == nullptr || norm_weight == nullptr || out_gated == nullptr) {
+    if (z == nullptr || norm_weight == nullptr || out_gated == nullptr) {
         throw std::invalid_argument("launch_gdn_chunked_prefill_cp_fused_norm: null required buffer");
     }
     // 按提前启动链式串联 Pass 1 -> Pass 2（在写回 final_state 前提前放行后续核函数）->

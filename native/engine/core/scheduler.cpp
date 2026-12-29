@@ -488,6 +488,7 @@ void Scheduler::schedule_step(ScheduleOutput& out) {
     };
 
     auto try_schedule_prefill = [&](QueueEntry& entry, bool force_starved, size_t max_chunk_cap) {
+        if (!cfg_.allow_mixed_steps && out.has_decode) return false;
         if (slot_budget == 0 || token_budget == 0 || max_chunk_cap == 0 ||
             entry.last_scheduled_step == step) {
             return false;
@@ -528,6 +529,7 @@ void Scheduler::schedule_step(ScheduleOutput& out) {
     };
 
     auto try_schedule_decode = [&](QueueEntry& entry, bool force_starved) {
+        if (!cfg_.allow_mixed_steps && out.has_prefill) return false;
         if (slot_budget == 0 || entry.last_scheduled_step == step) {
             return false;
         }
@@ -712,7 +714,7 @@ void Scheduler::schedule_step(ScheduleOutput& out) {
             const size_t aged_to_try = std::min(scratch_aged_prefills_.size(), max_aged_slots);
             size_t decode_reserve = 0;
             const size_t max_co_decodes =
-                slot_budget > aged_to_try
+                cfg_.allow_mixed_steps && slot_budget > aged_to_try
                     ? std::min(decode_queue_.size(), slot_budget - aged_to_try)
                     : 0;
             for (size_t i = 0; i < max_co_decodes; ++i) {
@@ -765,7 +767,8 @@ void Scheduler::schedule_step(ScheduleOutput& out) {
                 // prefill chunk and active decodes, avoiding unnecessary interactive decode stalls.
                 size_t decode_reserve = 0;
                 const size_t max_co_decodes =
-                    slot_budget > 1 ? std::min(decode_queue_.size(), slot_budget - 1) : 0;
+                    cfg_.allow_mixed_steps && slot_budget > 1
+                        ? std::min(decode_queue_.size(), slot_budget - 1) : 0;
                 for (size_t i = 0; i < max_co_decodes; ++i) {
                     decode_reserve += 1 + effective_decode_draft(*decode_queue_[i].req);
                 }

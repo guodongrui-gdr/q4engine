@@ -17,7 +17,18 @@
 
 namespace q4::engine {
 
-// Millisecond breakdown of engine cold-start latency (target: < 10,000 ms).
+// Zero leaves the model loader default unchanged.
+struct LoaderTuning {
+    size_t threads = 0;
+    size_t streams = 0;
+    size_t chunk_bytes = 0;
+    size_t readahead_bytes = 0;
+    bool profile = false;
+    bool direct_io = false;
+};
+
+LoaderTuning loader_tuning_from_env();
+
 struct ColdStartProfile {
     double config_ms = 0.0;
     double tokenizer_ms = 0.0;
@@ -106,6 +117,17 @@ void streaming_host_copy(void* __restrict__ dst,
                          size_t n,
                          bool use_nontemporal) noexcept;
 
+// Accumulated by one reader thread. Byte counts exclude direct-I/O padding.
+struct WeightReadStats {
+    size_t direct_bytes = 0;
+    size_t buffered_bytes = 0;
+    size_t direct_reads = 0;
+    size_t buffered_reads = 0;
+    size_t direct_fallbacks = 0;
+    double pread_ms = 0.0;
+    double evict_ms = 0.0;
+};
+
 // RAII read-only mmap pool over an arbitrary number of shard files (no fixed shard limit).
 // Applies MADV_SEQUENTIAL + posix_fadvise(POSIX_FADV_SEQUENTIAL) on Linux.
 class MmapShardPool {
@@ -126,16 +148,17 @@ public:
     bool is_mapped(size_t shard_idx) const noexcept;
     bool has_fd(size_t shard_idx) const noexcept;
 
-    // Issue page-aligned asynchronous OS read-ahead (madvise(MADV_WILLNEED)).
+    // Request read-ahead with madvise for mappings or posix_fadvise for pread.
     void advise_willneed(size_t shard_idx, size_t file_offset, size_t len) const noexcept;
 
     // Bounds-checked zero-copy view into a mapped shard (requires use_mmap=true).
     std::span<const std::byte> span_at(size_t shard_idx, size_t file_offset, size_t len) const;
 
-    // Bounds-checked direct pread from a shard file descriptor (zero mmap/munmap overhead).
+    // Read a bounded slice through the buffered file descriptor.
     void pread_slice(size_t shard_idx,
                      size_t file_offset,
-                     std::span<std::byte> dst) const;
+                     std::span<std::byte> dst,
+                     WeightReadStats* stats = nullptr) const;
 
     // Copy a verified slice from a shard into dst (uses pread when opened with use_mmap=false).
     void copy_slice(size_t shard_idx,
@@ -144,15 +167,47 @@ public:
                     bool nontemporal = true) const;
 
 private:
+    friend class WeightReader;
     struct MappedShard {
         int fd = -1;
         const std::byte* base = nullptr;
         size_t size = 0;
+        mutable bool read_once = false;
     };
 
     std::vector<MappedShard> shards_;
     bool enable_readahead_ = true;
 };
+
+// Share across workers while the pool stays alive. Each read returns the
+// exact payload inside a caller-owned staging slot, possibly at a nonzero offset.
+class WeightReader {
+public:
+    WeightReader(const MmapShardPool& pool, bool direct_io);
+    ~WeightReader();
+    WeightReader(const WeightReader&) = delete;
+    WeightReader& operator=(const WeightReader&) = delete;
+
+    size_t slot_bytes(size_t chunk) const;
+    std::span<const std::byte> read(size_t shard, size_t offset, size_t bytes,
+                                    std::span<std::byte> slot, WeightReadStats* stats = nullptr) const;
+private:
+    const MmapShardPool& pool_;
+    std::vector<int> direct_fds_;
+};
+
+struct H2DTransferItem {
+    size_t shard_index = 0;
+    size_t file_offset = 0;
+    size_t nbytes = 0;
+    void* dst_device = nullptr;
+};
+
+// Validate the complete transfer before scheduling any copies. A zero chunk
+// size retains one work item per tensor.
+std::vector<H2DTransferItem> plan_weight_transfers(const MmapShardPool& shards,
+                                                   std::span<const H2DTransferItem> items,
+                                                   size_t split_bytes, size_t& total_bytes);
 
 #if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
 
@@ -185,13 +240,6 @@ private:
     size_t map_bytes_ = 0;
     bool registered_mmap_ = false;
     CudaPinnedBuffer<std::byte> fallback_pinned_{};
-};
-
-struct H2DTransferItem {
-    size_t shard_index = 0;
-    size_t file_offset = 0;
-    size_t nbytes = 0;
-    void* dst_device = nullptr;
 };
 
 struct FastH2DOptions {

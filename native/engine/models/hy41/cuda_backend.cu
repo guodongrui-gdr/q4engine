@@ -14,6 +14,7 @@
 #include <exception>
 #include <limits>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -145,91 +146,10 @@ inline SessionPoolConfig make_hy41_pool_config(const BackendConfig& cfg,
     return pc;
 }
 
-inline SchedulerConfig make_hy41_scheduler_config(const BackendConfig& cfg,
-                                                  const hy41::Hy41EngineConfig& ec) {
-    SchedulerConfig sc{};
-    sc.max_batch_size = std::max<size_t>(ec.max_batch_size, 1u);
-    const size_t safe_chunk = std::min<size_t>(
-        hy41::kHy41SafePrefillChunk,
-        ec.max_batched_tokens > 0 ? ec.max_batched_tokens : hy41::kHy41SafePrefillChunk);
-    const size_t req_chunk = cfg.max_prefill_chunk > 0 ? cfg.max_prefill_chunk : safe_chunk;
-    sc.max_batched_tokens = safe_chunk;
-    sc.max_prefill_chunk = std::max<size_t>(1u, std::min<size_t>(req_chunk, safe_chunk));
-    sc.max_prefill_chunk_with_decode = cfg.max_prefill_chunk_with_decode;
-    sc.decode_steps_per_prefill_chunk = cfg.decode_steps_per_prefill_chunk;
-    sc.decode_recent_grace_steps = cfg.decode_recent_grace_steps;
-    sc.short_prefill_fast_tokens = cfg.short_prefill_fast_tokens;
-    sc.short_prefill_first = cfg.short_prefill_first;
-    sc.max_context_limit = hy41::Hy41Config::kMaxContextTokens;
-    sc.max_seq_len = std::min<size_t>(cfg.max_seq_len, hy41::Hy41Config::kMaxContextTokens);
-    sc.mtp_depth = 0u;
-    return sc;
-}
-
 template <typename Delivery>
 inline bool is_caller_cancelled(const std::shared_ptr<Delivery>& delivery) {
     std::lock_guard<std::mutex> lock(delivery->mu);
     return delivery->cancelled;
-}
-
-// 适配 CUDA Graph 化 DFly2.1 的自适应草稿槽位控制器：
-// 前 4 步先以满槽位观察稳定接受率，避免早期 2 步抖动误降级；
-// 接受率持续过低时进入 12 步普通解码冷却（本步计为第 1 步），结束后用 3 槽探测恢复。
-size_t select_hy41_adaptive_dfly2_slots(Hy41AdaptiveDfly2State& st,
-                                        size_t active_decode_batch_size,
-                                        size_t max_allowed_slots,
-                                        bool adaptive_enabled) noexcept {
-    if (max_allowed_slots == 0u) return 0u;
-    if (!adaptive_enabled) {
-        return max_allowed_slots;
-    }
-    if (st.cooldown_ar_steps > 0) {
-        --st.cooldown_ar_steps;
-        return 0u;
-    }
-    if (st.probe_after_cooldown) {
-        st.probe_after_cooldown = false;
-        return std::min<size_t>(3u, max_allowed_slots);
-    }
-    if (st.steps_seen < 4) {
-        return max_allowed_slots;
-    }
-
-    const double ema = st.ema_accept;
-    size_t target = 0u;
-    if (active_decode_batch_size <= 1u) {
-        if (ema >= 0.25) {
-            target = 7u;
-        } else if (ema >= 0.16) {
-            target = 4u;
-        } else if (ema >= 0.10) {
-            target = 2u;
-        }
-    } else if (active_decode_batch_size <= 4u) {
-        if (ema >= 0.28) {
-            target = 7u;
-        } else if (ema >= 0.18) {
-            target = 4u;
-        } else if (ema >= 0.14) {
-            target = 2u;
-        }
-    } else {
-        if (ema >= 0.30) {
-            target = 7u;
-        } else if (ema >= 0.20) {
-            target = 4u;
-        } else if (ema >= 0.16) {
-            target = 2u;
-        }
-    }
-
-    if (target == 0u) {
-        // 接受率持续偏低：进入 12 步普通解码冷却（本步计为第 1 步），结束后用 3 槽探测恢复。
-        st.cooldown_ar_steps = 11;
-        st.probe_after_cooldown = true;
-        return 0u;
-    }
-    return std::min<size_t>(target, max_allowed_slots);
 }
 
 #endif // defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
@@ -293,6 +213,28 @@ bool hy41_adaptive_dfly2_enabled_from_env() noexcept {
     return true;
 }
 
+bool hy41_batch_prefill_enabled_from_env() noexcept {
+    if (const char* env = std::getenv("Q4_HY41_BATCH_PREFILL");
+        env != nullptr && env[0] != '\0') {
+        const std::string_view sv = trim_ascii_ws(env);
+        if (sv == "0" || ascii_iequals(sv, "false") || ascii_iequals(sv, "off")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hy41_mixed_batch_enabled_from_env() noexcept {
+    if (const char* env = std::getenv("Q4_HY41_MIXED_BATCH");
+        env != nullptr && env[0] != '\0') {
+        const std::string_view sv = trim_ascii_ws(env);
+        if (sv == "0" || ascii_iequals(sv, "false") || ascii_iequals(sv, "off")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 hy41::Hy41EngineConfig to_hy41_engine_config(const BackendConfig& cfg) {
     hy41::Hy41EngineConfig ec{};
     ec.model_dir = cfg.model_dir;
@@ -305,6 +247,9 @@ hy41::Hy41EngineConfig to_hy41_engine_config(const BackendConfig& cfg) {
     ec.max_swa_slots = ec.max_batch_size + 2u;
     ec.scratch_bytes =
         (cfg.scratch_arena_bytes == kDefaultScratchArenaBytes) ? 0u : cfg.scratch_arena_bytes;
+    const auto explicit_score_cap =
+        hy41::hy41_parse_explicit_indexpool_score_cap_bytes_from_env();
+    ec.prefill_indexpool_score_cap_bytes = explicit_score_cap.value_or(0u);
     if (!cfg.kv_cache_dtype.empty()) {
         ec.kv_dtype = parse_hy41_kv_dtype(cfg.kv_cache_dtype);
     } else {
@@ -313,6 +258,8 @@ hy41::Hy41EngineConfig to_hy41_engine_config(const BackendConfig& cfg) {
     ec.gpu_memory_utilization = cfg.gpu_memory_utilization;
     ec.max_kv_pages_explicit = cfg.max_kv_pages_explicit;
     ec.config_hash = cfg.config_hash;
+    ec.enable_cuda_graph = cfg.enable_cuda_graphs;
+    ec.enable_dfly2_spec = cfg.speculation_enabled;
 
     if (const char* env_df = std::getenv("Q4_HY41_DISABLE_DFLY2");
         env_df != nullptr && env_df[0] == '1' && env_df[1] == '\0') {
@@ -378,6 +325,28 @@ hy41::Hy41EngineConfig to_hy41_engine_config(const BackendConfig& cfg) {
         }
     }
     return ec;
+}
+
+SchedulerConfig make_hy41_scheduler_config(const BackendConfig& cfg,
+                                           const hy41::Hy41EngineConfig& ec) {
+    SchedulerConfig sc{};
+    sc.max_batch_size = std::max<size_t>(ec.max_batch_size, 1u);
+    const size_t safe_chunk = std::min<size_t>(
+        hy41::kHy41SafePrefillChunk,
+        ec.max_batched_tokens > 0 ? ec.max_batched_tokens : hy41::kHy41SafePrefillChunk);
+    const size_t req_chunk = cfg.max_prefill_chunk > 0 ? cfg.max_prefill_chunk : safe_chunk;
+    sc.max_batched_tokens = safe_chunk;
+    sc.max_prefill_chunk = std::max<size_t>(1u, std::min<size_t>(req_chunk, safe_chunk));
+    sc.max_prefill_chunk_with_decode = cfg.max_prefill_chunk_with_decode;
+    sc.decode_steps_per_prefill_chunk = cfg.decode_steps_per_prefill_chunk;
+    sc.decode_recent_grace_steps = cfg.decode_recent_grace_steps;
+    sc.short_prefill_fast_tokens = cfg.short_prefill_fast_tokens;
+    sc.short_prefill_first = cfg.short_prefill_first;
+    sc.allow_mixed_steps = cfg.enable_mixed_batch;
+    sc.max_context_limit = hy41::Hy41Config::kMaxContextTokens;
+    sc.max_seq_len = hy41_max_seq_len(cfg, ec);
+    sc.mtp_depth = 0u;
+    return sc;
 }
 
 BudgetSnapshot hy41_backend_budget_from_engine(const BackendConfig& cfg) {
@@ -491,6 +460,11 @@ struct Hy41EngineBackend::RequestState : detail::GenerationDelivery {
     Hy41AdaptiveDfly2State dfly2_adaptive{};
 };
 
+struct Hy41EngineBackend::PrefillBatchCandidate {
+    std::shared_ptr<RequestState> request;
+    ScheduledItem item{};
+};
+
 struct Hy41EngineBackend::Dfly2BatchCandidate {
     std::shared_ptr<RequestState> request;
     uint8_t want_drafts = 0;
@@ -521,12 +495,22 @@ struct Hy41EngineBackend::WorkerContext {
 
     // 预分配复用缓冲区，避免稳态逐词解码步中产生堆内存分配。
     std::vector<std::shared_ptr<RequestState>> to_cancel;
+    std::vector<PrefillBatchCandidate> prefill_candidates;
+    std::vector<Hy41PrefillPlanItem> prefill_plan_items;
+    std::vector<Hy41MixedDecodePlanItem> mixed_decode_plan_items;
+    std::vector<PrefillBatchCandidate> prefill_batch_buf;
+    std::vector<std::shared_ptr<RequestState>> mixed_decode_buf;
+    std::vector<PrefillBatchCandidate> prefill_ready;
+    std::vector<hy41::Hy41SequenceForwardInput> prefill_engine_items;
+    std::vector<std::optional<int32_t>> prefill_out_tokens;
     std::vector<Dfly2BatchCandidate> dfly2_batch;
     std::vector<PenaltyDfly2Item> dfly2_penalty_items;
     std::vector<std::shared_ptr<RequestState>> ar_batch;
+    std::vector<std::shared_ptr<RequestState>> ar_batch_remaining;
     std::vector<std::shared_ptr<RequestState>> ready_reqs;
     std::vector<int32_t> anchor_tokens;
     std::vector<size_t> start_positions;
+    std::vector<int32_t> mixed_decode_pos;
     std::vector<uint8_t> req_want_drafts;
     std::vector<hy41::Hy41DecodeBatchItem> ar_engine_items;
     std::vector<hy41::Hy41Dfly2BatchItem> dfly2_engine_items;
@@ -541,12 +525,22 @@ struct Hy41EngineBackend::WorkerContext {
         const size_t max_b = std::max<size_t>(sched.config().max_batch_size, 1u);
         step_out.items.reserve(max_b);
         to_cancel.reserve(max_b);
+        prefill_candidates.reserve(max_b);
+        prefill_plan_items.reserve(max_b);
+        mixed_decode_plan_items.reserve(max_b);
+        prefill_batch_buf.reserve(max_b);
+        mixed_decode_buf.reserve(max_b);
+        prefill_ready.reserve(max_b);
+        prefill_engine_items.reserve(max_b);
+        prefill_out_tokens.reserve(max_b);
         dfly2_batch.reserve(max_b);
         dfly2_penalty_items.reserve(max_b);
         ar_batch.reserve(max_b);
+        ar_batch_remaining.reserve(max_b);
         ready_reqs.reserve(max_b);
         anchor_tokens.reserve(max_b);
         start_positions.reserve(max_b);
+        mixed_decode_pos.reserve(max_b);
         req_want_drafts.reserve(max_b);
         ar_engine_items.reserve(max_b);
         dfly2_engine_items.reserve(std::min<size_t>(max_b, hy41::kDfly2MaxBatchSize));
@@ -565,32 +559,23 @@ Hy41EngineBackend::Hy41EngineBackend(BackendConfig cfg)
                                    : std::string_view(cfg_.architecture))),
       engine_cfg_(to_hy41_engine_config(cfg_)),
       default_stop_tokens_{hy41::Hy41Config::kEosTokenId},
-      adaptive_dfly2_enabled_(hy41_adaptive_dfly2_enabled_from_env()) {
+      adaptive_dfly2_enabled_(hy41_adaptive_dfly2_enabled_from_env()),
+      batch_prefill_enabled_(hy41_batch_prefill_enabled_from_env()),
+      enable_mixed_batch_(cfg_.enable_mixed_batch && hy41_mixed_batch_enabled_from_env()) {
     std::string dev_err;
     if (!hy41_cuda_backend_device_available(&dev_err)) {
         throw std::runtime_error(dev_err);
     }
 
     cfg_.dry_run = false;
-    cfg_.max_kv_pages = engine_cfg_.max_kv_pages;
     spec_.vocab_size = hy41::Hy41Config::kVocabSize;
     spec_.eos_token_ids.assign(1u, hy41::Hy41Config::kEosTokenId);
     spec_.session_geometry.page_tokens = hy41::kHy41PageTokens;
-    spec_.session_geometry.kv_page_bytes = hy41::hy41_total_kv_page_bytes(engine_cfg_.kv_dtype);
     spec_.session_geometry.uses_resident_states = false;
-    spec_.session_geometry.max_context_tokens = hy41::Hy41Config::kMaxContextTokens;
-
-    budget_ = hy41_backend_budget_from_engine_config(engine_cfg_);
 
     engine_ = std::make_unique<hy41::Hy41Engine>(engine_cfg_);
-    engine_cfg_ = engine_->config();
-    cfg_.max_kv_pages = engine_cfg_.max_kv_pages;
-    budget_ = hy41_backend_budget_from_engine_config(engine_cfg_);
     cold_start_ = engine_->cold_start_profile();
-
-    pool_cfg_ = make_hy41_pool_config(cfg_, engine_cfg_);
-    pool_ = std::make_unique<SessionPool>(pool_cfg_);
-    swa_mgr_.reset(engine_->memory_plan().max_swa_slots);
+    initialize_runtime();
 
     std::fprintf(stderr,
                  "Hy41EngineBackend cold-start (%s, kv=%s, pages=%zu, swa_slots=%zu, vision=%s, engram=%s, dfly2=%s):\n%s\n",
@@ -600,8 +585,27 @@ Hy41EngineBackend::Hy41EngineBackend(BackendConfig cfg)
                  engine_->memory_plan().max_swa_slots,
                  engine_->has_vision() ? "on" : "off",
                  engine_->has_engram() ? "on" : "off",
-                 engine_->has_dfly2() ? "on" : "off",
+                 cfg_.speculation_enabled ? "on" : "off",
                  cold_start_.format_text().c_str());
+    start_worker();
+}
+
+void Hy41EngineBackend::initialize_runtime() {
+    engine_cfg_ = engine_->config();
+    enable_mixed_batch_ = cfg_.enable_mixed_batch && hy41_mixed_batch_enabled_from_env();
+    cfg_.max_kv_pages = engine_cfg_.max_kv_pages;
+    cfg_.max_batch_size = engine_cfg_.max_batch_size;
+    cfg_.kv_cache_dtype = hy41::hy41_kv_dtype_name(engine_cfg_.kv_dtype);
+    cfg_.speculation_enabled = engine_->has_dfly2() && engine_cfg_.enable_dfly2_spec;
+    cfg_.enable_cuda_graphs = engine_cfg_.enable_cuda_graph;
+    cfg_.max_seq_len = hy41_max_seq_len(cfg_, engine_cfg_);
+    spec_.session_geometry.max_context_tokens = cfg_.max_seq_len;
+    spec_.session_geometry.kv_page_bytes = hy41::hy41_total_kv_page_bytes(engine_cfg_.kv_dtype);
+    budget_ = hy41_backend_budget_from_engine_config(engine_cfg_);
+    pool_cfg_ = make_hy41_pool_config(cfg_, engine_cfg_);
+    pool_ = std::make_unique<SessionPool>(pool_cfg_);
+    swa_mgr_.reset(engine_->memory_plan().max_swa_slots);
+    last_session_id_ = kInvalidSession;
 
     if (cfg_.kv_tier.enabled()) {
         kv_tier::ModelCacheIdentity ident{};
@@ -623,11 +627,93 @@ Hy41EngineBackend::Hy41EngineBackend(BackendConfig cfg)
     }
 
     metrics_.budget = budget_;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        worker_busy_ = true;
+}
+
+void Hy41EngineBackend::start_worker() {
+    // Allocate on the caller so a failed scheduler allocation can roll back.
+    auto ctx = std::make_unique<WorkerContext>(make_hy41_scheduler_config(cfg_, engine_cfg_),
+                                               engine_->primary_stream());
+    std::lock_guard<std::mutex> lock(mu_);
+    stop_ = false;
+    delivery_ready_ = false;
+    worker_busy_ = true;
+    worker_ = std::thread([this, ctx = std::move(ctx)]() { worker_loop(*ctx); });
+}
+
+void Hy41EngineBackend::reconfigure(const BackendConfig& next) {
+    if (!is_ready()) throw std::runtime_error("Hy41 backend is unavailable");
+    if (next.model_dir != cfg_.model_dir || next.architecture != cfg_.architecture ||
+        next.model_id != cfg_.model_id || next.dry_run || next.gpu_memory_utilization != 0.0) {
+        throw std::invalid_argument("Hy41 reload needs the same model and a fixed KV page count");
     }
-    worker_ = std::thread([this]() { worker_loop(); });
+    auto candidate = to_hy41_engine_config(next);
+    candidate.enable_stage_profile = engine_cfg_.enable_stage_profile;
+    if (candidate.max_batch_size != next.max_batch_size ||
+        candidate.max_kv_pages != next.max_kv_pages ||
+        candidate.max_kv_pages > candidate.vram_capacity_bytes /
+                                     hy41::hy41_total_kv_page_bytes(candidate.kv_dtype)) {
+        throw std::invalid_argument("Hy41 batch size or KV page count exceeds supported limits");
+    }
+    if (next.enable_cuda_graphs != candidate.enable_cuda_graph ||
+        (next.speculation_enabled && (!candidate.enable_dfly2_spec || !engine_->has_dfly2()))) {
+        throw std::invalid_argument("Hy41 CUDA Graphs or DFly2 disabled by startup settings");
+    }
+    const auto previous = cfg_;
+    const auto previous_engine = engine_cfg_;
+    const bool rebuild = hy41_requires_runtime_rebuild(previous_engine, candidate);
+    if (rebuild) {
+        const auto plan = hy41::plan_hy41_engine_memory(candidate);
+        const auto current_bytes = engine_->memory_plan().total_vram_bytes;
+        size_t free_bytes = 0, total_bytes = 0;
+        Q4_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (!plan.fits_vram || (plan.total_vram_bytes > current_bytes &&
+                               plan.total_vram_bytes - current_bytes > free_bytes)) {
+            throw std::invalid_argument("Hy41 runtime exceeds available GPU memory");
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        idle_cv_.wait(lock, [&] {
+            return context_error_ || (!worker_busy_ && incoming_queue_.empty() && active_count_ == 0);
+        });
+        if (context_error_) std::rethrow_exception(context_error_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
+
+    auto install = [&](const BackendConfig& cfg, const hy41::Hy41EngineConfig& ec) {
+        cfg_ = cfg;
+        if (rebuild) {
+            kv_tier_.reset();
+            engine_->rebuild_runtime(ec);
+            initialize_runtime();
+        } else {
+            // A scheduler or decode policy change can reuse both KV and SWA state.
+            cfg_.max_seq_len = previous.max_seq_len;
+            enable_mixed_batch_ = cfg_.enable_mixed_batch && hy41_mixed_batch_enabled_from_env();
+            engine_->update_decode_options(ec);
+            engine_cfg_ = ec;
+        }
+        start_worker();
+    };
+    try {
+        install(next, candidate);
+    } catch (...) {
+        try {
+            install(previous, previous_engine);
+        } catch (...) {
+            kv_tier_.reset();
+            pool_.reset();
+            engine_.reset();
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+            worker_busy_ = false;
+            context_error_ = std::current_exception();
+            throw std::runtime_error("Hy41 runtime rollback failed, backend unavailable");
+        }
+        throw;
+    }
 }
 
 Hy41EngineBackend::~Hy41EngineBackend() {
@@ -648,6 +734,7 @@ Hy41EngineBackend::~Hy41EngineBackend() {
 BackendMetrics Hy41EngineBackend::metrics() const {
     std::lock_guard<std::mutex> lock(mu_);
     BackendMetrics out = metrics_;
+    out.admission_waiting_requests += incoming_queue_.size();
     if (pool_ != nullptr) {
         out.session_stats = pool_->stats();
         out.session_capacity = pool_->capacity_snapshot();
@@ -659,16 +746,49 @@ BackendMetrics Hy41EngineBackend::metrics() const {
     return out;
 }
 
+Hy41SchedulerDiagnostics Hy41EngineBackend::scheduler_diagnostics() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    Hy41SchedulerDiagnostics out = diag_;
+    out.mixed_prefill_decode_steps_total =
+        mixed_prefill_decode_steps_.load(std::memory_order_relaxed);
+    return out;
+}
+
+std::string Hy41EngineBackend::prometheus_metrics() const {
+    const Hy41SchedulerDiagnostics d = scheduler_diagnostics();
+    std::ostringstream os;
+    os << "# HELP q4engine_hy41_scheduler_prefill_steps_total Scheduler steps executing at least one Hy4.1 prefill item.\n"
+       << "# TYPE q4engine_hy41_scheduler_prefill_steps_total counter\n"
+       << "q4engine_hy41_scheduler_prefill_steps_total " << d.prefill_steps_total << "\n"
+       << "# HELP q4engine_hy41_scheduler_multi_prefill_steps_total Scheduler steps executing two or more Hy4.1 prefill items.\n"
+       << "# TYPE q4engine_hy41_scheduler_multi_prefill_steps_total counter\n"
+       << "q4engine_hy41_scheduler_multi_prefill_steps_total " << d.multi_prefill_steps_total << "\n"
+       << "# HELP q4engine_hy41_scheduler_prefill_items_total Total Hy4.1 prefill items executed across scheduler steps.\n"
+       << "# TYPE q4engine_hy41_scheduler_prefill_items_total counter\n"
+       << "q4engine_hy41_scheduler_prefill_items_total " << d.prefill_items_total << "\n"
+       << "# HELP q4engine_hy41_scheduler_mixed_prefill_decode_steps_total Scheduler steps executing mixed Hy4.1 prefill and autoregressive decode items in one forward batch.\n"
+       << "# TYPE q4engine_hy41_scheduler_mixed_prefill_decode_steps_total counter\n"
+       << "q4engine_hy41_scheduler_mixed_prefill_decode_steps_total "
+       << d.mixed_prefill_decode_steps_total << "\n"
+       << "# HELP q4engine_hy41_dfly2_wanted_verify_rows_total Total DFly2.1 verification rows requested by active items.\n"
+       << "# TYPE q4engine_hy41_dfly2_wanted_verify_rows_total counter\n"
+       << "q4engine_hy41_dfly2_wanted_verify_rows_total " << d.dfly2_wanted_verify_rows_total << "\n"
+       << "# HELP q4engine_hy41_dfly2_actual_verify_rows_total Total DFly2.1 verification rows executed including uniform padding.\n"
+       << "# TYPE q4engine_hy41_dfly2_actual_verify_rows_total counter\n"
+       << "q4engine_hy41_dfly2_actual_verify_rows_total " << d.dfly2_actual_verify_rows_total << "\n";
+    return os.str();
+}
+
 void Hy41EngineBackend::reset_session_cache() {
     std::unique_lock<std::mutex> lock(mu_);
     ++reset_waiters_;
     cv_.notify_all();
     idle_cv_.wait(lock, [&]() {
-        return stop_ ||
-               (!worker_busy_ && incoming_queue_.empty() && active_count_ == 0 &&
-                inflight_enqueues_.load(std::memory_order_acquire) == 0);
+        // New callers wait behind reset_waiters_ and cannot publish to the
+        // queue until this reset releases mu_. Only drain submitted work.
+        return stop_ || (!worker_busy_ && incoming_queue_.empty() && active_count_ == 0);
     });
-    if (!stop_) {
+    if (!stop_ && !context_error_) {
         if (engine_ != nullptr) {
             (void)cudaStreamSynchronize(engine_->primary_stream());
         }
@@ -681,10 +801,12 @@ void Hy41EngineBackend::reset_session_cache() {
     }
     --reset_waiters_;
     cv_.notify_all();
+    if (context_error_) std::rethrow_exception(context_error_);
 }
 
 void Hy41EngineBackend::set_stage_profile_enabled(bool enabled) {
     if (engine_ != nullptr) {
+        engine_cfg_.enable_stage_profile = enabled;
         engine_->set_stage_profile_enabled(enabled);
     }
 }
@@ -699,7 +821,8 @@ std::optional<GenericStageProfileReport> Hy41EngineBackend::generic_stage_profil
     if (engine_ == nullptr) return std::nullopt;
     return GenericStageProfileReport::from_basic(
         engine_->stage_profile_report(),
-        StageProfileTextOptions{"Hy4.1 Stage Profile", /*tabular=*/false, 0u},
+        StageProfileTextOptions{"Hy4.1 Stage Profile", /*tabular=*/true,
+                                hy41::hy41_stage_profile_sub_stage_mask()},
         StageProfileJsonOptions{
             /*stages_as_object=*/true,
             /*include_per_step_us=*/false,
@@ -710,6 +833,12 @@ GenerationSummary Hy41EngineBackend::generate(const GenerationRequest& req,
                                               const TokenCallback& on_token) {
     if (req.prompt_ids.empty()) {
         throw std::invalid_argument("Hy41EngineBackend::generate: prompt_ids must not be empty");
+    }
+    if (req.prompt_ids.size() > cfg_.max_seq_len ||
+        req.max_tokens > cfg_.max_seq_len - req.prompt_ids.size()) {
+        throw std::invalid_argument(
+            "Hy41EngineBackend: prompt and requested output exceed the KV Cache token limit of " +
+            std::to_string(cfg_.max_seq_len));
     }
     for (int32_t tok : req.prompt_ids) {
         if (tok < 0 || static_cast<size_t>(tok) >= hy41::Hy41Config::kVocabSize) {
@@ -730,15 +859,15 @@ GenerationSummary Hy41EngineBackend::generate(const GenerationRequest& req,
 
     if (req.is_cancelled && req.is_cancelled()) {
         rs->summary.finish_reason = "cancelled";
+        rs->summary.queue_wait_ms = 0.0;
         return rs->summary;
     }
 
-    inflight_enqueues_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::unique_lock<std::mutex> lock(mu_);
         cv_.wait(lock, [&]() { return stop_ || reset_waiters_ == 0; });
-        if (stop_) {
-            inflight_enqueues_.fetch_sub(1, std::memory_order_acq_rel);
+        if (stop_ || context_error_) {
+            if (context_error_) std::rethrow_exception(context_error_);
             throw std::runtime_error("Hy41EngineBackend has been stopped");
         }
         rs->request_id = req.request_id != 0 ? req.request_id : next_req_id_++;
@@ -749,16 +878,32 @@ GenerationSummary Hy41EngineBackend::generate(const GenerationRequest& req,
         ++active_count_;
         metrics_.requests_active = active_count_;
     }
-    inflight_enqueues_.fetch_sub(1, std::memory_order_acq_rel);
     cv_.notify_all();
 
-    return rs->wait(req.is_cancelled, on_token, [this]() {
+    std::optional<double> callback_first_token_ms{};
+    TokenCallback tracked_cb{};
+    if (on_token) {
+        tracked_cb = [&](const GenerationToken& tok) -> bool {
+            if (!callback_first_token_ms.has_value()) {
+                callback_first_token_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - rs->t0).count();
+            }
+            return on_token(tok);
+        };
+    }
+
+    GenerationSummary out = rs->wait(req.is_cancelled, tracked_cb, [this]() {
         {
             std::lock_guard<std::mutex> lock(mu_);
             delivery_ready_ = true;
         }
         cv_.notify_all();
     });
+    if (callback_first_token_ms.has_value()) {
+        out.first_token_callback_ms = callback_first_token_ms;
+    }
+    return out;
 }
 
 void Hy41EngineBackend::execute_write_plan_pages(const WritePlan& plan, cudaStream_t stream) {
@@ -861,8 +1006,12 @@ void Hy41EngineBackend::push_emitted_token(const std::shared_ptr<RequestState>& 
     if (!rs->first_token_recorded) {
         rs->first_token_recorded = true;
         rs->t_first_token = now;
-        rs->summary.simulated_ttft_ms =
+        const double ttft_ms =
             std::chrono::duration<double, std::milli>(now - rs->t0).count();
+        rs->summary.simulated_ttft_ms = ttft_ms;
+        if (!rs->has_callback) {
+            rs->summary.first_token_callback_ms = ttft_ms;
+        }
     }
     hit_eos = is_generation_stop_token(rs->req, tok_id, default_stop_tokens_);
 
@@ -908,6 +1057,9 @@ void Hy41EngineBackend::finish_request(const std::shared_ptr<RequestState>& rs,
     }
     rs->vision_features.reset();
 
+    if (!rs->summary.queue_wait_ms.has_value()) {
+        rs->summary.queue_wait_ms = std::chrono::duration<double, std::milli>(t_end - rs->t0).count();
+    }
     rs->summary.session_id = rs->sid;
     rs->summary.wall_ms = std::chrono::duration<double, std::milli>(t_end - rs->t0).count();
     if (rs->first_token_recorded && rs->summary.output_ids.size() > 1u) {
@@ -922,6 +1074,15 @@ void Hy41EngineBackend::finish_request(const std::shared_ptr<RequestState>& rs,
 
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (err && !context_error_) {
+            try {
+                std::rethrow_exception(err);
+            } catch (const CudaError& e) {
+                if (e.context_lost()) context_error_ = err;
+            } catch (...) {
+                // Request-local failures leave the engine available.
+            }
+        }
         metrics_.prompt_tokens_total += rs->summary.prompt_tokens;
         metrics_.completion_tokens_total += rs->summary.completion_tokens;
         metrics_.dflash_drafted_tokens_total += rs->summary.dflash_drafted_tokens;
@@ -988,7 +1149,7 @@ void Hy41EngineBackend::drain_deliveries(WorkerContext& ctx, bool discard_cache)
 
 bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
                                              const std::shared_ptr<RequestState>& rs) {
-    if (!swa_mgr_.has_available_slot()) {
+    if (ctx.active_map.size() >= engine_cfg_.max_batch_size || !swa_mgr_.has_available_slot()) {
         return false;
     }
 
@@ -1003,59 +1164,42 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
                                      /*record_stats=*/false);
     }
 
-    // 显存 KV 准入水位保护：有活跃请求时，高水位下暂缓新请求准入，避免中途 KV 耗尽取消。
-    if (cfg_.kv_admission_watermark > 0.0 && !ctx.active_map.empty()) {
-        const SessionCapacitySnapshot cap = pool_->capacity_snapshot();
-        const size_t total_prompt_pages =
-            (prompt_len + hy41::kHy41PageTokens - 1u) / hy41::kHy41PageTokens;
-        const size_t matched_pages = match.matched_tokens / hy41::kHy41PageTokens;
-        const size_t needed_pages =
-            (total_prompt_pages > matched_pages) ? (total_prompt_pages - matched_pages) : 1u;
-        const size_t avail_pages = cap.free_pages + cap.reclaimable_idle_pages;
-        const size_t watermark_pages = static_cast<size_t>(
-            static_cast<double>(cap.max_pages) * cfg_.kv_admission_watermark);
-
-        bool defer = false;
-        if (needed_pages > avail_pages) {
-            defer = true;
-        } else if (needed_pages > 2u &&
-                   (cap.active_or_pinned_pages + needed_pages > watermark_pages)) {
-            defer = true;
-        }
-        if (defer) {
-            std::lock_guard<std::mutex> lock(mu_);
-            ++metrics_.kv_watermark_deferrals;
-            return false;
+    // The pool tracks pages already pinned by active and undelivered requests.
+    // Reserve the unwritten prompt and output of every active request as well.
+    const auto cap = pool_->capacity_snapshot();
+    size_t growth = 0;
+    for (const auto& [_, active] : ctx.active_map) {
+        growth += hy41_kv_growth_pages(active->committed_pos,
+                                      active->req.prompt_ids.size() + active->req.max_tokens);
+    }
+    const size_t end = prompt_len + rs->req.max_tokens;
+    const double watermark = cfg_.admission_watermark();
+    const auto fits = [&](size_t pages) {
+        return hy41_can_admit_kv(cap, growth, pages, watermark, !ctx.active_map.empty());
+    };
+    const bool cold_fits = fits(hy41_kv_growth_pages(0, end));
+    if (match.matched_tokens > 0u) {
+        const auto prefix = pool_->prefix_reservation(match);
+        // Reserve for the longest replay in case the sliding window was evicted.
+        const size_t replay = hy41_compute_prefill_recompute_start(
+            match.matched_tokens, prompt_len, /*swa_reused=*/false);
+        if (!prefix.valid || !fits(prefix.pages + hy41_kv_growth_pages(replay, end))) {
+            match = {};
         }
     }
-
-    // 多模态图像请求先执行 SigLIP2 视觉编码并计算 3D M-RoPE 位置 ID。
-    if (has_images) {
-        std::vector<hy41::Hy41GridThw> grids;
-        grids.reserve(rs->req.images.size());
-        for (const auto& img : rs->req.images) {
-            grids.push_back(hy41::Hy41GridThw{1u, img.grid_h, img.grid_w});
-        }
-        rs->prompt_pos3d = hy41::compute_hy41_3d_position_ids(
-            rs->req.prompt_ids, {}, grids, {},
-            static_cast<uint32_t>(hy41::Hy41Config::kVisionSpatialMergeSize));
-        rs->rope_delta = rs->prompt_pos3d.rope_delta;
-        rs->total_vision_tokens =
-            engine_->encode_images(rs->req.images, rs->vision_features, ctx.stream);
-        rs->consumed_vision_tokens = 0u;
-    } else {
-        rs->prompt_pos3d = hy41::compute_hy41_3d_position_ids(rs->req.prompt_ids);
-        rs->rope_delta = rs->prompt_pos3d.rope_delta;
+    if (!match.matched_tokens && !cold_fits) {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++metrics_.kv_watermark_deferrals;
+        return false;
     }
+    const auto admitted_at = std::chrono::steady_clock::now();
 
     const SessionId sid = pool_->create_session(rs->cfg_hash);
     if (sid == kInvalidSession) {
         return false;
     }
     pool_->set_active(sid, true);
-    if (!has_images) {
-        pool_->record_prefix_match_stats(match);
-    }
+    rs->sid = sid;
 
     ctx.pool_err.clear();
     size_t matched_tokens = 0u;
@@ -1063,21 +1207,57 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
         if (pool_->attach_prefix(sid, match, rs->req.prompt_ids, &ctx.pool_err)) {
             matched_tokens = match.matched_tokens;
             ++ctx.prefix_attach_epoch;
+        } else if (!cold_fits) {
+            pool_->set_active(sid, false);
+            pool_->destroy_session(sid);
+            rs->sid = kInvalidSession;
+            return false;
+        } else {
+            match = {};
         }
     }
+    if (!has_images) pool_->record_prefix_match_stats(match);
+    rs->summary.queue_wait_ms =
+        std::chrono::duration<double, std::milli>(admitted_at - rs->t0).count();
 
     const Hy41SwaAcquireResult swa =
         swa_mgr_.acquire(sid, match.source_session, matched_tokens);
     if (swa.slot < 0) {
         pool_->set_active(sid, false);
         pool_->destroy_session(sid);
+        rs->sid = kInvalidSession;
         return false;
     }
+    rs->swa_slot = swa.slot;
     if (swa.copy_from_slot >= 0) {
         engine_->copy_swa_slot_async(swa.slot, swa.copy_from_slot, ctx.stream);
     }
 
+    // Run SigLIP2 vision encoding and 3D M-RoPE position calculation only after
+    // session and sliding-window slot admission succeed so deferred retries never re-encode images.
+    if (has_images) {
+        if (rs->total_vision_tokens == 0u) {
+            std::vector<hy41::Hy41GridThw> grids;
+            grids.reserve(rs->req.images.size());
+            for (const auto& img : rs->req.images) {
+                grids.push_back(hy41::Hy41GridThw{1u, img.grid_h, img.grid_w});
+            }
+            rs->prompt_pos3d = hy41::compute_hy41_3d_position_ids(
+                rs->req.prompt_ids, {}, grids, {},
+                static_cast<uint32_t>(hy41::Hy41Config::kVisionSpatialMergeSize));
+            rs->rope_delta = rs->prompt_pos3d.rope_delta;
+            rs->total_vision_tokens =
+                engine_->encode_images(rs->req.images, rs->vision_features, ctx.stream);
+            rs->consumed_vision_tokens = 0u;
+        }
+    } else {
+        rs->prompt_pos3d = hy41::compute_hy41_3d_position_ids(rs->req.prompt_ids);
+        rs->rope_delta = rs->prompt_pos3d.rope_delta;
+    }
+
     bool swa_reused = swa.swa_reused;
+    bool tier_promoted = false;
+    bool swa_promoted_from_tier = false;
     // 若开启 L2 主机内存分页缓存且纯文本前缀有更长命中，则从主机内存读回显存页。
     if (kv_tier_ != nullptr && !has_images && matched_tokens < prompt_len) {
         const auto probe = kv_tier_->probe_prefix(
@@ -1095,8 +1275,10 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
                         prom.new_committed_tokens - matched_tokens);
                     if (pool_->commit_tokens(sid, newly_promoted, std::nullopt, &ctx.pool_err)) {
                         matched_tokens = prom.new_committed_tokens;
+                        tier_promoted = true;
                         if (prom.promoted_tail_state) {
                             swa_reused = true;
+                            swa_promoted_from_tier = true;
                         }
                     }
                 }
@@ -1110,12 +1292,25 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
         (void)pool_->rollback(sid, prefill_start, &ctx.pool_err);
     }
 
-    rs->sid = sid;
-    rs->swa_slot = swa.slot;
+    const PrefixMatchKind effective_match_kind =
+        (swa_promoted_from_tier && matched_tokens > 0u)
+            ? PrefixMatchKind::ExactResidentTail
+            : ((tier_promoted && matched_tokens > 0u && match.kind == PrefixMatchKind::Miss)
+                   ? PrefixMatchKind::AlignedPrefixHit
+                   : match.kind);
+
     rs->committed_pos = prefill_start;
-    rs->summary.prefix_match_kind = match.kind;
+    rs->summary.prefix_match_kind = effective_match_kind;
     rs->summary.prefix_matched_tokens = matched_tokens;
     rs->summary.prefill_recompute_tokens = prompt_len - prefill_start;
+    rs->summary.aligned_vllm_recompute_tokens =
+        tier_promoted ? (matched_tokens % hy41::kHy41PageTokens)
+                      : match.aligned_vllm_recompute_tokens;
+    rs->summary.resident_tail_saved_tokens =
+        swa_reused
+            ? (swa_promoted_from_tier ? (prefill_start % hy41::kHy41PageTokens)
+                                      : match.resident_tail_saved_tokens)
+            : 0u;
 
     if (prefill_start >= 1u) {
         rs->last_tok_1 = rs->req.prompt_ids[prefill_start - 1u];
@@ -1127,17 +1322,20 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
     {
         std::lock_guard<std::mutex> lock(mu_);
         metrics_.prefix_hit_tokens_total += matched_tokens;
-        if (match.kind == PrefixMatchKind::ExactResidentTail) {
+        metrics_.total_tokens_saved_by_tail += rs->summary.resident_tail_saved_tokens;
+        if (effective_match_kind == PrefixMatchKind::ExactResidentTail) {
             ++metrics_.resident_tail_hits_total;
-        } else if (match.kind == PrefixMatchKind::AlignedPrefixHit) {
+        } else if (effective_match_kind == PrefixMatchKind::AlignedPrefixHit) {
             ++metrics_.aligned_prefix_hits_total;
         } else {
             ++metrics_.prefix_misses_total;
         }
     }
 
-    ctx.sched.enqueue(rs->request_id, sid, rs->req.prompt_ids, rs->req.max_tokens,
-                      prefill_start, /*mtp_depth=*/0u);
+    if (ctx.sched.enqueue(rs->request_id, sid, rs->req.prompt_ids, rs->req.max_tokens,
+                          prefill_start, /*mtp_depth=*/0u) != ScheduleStatus::Ok) {
+        throw std::runtime_error("Hy41EngineBackend: scheduler rejected request");
+    }
     ctx.active_map.emplace(rs->request_id, rs);
     return true;
 }
@@ -1188,6 +1386,7 @@ void Hy41EngineBackend::run_prefill_item(WorkerContext& ctx,
     }
     fin.emit_all_tokens = false;
     fin.skip_lm_head = !need_emit;
+    fin.is_prefill_call = (count > 1u) && !rs->penalties_active;
     fin.sampling = rs->sampling;
     fin.uniform_u = rs->rng.next_uniform();
     if (rs->penalties_active) {
@@ -1197,6 +1396,9 @@ void Hy41EngineBackend::run_prefill_item(WorkerContext& ctx,
 
     ctx.emitted_tokens.clear();
     engine_->forward_sequence(fin, nullptr, need_emit ? &ctx.emitted_tokens : nullptr, ctx.stream);
+    rs->summary.indexpool_score_rounds += engine_->last_indexpool_score_rounds();
+    rs->summary.scratch_peak_bytes =
+        std::max(rs->summary.scratch_peak_bytes, engine_->last_scratch_peak_bytes());
 
     ctx.pool_err.clear();
     if (!pool_->commit_tokens(rs->sid, chunk_tokens, std::nullopt, &ctx.pool_err)) {
@@ -1239,6 +1441,9 @@ void Hy41EngineBackend::run_prefill_item(WorkerContext& ctx,
         ctx.sched.on_step_complete(rs->request_id, count, /*emitted_tokens=*/1u, finished);
     } else {
         if (is_last_chunk && rs->req.max_tokens == 0u) {
+            // Ensure the final prefill chunk finishes on GPU before reporting completion
+            // so cache-warmup requests do not leak GPU execution into the next request's TTFT.
+            Q4_CHECK(cudaStreamSynchronize(ctx.stream));
             rs->summary.finish_reason = "length";
             finished = true;
         }
@@ -1250,6 +1455,297 @@ void Hy41EngineBackend::run_prefill_item(WorkerContext& ctx,
     } else if (is_last_chunk) {
         // 视觉特征仅在预填充阶段使用，结束后即可释放显存。
         rs->vision_features.reset();
+    }
+}
+
+void Hy41EngineBackend::run_prefill_batch(
+    WorkerContext& ctx,
+    std::span<const PrefillBatchCandidate> batch,
+    std::span<const std::shared_ptr<RequestState>> decode_batch,
+    bool* executed_mixed) {
+    if (batch.empty() && decode_batch.empty()) return;
+
+    ctx.prefill_ready.clear();
+    ctx.ready_reqs.clear();
+    ctx.anchor_tokens.clear();
+    ctx.start_positions.clear();
+    ctx.mixed_decode_pos.clear();
+    ctx.prefill_engine_items.clear();
+    ctx.prefill_out_tokens.clear();
+
+    // Pre-allocate KV write pages per prefill item before launch; isolate single-item failures.
+    for (const auto& cand : batch) {
+        const auto& rs = cand.request;
+        try {
+            ensure_write_pages(ctx, *rs, cand.item.start_pos, cand.item.num_tokens, "batched prefill");
+        } catch (...) {
+            ctx.sched.cancel(rs->request_id);
+            finalize_request(ctx, rs, /*keep_cache=*/false, std::current_exception());
+            continue;
+        }
+        ctx.prefill_ready.push_back(cand);
+    }
+
+    // Pre-allocate KV write pages per piggybacked autoregressive decode item before launch.
+    for (const auto& rs : decode_batch) {
+        if (!rs->pending_tok.has_value()) {
+            ctx.sched.on_step_complete(rs->request_id, 0u, 0u, true);
+            finalize_request(ctx, rs, /*keep_cache=*/true, nullptr);
+            continue;
+        }
+        if (rs->summary.output_ids.size() >= rs->req.max_tokens) {
+            rs->summary.finish_reason = "length";
+            ctx.sched.on_step_complete(rs->request_id, 0u, 0u, true);
+            finalize_request(ctx, rs, /*keep_cache=*/true, nullptr);
+            continue;
+        }
+        const int32_t anchor_tok = *rs->pending_tok;
+        const size_t start = rs->committed_pos;
+        try {
+            ensure_write_pages(ctx, *rs, start, 1u, "mixed prefill-decode");
+        } catch (...) {
+            ctx.sched.cancel(rs->request_id);
+            finalize_request(ctx, rs, /*keep_cache=*/false, std::current_exception());
+            continue;
+        }
+        ctx.ready_reqs.push_back(rs);
+        ctx.anchor_tokens.push_back(anchor_tok);
+        ctx.start_positions.push_back(start);
+        ctx.mixed_decode_pos.push_back(static_cast<int32_t>(start) + rs->rope_delta);
+    }
+
+    const size_t n_prefill = ctx.prefill_ready.size();
+    const size_t n_decode = ctx.ready_reqs.size();
+    if (n_prefill == 0u && n_decode == 0u) return;
+
+    bool any_zero_max_tokens_finished = false;
+    bool any_need_emit = (n_decode > 0u);
+    for (const auto& cand : ctx.prefill_ready) {
+        const auto& rs = cand.request;
+        const size_t start = cand.item.start_pos;
+        const size_t count = cand.item.num_tokens;
+        const size_t end = start + count;
+        const bool is_last_chunk = (end >= rs->req.prompt_ids.size());
+        const bool need_emit = is_last_chunk && rs->req.max_tokens > 0u;
+        if (need_emit) any_need_emit = true;
+        if (is_last_chunk && rs->req.max_tokens == 0u) {
+            any_zero_max_tokens_finished = true;
+        }
+
+        hy41::Hy41SequenceForwardInput fin{};
+        fin.token_ids = std::span<const int32_t>(rs->req.prompt_ids.data() + start, count);
+        fin.pos_t = std::span<const int32_t>(rs->prompt_pos3d.pos_t.data() + start, count);
+        fin.pos_h = std::span<const int32_t>(rs->prompt_pos3d.pos_h.data() + start, count);
+        fin.pos_w = std::span<const int32_t>(rs->prompt_pos3d.pos_w.data() + start, count);
+        fin.start_pos = static_cast<int32_t>(start);
+        fin.prev_token_1 = rs->last_tok_1;
+        fin.prev_token_2 = rs->last_tok_2;
+        fin.swa_slot = rs->swa_slot;
+        fin.page_table = rs->pages;
+        fin.emit_all_tokens = false;
+        fin.skip_lm_head = !need_emit;
+        fin.is_prefill_call = (count > 1u);
+        fin.sampling = rs->sampling;
+        fin.uniform_u = rs->rng.next_uniform();
+        ctx.prefill_engine_items.push_back(fin);
+    }
+
+    // Append 1-token autoregressive decode items (spans point into finalized vectors above).
+    for (size_t j = 0; j < n_decode; ++j) {
+        const auto& rs = ctx.ready_reqs[j];
+        hy41::Hy41SequenceForwardInput fin{};
+        fin.token_ids = std::span<const int32_t>(&ctx.anchor_tokens[j], 1u);
+        fin.pos_t = std::span<const int32_t>(&ctx.mixed_decode_pos[j], 1u);
+        fin.pos_h = std::span<const int32_t>(&ctx.mixed_decode_pos[j], 1u);
+        fin.pos_w = std::span<const int32_t>(&ctx.mixed_decode_pos[j], 1u);
+        fin.start_pos = static_cast<int32_t>(ctx.start_positions[j]);
+        fin.prev_token_1 = rs->last_tok_1;
+        fin.prev_token_2 = rs->last_tok_2;
+        fin.swa_slot = rs->swa_slot;
+        fin.page_table = rs->pages;
+        fin.emit_all_tokens = false;
+        fin.skip_lm_head = false;
+        fin.is_prefill_call = false;
+        fin.sampling = rs->sampling;
+        fin.uniform_u = rs->rng.next_uniform();
+        ctx.prefill_engine_items.push_back(fin);
+    }
+
+    try {
+        engine_->forward_prefill_batch(
+            ctx.prefill_engine_items, ctx.prefill_out_tokens, ctx.stream);
+        if (ctx.prefill_out_tokens.size() != (n_prefill + n_decode)) {
+            throw std::runtime_error(
+                "Hy41EngineBackend: forward_prefill_batch returned " +
+                std::to_string(ctx.prefill_out_tokens.size()) + " outputs for batch size " +
+                std::to_string(n_prefill + n_decode));
+        }
+        // Synchronize when any cache-warmup request completes without an lm_head host sync.
+        if (any_zero_max_tokens_finished && !any_need_emit) {
+            Q4_CHECK(cudaStreamSynchronize(ctx.stream));
+        }
+    } catch (...) {
+        const std::exception_ptr err = std::current_exception();
+        for (const auto& cand : ctx.prefill_ready) {
+            ctx.sched.cancel(cand.request->request_id);
+            finalize_request(ctx, cand.request, /*keep_cache=*/false, err);
+        }
+        for (const auto& rs : ctx.ready_reqs) {
+            ctx.sched.cancel(rs->request_id);
+            finalize_request(ctx, rs, /*keep_cache=*/false, err);
+        }
+        ctx.prefill_ready.clear();
+        ctx.ready_reqs.clear();
+        ctx.anchor_tokens.clear();
+        ctx.start_positions.clear();
+        ctx.mixed_decode_pos.clear();
+        return;
+    }
+
+    if (executed_mixed != nullptr && n_prefill > 0u && n_decode > 0u) {
+        *executed_mixed = true;
+    }
+
+    const size_t step_ip_rounds = engine_->last_indexpool_score_rounds();
+    const size_t step_scratch_peak = engine_->last_scratch_peak_bytes();
+    size_t total_prefill_tokens = 0u;
+    size_t total_decode_tokens = 0u;
+
+    for (size_t i = 0; i < n_prefill; ++i) {
+        const auto& cand = ctx.prefill_ready[i];
+        const auto& rs = cand.request;
+        const size_t start = cand.item.start_pos;
+        const size_t count = cand.item.num_tokens;
+        const size_t end = start + count;
+        const bool is_last_chunk = (end >= rs->req.prompt_ids.size());
+        const bool need_emit = is_last_chunk && rs->req.max_tokens > 0u;
+
+        rs->summary.indexpool_score_rounds += step_ip_rounds;
+        rs->summary.scratch_peak_bytes =
+            std::max(rs->summary.scratch_peak_bytes, step_scratch_peak);
+
+        try {
+            const std::span<const int32_t> chunk_tokens(
+                rs->req.prompt_ids.data() + start, count);
+            ctx.pool_err.clear();
+            if (!pool_->commit_tokens(rs->sid, chunk_tokens, std::nullopt, &ctx.pool_err)) {
+                throw std::runtime_error(
+                    "Hy41EngineBackend: commit_tokens failed during batched prefill: " +
+                    ctx.pool_err);
+            }
+            swa_mgr_.update_committed_pos(rs->swa_slot, end);
+            rs->committed_pos = end;
+            if (count >= 2u) {
+                rs->last_tok_2 = chunk_tokens[count - 2u];
+                rs->last_tok_1 = chunk_tokens[count - 1u];
+            } else if (count == 1u) {
+                rs->last_tok_2 = rs->last_tok_1;
+                rs->last_tok_1 = chunk_tokens[0];
+            }
+            total_prefill_tokens += count;
+
+            bool finished = false;
+            if (need_emit && ctx.prefill_out_tokens[i].has_value()) {
+                const int32_t first_tok = *ctx.prefill_out_tokens[i];
+                bool hit_eos = false;
+                push_emitted_token(rs, first_tok, /*from_draft=*/false, hit_eos);
+                ++total_decode_tokens;
+                if (hit_eos) {
+                    rs->summary.finish_reason = "stop";
+                    finished = true;
+                } else if (rs->summary.output_ids.size() >= rs->req.max_tokens) {
+                    rs->summary.finish_reason = "length";
+                    finished = true;
+                } else {
+                    rs->pending_tok = first_tok;
+                }
+                ctx.sched.on_step_complete(rs->request_id, count, /*emitted_tokens=*/1u, finished);
+            } else {
+                if (is_last_chunk && rs->req.max_tokens == 0u) {
+                    rs->summary.finish_reason = "length";
+                    finished = true;
+                }
+                ctx.sched.on_step_complete(rs->request_id, count, /*emitted_tokens=*/0u, finished);
+            }
+
+            if (finished) {
+                finalize_request(ctx, rs, /*keep_cache=*/true, nullptr);
+            } else if (is_caller_cancelled(rs)) {
+                ctx.sched.cancel(rs->request_id);
+                finalize_request(ctx, rs, /*keep_cache=*/false, nullptr);
+            }
+        } catch (...) {
+            ctx.sched.cancel(rs->request_id);
+            finalize_request(ctx, rs, /*keep_cache=*/false, std::current_exception());
+        }
+    }
+
+    // Commit piggybacked autoregressive decode items using the exact same commit semantics
+    // as run_decode_batch_ar.
+    for (size_t j = 0; j < n_decode; ++j) {
+        const auto& rs = ctx.ready_reqs[j];
+        rs->summary.indexpool_score_rounds += step_ip_rounds;
+        rs->summary.scratch_peak_bytes =
+            std::max(rs->summary.scratch_peak_bytes, step_scratch_peak);
+        const int32_t anchor_tok = ctx.anchor_tokens[j];
+        const size_t start = ctx.start_positions[j];
+        try {
+            const std::array<int32_t, 1> tok_arr = {anchor_tok};
+            ctx.pool_err.clear();
+            if (!pool_->commit_tokens(rs->sid, tok_arr, std::nullopt, &ctx.pool_err)) {
+                throw std::runtime_error(
+                    "Hy41EngineBackend: commit_tokens failed during mixed prefill-decode: " +
+                    ctx.pool_err);
+            }
+            swa_mgr_.update_committed_pos(rs->swa_slot, start + 1u);
+            rs->committed_pos = start + 1u;
+            rs->last_tok_2 = rs->last_tok_1;
+            rs->last_tok_1 = anchor_tok;
+
+            const auto& out_opt = ctx.prefill_out_tokens[n_prefill + j];
+            if (!out_opt.has_value()) {
+                throw std::runtime_error(
+                    "Hy41EngineBackend: forward_prefill_batch returned empty token for mixed decode item");
+            }
+            const int32_t next_tok = *out_opt;
+            bool hit_eos = false;
+            push_emitted_token(rs, next_tok, /*from_draft=*/false, hit_eos);
+            ++total_decode_tokens;
+
+            bool finished = false;
+            if (hit_eos) {
+                rs->summary.finish_reason = "stop";
+                finished = true;
+            } else if (rs->summary.output_ids.size() >= rs->req.max_tokens) {
+                rs->summary.finish_reason = "length";
+                finished = true;
+            } else {
+                rs->pending_tok = next_tok;
+            }
+
+            ctx.sched.on_step_complete(rs->request_id, 1u, 1u, finished);
+            if (finished) {
+                finalize_request(ctx, rs, /*keep_cache=*/true, nullptr);
+            } else if (is_caller_cancelled(rs)) {
+                ctx.sched.cancel(rs->request_id);
+                finalize_request(ctx, rs, /*keep_cache=*/false, nullptr);
+            }
+        } catch (...) {
+            ctx.sched.cancel(rs->request_id);
+            finalize_request(ctx, rs, /*keep_cache=*/false, std::current_exception());
+        }
+    }
+
+    ctx.prefill_ready.clear();
+    ctx.ready_reqs.clear();
+    ctx.anchor_tokens.clear();
+    ctx.start_positions.clear();
+    ctx.mixed_decode_pos.clear();
+
+    if (total_prefill_tokens > 0u || total_decode_tokens > 0u) {
+        std::lock_guard<std::mutex> lock(mu_);
+        metrics_.prefill_tokens_total += total_prefill_tokens;
+        metrics_.decode_tokens_total += total_decode_tokens;
     }
 }
 
@@ -1303,6 +1799,11 @@ void Hy41EngineBackend::run_decode_item(WorkerContext& ctx,
             u_sample[i] = rs->rng.next_uniform();
         }
 
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            diag_.dfly2_wanted_verify_rows_total += max_step_tokens;
+            diag_.dfly2_actual_verify_rows_total += max_step_tokens;
+        }
         const auto outcome = engine_->step_dfly2_speculative(
             rs->swa_slot, rs->pages, anchor_tok,
             static_cast<int32_t>(start), rs->rope_delta,
@@ -1313,6 +1814,9 @@ void Hy41EngineBackend::run_decode_item(WorkerContext& ctx,
             std::span<const double>(u_accept.data(), want_drafts),
             std::span<const double>(u_sample.data(), want_drafts + 1u),
             want_drafts, ctx.stream);
+        rs->summary.indexpool_score_rounds += engine_->last_indexpool_score_rounds();
+        rs->summary.scratch_peak_bytes =
+            std::max(rs->summary.scratch_peak_bytes, engine_->last_scratch_peak_bytes());
 
         rs->summary.dflash_drafted_tokens += outcome.drafted;
         rs->summary.dflash_accepted_tokens += outcome.accepted;
@@ -1409,6 +1913,9 @@ void Hy41EngineBackend::run_decode_item(WorkerContext& ctx,
 
     ctx.emitted_tokens.clear();
     engine_->forward_sequence(fin, nullptr, &ctx.emitted_tokens, ctx.stream);
+    rs->summary.indexpool_score_rounds += engine_->last_indexpool_score_rounds();
+    rs->summary.scratch_peak_bytes =
+        std::max(rs->summary.scratch_peak_bytes, engine_->last_scratch_peak_bytes());
 
     ctx.pool_err.clear();
     if (!pool_->commit_tokens(rs->sid, tok_arr, std::nullopt, &ctx.pool_err)) {
@@ -1523,9 +2030,14 @@ void Hy41EngineBackend::run_decode_batch_ar(
         return;
     }
 
+    const size_t step_ip_rounds = engine_->last_indexpool_score_rounds();
+    const size_t step_scratch_peak = engine_->last_scratch_peak_bytes();
     size_t total_emitted = 0u;
     for (size_t i = 0; i < ctx.ready_reqs.size(); ++i) {
         const auto& rs = ctx.ready_reqs[i];
+        rs->summary.indexpool_score_rounds += step_ip_rounds;
+        rs->summary.scratch_peak_bytes =
+            std::max(rs->summary.scratch_peak_bytes, step_scratch_peak);
         const int32_t anchor_tok = ctx.anchor_tokens[i];
         const size_t start = ctx.start_positions[i];
         try {
@@ -1665,6 +2177,19 @@ void Hy41EngineBackend::run_decode_batch_dfly2(
 
     if (ctx.ready_reqs.empty()) return;
 
+    {
+        uint64_t wanted_rows = 0u;
+        for (uint8_t req_slots : ctx.req_want_drafts) {
+            wanted_rows += static_cast<uint64_t>(req_slots) + 1u;
+        }
+        const uint64_t actual_rows =
+            static_cast<uint64_t>(ctx.ready_reqs.size()) *
+            (static_cast<uint64_t>(batch_max_slots) + 1u);
+        std::lock_guard<std::mutex> lock(mu_);
+        diag_.dfly2_wanted_verify_rows_total += wanted_rows;
+        diag_.dfly2_actual_verify_rows_total += actual_rows;
+    }
+
     ctx.dfly2_outcomes.clear();
     try {
         engine_->step_dfly2_speculative_batch(
@@ -1685,9 +2210,14 @@ void Hy41EngineBackend::run_decode_batch_dfly2(
         return;
     }
 
+    const size_t step_ip_rounds = engine_->last_indexpool_score_rounds();
+    const size_t step_scratch_peak = engine_->last_scratch_peak_bytes();
     size_t total_emitted = 0u;
     for (size_t i = 0; i < ctx.ready_reqs.size(); ++i) {
         const auto& rs = ctx.ready_reqs[i];
+        rs->summary.indexpool_score_rounds += step_ip_rounds;
+        rs->summary.scratch_peak_bytes =
+            std::max(rs->summary.scratch_peak_bytes, step_scratch_peak);
         const int32_t anchor_tok = ctx.anchor_tokens[i];
         const size_t start = ctx.start_positions[i];
         const size_t req_slots = ctx.req_want_drafts[i];
@@ -1773,15 +2303,14 @@ void Hy41EngineBackend::run_decode_batch_dfly2(
     }
 }
 
-void Hy41EngineBackend::worker_loop() {
-    WorkerContext ctx(make_hy41_scheduler_config(cfg_, engine_cfg_), engine_->primary_stream());
-
+void Hy41EngineBackend::worker_loop(WorkerContext& ctx) {
     while (true) {
         // 1. 拉取新到达请求，空转时休眠等待唤醒。
         {
             std::unique_lock<std::mutex> lock(mu_);
-            if (ctx.active_map.empty() && ctx.pending_admissions.empty() &&
+            if (!context_error_ && ctx.active_map.empty() && ctx.pending_admissions.empty() &&
                 ctx.pending_deliveries.empty() && incoming_queue_.empty()) {
+                metrics_.scheduler_stats = ctx.sched.stats();
                 worker_busy_ = false;
                 idle_cv_.notify_all();
                 cv_.wait(lock, [&]() {
@@ -1797,6 +2326,8 @@ void Hy41EngineBackend::worker_loop() {
                 ctx.pending_admissions.push_back(std::move(incoming_queue_.front()));
                 incoming_queue_.pop_front();
             }
+            // No new work can be submitted once the device context is lost.
+            if (context_error_) break;
         }
 
         drain_deliveries(ctx, /*discard_cache=*/false);
@@ -1814,15 +2345,17 @@ void Hy41EngineBackend::worker_loop() {
         }
         ctx.to_cancel.clear();
 
-        // 3. 准入待处理请求。
-        while (!ctx.pending_admissions.empty()) {
+        // Cancel promptly even when an earlier request is waiting for capacity.
+        std::erase_if(ctx.pending_admissions, [&](const auto& rs) {
+            if (!is_caller_cancelled(rs)) return false;
+            finish_request(rs, /*cancelled=*/true, /*keep_cache=*/false, nullptr,
+                           std::chrono::steady_clock::now());
+            return true;
+        });
+
+        // Preserve FIFO order so smaller arrivals cannot starve a large request.
+        while (!ctx.pending_admissions.empty() && !context_error_) {
             auto rs = ctx.pending_admissions.front();
-            if (is_caller_cancelled(rs)) {
-                ctx.pending_admissions.pop_front();
-                finish_request(rs, /*cancelled=*/true, /*keep_cache=*/false, nullptr,
-                               std::chrono::steady_clock::now());
-                continue;
-            }
             try {
                 if (!admit_single_request(ctx, rs)) {
                     break;
@@ -1835,8 +2368,13 @@ void Hy41EngineBackend::worker_loop() {
             }
         }
 
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            metrics_.scheduler_stats = ctx.sched.stats();
+            metrics_.admission_waiting_requests = ctx.pending_admissions.size();
+            if (context_error_) continue;
+        }
         if (ctx.active_map.empty()) {
-            if (stop_ && ctx.pending_deliveries.empty()) break;
             if (!ctx.pending_deliveries.empty()) {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_.wait_for(lock, std::chrono::milliseconds(5), [&]() {
@@ -1856,22 +2394,9 @@ void Hy41EngineBackend::worker_loop() {
             ++metrics_.scheduler_steps_total;
         }
 
-        // 先处理本调度步中的所有预填充项，保持逐条独立异常隔离。
-        for (const auto& item : ctx.step_out.items) {
-            if (!item.is_prefill) continue;
-            auto it = ctx.active_map.find(item.request_id);
-            if (it == ctx.active_map.end()) continue;
-            auto rs = it->second;
-            ++rs->summary.scheduler_steps;
-            try {
-                run_prefill_item(ctx, rs, item);
-            } catch (...) {
-                ctx.sched.cancel(rs->request_id);
-                finalize_request(ctx, rs, /*keep_cache=*/false, std::current_exception());
-            }
-        }
-
-        // 收集本调度步中的所有逐词解码项，使用自适应控制器分配统一异构 DFly2.1 批次或普通批量解码。
+        // 收集本调度步中的所有预填充项与解码项，便于在开启混合批处理时将普通逐词解码合并进预填充批次。
+        ctx.prefill_candidates.clear();
+        ctx.prefill_plan_items.clear();
         ctx.dfly2_batch.clear();
         ctx.dfly2_penalty_items.clear();
         ctx.ar_batch.clear();
@@ -1887,11 +2412,28 @@ void Hy41EngineBackend::worker_loop() {
             1u, std::min<size_t>(hy41::kDfly2MaxBatchSize, engine_cfg_.max_batch_size));
 
         for (const auto& item : ctx.step_out.items) {
-            if (item.is_prefill) continue;
             auto it = ctx.active_map.find(item.request_id);
             if (it == ctx.active_map.end()) continue;
             auto rs = it->second;
             ++rs->summary.scheduler_steps;
+            if (!rs->summary.first_step_ms.has_value()) {
+                rs->summary.first_step_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - rs->t0).count();
+            }
+
+            if (item.is_prefill) {
+                const size_t cand_idx = ctx.prefill_candidates.size();
+                ctx.prefill_plan_items.push_back(Hy41PrefillPlanItem{
+                    cand_idx,
+                    item.num_tokens,
+                    rs->total_vision_tokens > 0u,
+                    rs->penalties_active,
+                });
+                ctx.prefill_candidates.push_back(
+                    PrefillBatchCandidate{std::move(rs), item});
+                continue;
+            }
 
             if (!rs->pending_tok.has_value()) {
                 ctx.sched.on_step_complete(rs->request_id, 0u, 0u, true);
@@ -1910,12 +2452,16 @@ void Hy41EngineBackend::worker_loop() {
             }
 
             const size_t start = rs->committed_pos;
+            // Batched verification writes the longest draft for every row.
+            // Keep the entire block within this request's reserved pages.
+            const size_t reserved_end = hy41_kv_growth_pages(
+                0, rs->req.prompt_ids.size() + rs->req.max_tokens) * hy41::kHy41PageTokens;
             const bool can_dfly2 =
                 dfly2_enabled && remaining >= 2u &&
-                (start + hy41::Hy41Config::kDflyBlockSize <= max_ctx);
+                (start + hy41::Hy41Config::kDflyBlockSize <= std::min(max_ctx, reserved_end));
             if (can_dfly2) {
                 const size_t max_allowed = std::min<size_t>(cfg_max_slots, remaining - 1u);
-                const size_t want_drafts = select_hy41_adaptive_dfly2_slots(
+                const size_t want_drafts = hy41_adaptive_dfly2_select_slots(
                     rs->dfly2_adaptive, active_decode_batch, max_allowed, adaptive_dfly2_enabled_);
                 // 自适应模式下投机队列超过 8 条时，高收益请求继续组成下一批 DFly2.1 图形批处理，
                 // 仅将低收益（槽位 < 4）的溢出请求转入普通解码以减少额外轮次。
@@ -1937,7 +2483,105 @@ void Hy41EngineBackend::worker_loop() {
             }
         }
 
-        // 1. 无惩罚 DFly2.1 投机解码：全部合并进统一异构批次执行。
+        const size_t prefill_items_this_step = ctx.prefill_candidates.size();
+        if (prefill_items_this_step > 0u) {
+            const size_t batch_cap =
+                std::min<size_t>(engine_cfg_.max_batch_size, hy41::kHy41MaxDecodeBatch);
+            bool any_mixed_this_step = false;
+
+            if (batch_prefill_enabled_ && enable_mixed_batch_ && !ctx.ar_batch.empty()) {
+                ctx.mixed_decode_plan_items.clear();
+                for (size_t i = 0; i < ctx.ar_batch.size(); ++i) {
+                    ctx.mixed_decode_plan_items.push_back(Hy41MixedDecodePlanItem{
+                        i,
+                        ctx.ar_batch[i]->penalties_active,
+                    });
+                }
+                const Hy41MixedBatchPlan mplan = plan_hy41_mixed_batches(
+                    ctx.prefill_plan_items,
+                    ctx.mixed_decode_plan_items,
+                    batch_prefill_enabled_,
+                    enable_mixed_batch_,
+                    batch_cap,
+                    engine_cfg_.max_batched_tokens);
+
+                for (size_t idx : mplan.solo_prefill_indices) {
+                    const auto& cand = ctx.prefill_candidates[idx];
+                    try {
+                        run_prefill_item(ctx, cand.request, cand.item);
+                    } catch (...) {
+                        ctx.sched.cancel(cand.request->request_id);
+                        finalize_request(ctx, cand.request, /*keep_cache=*/false,
+                                         std::current_exception());
+                    }
+                }
+
+                for (const auto& grp : mplan.batches) {
+                    ctx.prefill_batch_buf.clear();
+                    for (size_t idx : grp.prefill_indices) {
+                        ctx.prefill_batch_buf.push_back(ctx.prefill_candidates[idx]);
+                    }
+                    ctx.mixed_decode_buf.clear();
+                    for (size_t dec_idx : grp.decode_indices) {
+                        ctx.mixed_decode_buf.push_back(ctx.ar_batch[dec_idx]);
+                    }
+                    run_prefill_batch(
+                        ctx, ctx.prefill_batch_buf, ctx.mixed_decode_buf, &any_mixed_this_step);
+                }
+                ctx.prefill_batch_buf.clear();
+                ctx.mixed_decode_buf.clear();
+
+                // Keep only autoregressive decode items that were not piggybacked onto a prefill batch.
+                ctx.ar_batch_remaining.clear();
+                for (size_t dec_idx : mplan.remaining_decode_indices) {
+                    ctx.ar_batch_remaining.push_back(std::move(ctx.ar_batch[dec_idx]));
+                }
+                ctx.ar_batch.swap(ctx.ar_batch_remaining);
+                ctx.ar_batch_remaining.clear();
+            } else {
+                const Hy41PrefillBatchPlan pplan = plan_hy41_prefill_batches(
+                    ctx.prefill_plan_items,
+                    batch_prefill_enabled_,
+                    batch_cap,
+                    engine_cfg_.max_batched_tokens);
+
+                for (size_t idx : pplan.solo_indices) {
+                    const auto& cand = ctx.prefill_candidates[idx];
+                    try {
+                        run_prefill_item(ctx, cand.request, cand.item);
+                    } catch (...) {
+                        ctx.sched.cancel(cand.request->request_id);
+                        finalize_request(ctx, cand.request, /*keep_cache=*/false,
+                                         std::current_exception());
+                    }
+                }
+
+                for (const auto& batch_indices : pplan.batches) {
+                    ctx.prefill_batch_buf.clear();
+                    for (size_t idx : batch_indices) {
+                        ctx.prefill_batch_buf.push_back(ctx.prefill_candidates[idx]);
+                    }
+                    run_prefill_batch(ctx, ctx.prefill_batch_buf);
+                }
+                ctx.prefill_batch_buf.clear();
+            }
+            ctx.prefill_candidates.clear();
+
+            if (any_mixed_this_step) {
+                mixed_prefill_decode_steps_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            ++diag_.prefill_steps_total;
+            diag_.prefill_items_total += prefill_items_this_step;
+            if (prefill_items_this_step >= 2u) {
+                ++diag_.multi_prefill_steps_total;
+            }
+        }
+
+        // 1. 无惩罚 DFly2.1 投机解码：超过单批上限时按草稿槽位降序稳定分组，减少不同草稿长度混排填充。
+        hy41_group_dfly2_candidates_for_chunking(
+            ctx.dfly2_batch, dfly2_max_batch,
+            [](const Dfly2BatchCandidate& c) noexcept { return c.want_drafts; });
         for (size_t off = 0; off < ctx.dfly2_batch.size(); off += dfly2_max_batch) {
             const size_t n = std::min(dfly2_max_batch, ctx.dfly2_batch.size() - off);
             run_decode_batch_dfly2(
@@ -1968,7 +2612,7 @@ void Hy41EngineBackend::worker_loop() {
     }
 
     // 停机收尾：向所有未完成请求返回错误。
-    const auto stop_err = std::make_exception_ptr(
+    const auto stop_err = context_error_ ? context_error_ : std::make_exception_ptr(
         std::runtime_error("Hy41EngineBackend stopped while request was in flight"));
     for (auto& [_, rs] : ctx.active_map) {
         finish_request(rs, /*cancelled=*/true, /*keep_cache=*/false, stop_err,
@@ -1985,6 +2629,13 @@ void Hy41EngineBackend::worker_loop() {
                        pd.generated_at);
     }
     ctx.pending_deliveries.clear();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        worker_busy_ = false;
+        metrics_.scheduler_stats = {};
+        metrics_.admission_waiting_requests = 0;
+    }
+    idle_cv_.notify_all();
 }
 
 #endif // defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)

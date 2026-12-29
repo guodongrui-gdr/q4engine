@@ -246,6 +246,14 @@ struct BackendConfig {
     uint64_t config_hash = 0;
     kv_tier::KvTierConfig kv_tier{};
 
+    bool speculation_enabled = true;
+    // Shared with the serving controller. Workers sample this once per admission step.
+    std::shared_ptr<std::atomic<double>> live_watermark{};
+    double admission_watermark() const noexcept {
+        return live_watermark ? live_watermark->load(std::memory_order_relaxed)
+                              : kv_admission_watermark;
+    }
+
     bool dflash_enabled() const noexcept { return !dflash_model_dir.empty(); }
 };
 
@@ -484,6 +492,11 @@ struct GenerationSummary {
     double simulated_ttft_ms = 0.0;
     double simulated_tpot_ms = 0.0;
     double wall_ms = 0.0;
+    std::optional<double> queue_wait_ms{};
+    std::optional<double> first_step_ms{};
+    std::optional<double> first_token_callback_ms{};
+    size_t indexpool_score_rounds = 0;
+    size_t scratch_peak_bytes = 0;
 };
 
 struct BackendMetrics {
@@ -509,6 +522,7 @@ struct BackendMetrics {
     uint64_t eager_fallback_hits = 0;
     uint64_t prefix_coalesce_deferrals = 0;
     uint64_t kv_watermark_deferrals = 0;
+    size_t admission_waiting_requests = 0;
     size_t mixed_batch_steps_total = 0;
     size_t mixed_batch_decode_tokens_total = 0;
     size_t mixed_batch_prefill_tokens_total = 0;
@@ -629,13 +643,54 @@ public:
                                        const TokenCallback& on_token = {}) = 0;
     virtual void reset_session_cache() = 0;
 
+    // Some weight placements are fixed after startup. Other backends can use
+    // their registered, model-specific budget estimator.
+    virtual std::optional<BudgetSnapshot> resident_budget(const BackendConfig&) const {
+        return std::nullopt;
+    }
+    // Called only after draining all users, including metrics readers. Keep the
+    // resident weights. On failure restore the previous runtime or fail closed.
+    virtual void reconfigure(const BackendConfig&) {
+        throw std::invalid_argument("This backend requires a restart");
+    }
+
     // Optional model-agnostic stage micro-profiling interface.
     virtual void set_stage_profile_enabled(bool /*enabled*/) {}
     virtual void reset_stage_profile() {}
     virtual std::optional<GenericStageProfileReport> generic_stage_profile_report() const {
         return std::nullopt;
     }
+
+    // Optional model-specific Prometheus metrics appended to /metrics.
+    virtual std::string extra_prometheus_metrics() const { return {}; }
 };
+
+// A single Hy4.1 request can use at most the resolved KV pool, even when
+// the model supports a longer context. Other sessions may temporarily share it.
+inline size_t hy41_serving_context_limit(const IEngineBackend& backend) {
+    const auto& spec = backend.model_spec();
+    const size_t limit = std::min({spec.max_position_embeddings,
+                                   spec.session_geometry.max_context_tokens,
+                                   backend.config().max_seq_len});
+    const size_t page_tokens = spec.session_geometry.page_tokens;
+    const size_t pages = backend.budget().max_kv_pages;
+    return page_tokens && pages > limit / page_tokens ? limit : pages * page_tokens;
+}
+
+template <typename Request>
+inline void check_serve_prompt(const IEngineBackend& backend, const Request& req,
+                               size_t prompt_tokens) {
+    req.log_prompt_tokens = prompt_tokens;
+    if (backend.model_spec().arch != ModelArchitecture::Hy41Flash) return;
+    const size_t limit = hy41_serving_context_limit(backend);
+    if (prompt_tokens > limit || req.max_tokens > limit - prompt_tokens) {
+        throw std::invalid_argument(
+            "Context length exceeded. The server supports up to " + std::to_string(limit) +
+            " tokens. The prompt uses " + std::to_string(prompt_tokens) +
+            " tokens and max_tokens is " + std::to_string(req.max_tokens) +
+            ". Shorten the prompt or reduce max_tokens.");
+    }
+}
 
 // Deterministic CPU-only backend simulating exact WeightBudget + SessionPool +
 // Scheduler + MtpController behavior with zero GPU/CUDA calls.
@@ -695,6 +750,17 @@ public:
         return out;
     }
 
+    void reconfigure(const BackendConfig& next) override {
+        DryRunBackend replacement(next, spec_);
+        std::scoped_lock lock(generation_mu_, mu_);
+        cfg_ = std::move(replacement.cfg_);
+        budget_ = replacement.budget_;
+        pool_ = std::move(replacement.pool_);
+        scheduler_ = std::move(replacement.scheduler_);
+        last_session_id_ = kInvalidSession;
+        metrics_.budget = budget_;
+    }
+
     void reset_session_cache() override {
         std::lock_guard<std::mutex> generation_lock(generation_mu_);
         std::lock_guard<std::mutex> lock(mu_);
@@ -745,7 +811,7 @@ public:
                                 prompt,
                                 decode_steps,
                                 prompt.size(),
-                                cfg_.mtp_depth);
+                                cfg_.speculation_enabled ? cfg_.mtp_depth : 0);
         }
         ScheduleOutput step_out;
         for (size_t s = 0; s < decode_steps; ++s) {
@@ -887,7 +953,8 @@ public:
         }
 
         const uint64_t seed_mix = compute_prompt_seed(req);
-        MtpController mtp(req.mtp_depth, cfg_.max_seq_len);
+        const size_t mtp_depth = cfg_.speculation_enabled ? req.mtp_depth : 0;
+        MtpController mtp(mtp_depth, cfg_.max_seq_len);
         mtp.reset(req.prompt_ids.size());
 
         ScheduleOutput step_out;
@@ -898,7 +965,7 @@ public:
 
         if (req.max_tokens > 0 || !prefill_done) {
             const ScheduleStatus st = scheduler_.enqueue(
-                rid, sid, req.prompt_ids, req.max_tokens, precomputed, req.mtp_depth);
+                rid, sid, req.prompt_ids, req.max_tokens, precomputed, mtp_depth);
             if (st != ScheduleStatus::Ok) {
                 throw std::runtime_error("DryRunBackend: scheduler enqueue rejected request");
             }
@@ -936,12 +1003,12 @@ public:
                 // Decode step (with optional DFlash2 or MTP depth 0..kMaxMtpDepth simulation).
                 const size_t remaining = req.max_tokens - emitted;
                 const size_t dflash_draft_cap =
-                    cfg_.dflash_enabled() && cfg_.dflash_block_size > 1
+                    cfg_.speculation_enabled && cfg_.dflash_enabled() && cfg_.dflash_block_size > 1
                         ? (cfg_.dflash_block_size - 1u)
                         : 0u;
                 const size_t dflash_draft_count =
                     std::min(dflash_draft_cap, remaining > 0 ? remaining - 1u : 0u);
-                const size_t draft_count = std::min(req.mtp_depth, remaining > 0 ? remaining - 1 : 0);
+                const size_t draft_count = std::min(mtp_depth, remaining > 0 ? remaining - 1 : 0);
 
                 if (dflash_draft_count > 0) {
                     const size_t accepted = (summary.scheduler_steps % 3 == 0 && dflash_draft_count > 1)
@@ -1124,7 +1191,7 @@ public:
         summary.simulated_ttft_ms =
             6.0 + 0.012 * static_cast<double>(summary.prefill_recompute_tokens);
         summary.simulated_tpot_ms = summary.completion_tokens > 0
-                                        ? (2.99 / (1.0 + 0.35 * static_cast<double>(req.mtp_depth)))
+                                        ? (2.99 / (1.0 + 0.35 * static_cast<double>(mtp_depth)))
                                         : 0.0;
         const auto t1 = std::chrono::steady_clock::now();
         summary.wall_ms =
@@ -1159,6 +1226,7 @@ private:
     static SchedulerConfig make_scheduler_config(const BackendConfig& cfg,
                                                  const ModelSpec& spec) {
         SchedulerConfig sc{};
+        sc.allow_mixed_steps = cfg.enable_mixed_batch;
         sc.max_batch_size = std::max<size_t>(cfg.max_batch_size, 1);
         sc.max_batched_tokens = std::max<size_t>(cfg.max_batched_tokens, 64);
         sc.max_prefill_chunk = std::max<size_t>(cfg.max_prefill_chunk, 64);
@@ -1170,7 +1238,7 @@ private:
         sc.max_context_limit = std::max<size_t>(
             SessionGeometry::kMaxContextTokens, spec.session_geometry.max_context_tokens);
         sc.max_seq_len = std::min(cfg.max_seq_len, sc.max_context_limit);
-        sc.mtp_depth = std::min<size_t>(cfg.mtp_depth, kMaxMtpDepth);
+        sc.mtp_depth = cfg.speculation_enabled ? std::min<size_t>(cfg.mtp_depth, kMaxMtpDepth) : 0;
         return sc;
     }
 
@@ -1361,7 +1429,10 @@ inline std::string format_backend_metrics_prometheus(
        << "# HELP q4engine_session_idle_page_evictions_total Total idle KV pages evicted.\n"
        << "# TYPE q4engine_session_idle_page_evictions_total counter\n"
        << "q4engine_session_idle_page_evictions_total " << bm.session_stats.idle_page_evictions << "\n"
-       << "# HELP q4engine_scheduler_waiting_requests Requests queued in scheduler.\n"
+       << "# HELP q4engine_admission_waiting_requests Requests waiting for backend admission.\n"
+       << "# TYPE q4engine_admission_waiting_requests gauge\n"
+       << "q4engine_admission_waiting_requests " << bm.admission_waiting_requests << "\n"
+       << "# HELP q4engine_scheduler_waiting_requests Requests in the Prefill queue.\n"
        << "# TYPE q4engine_scheduler_waiting_requests gauge\n"
        << "q4engine_scheduler_waiting_requests " << bm.scheduler_stats.waiting_requests << "\n"
        << "# HELP q4engine_scheduler_active_requests Requests active in scheduler.\n"
@@ -1454,6 +1525,7 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
                    const HttpServer::StreamCallback& on_delta) -> GenerationResult {
             GenerationRequest greq{};
             greq.prompt_ids = encode_text_prefix_preserving(req.prompt);
+            check_serve_prompt(backend, req, greq.prompt_ids.size());
             greq.max_tokens = req.max_tokens;
             greq.temperature = req.sampling.temperature;
             greq.greedy = req.sampling.temperature <= 0.0;
@@ -1497,6 +1569,7 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
 
             GenerationResult out{};
             out.id = "cmpl-" + std::to_string(sum.request_id);
+            out.queue_wait_ms = sum.queue_wait_ms;
             out.text = std::move(sum.text);
             out.finish_reason = std::move(sum.finish_reason);
             out.prompt_tokens = sum.prompt_tokens;
@@ -1516,6 +1589,7 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
             }
             GenerationRequest greq{};
             greq.prompt_ids = encode_text_prefix_preserving(flattened);
+            check_serve_prompt(backend, req, greq.prompt_ids.size());
             greq.max_tokens = req.max_tokens;
             greq.temperature = req.sampling.temperature;
             greq.greedy = req.sampling.temperature <= 0.0;
@@ -1559,6 +1633,7 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
 
             GenerationResult out{};
             out.id = "chatcmpl-" + std::to_string(sum.request_id);
+            out.queue_wait_ms = sum.queue_wait_ms;
             out.text = std::move(sum.text);
             out.finish_reason = std::move(sum.finish_reason);
             out.prompt_tokens = sum.prompt_tokens;

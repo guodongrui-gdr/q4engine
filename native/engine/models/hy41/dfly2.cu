@@ -2141,7 +2141,7 @@ __global__ __launch_bounds__(128, 4) void dfly2_lc_int4_gate_up_embed_swiglu_bat
     pdl_trigger_launch();
 }
 
-// Parallel N-tiled INT4 down_proj (fixes the 1-CTA bottleneck in prof-r2 #84!):
+// Parallel N-tiled INT4 down_proj (replaces the single-CTA bottleneck):
 //   B=1: kRowsPerCta=2 -> 64 CTAs x 64 threads (2 warps/CTA, 2 KiB SMEM)
 //   B=2..8: kRowsPerCta=4 -> 32 CTAs x 128 threads (4 warps/CTA, reads down_proj ONCE across B!)
 // Each warp computes 1 row of lc_rank=128 using 128-bit streaming uint4 loads (3 iters of 8 groups)

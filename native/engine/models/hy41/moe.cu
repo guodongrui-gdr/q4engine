@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -60,7 +61,7 @@ struct alignas(16) Hy41MoeTile {
     int32_t expert_id;
     int32_t start;
     int32_t count;
-    int32_t pad;
+    int32_t pad; // 1 when this expert spans multiple tiles, 0 for a single-tile expert
 };
 
 struct Hy41MoeWorkspaceLayout {
@@ -608,6 +609,22 @@ __device__ __align__(256) float g_hy41_router_logits_bss[
 
 inline bool ptr_aligned(const void* p, size_t align) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
+}
+
+inline bool hy41_moe_l2_keep_multitile_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* val = std::getenv("Q4_HY41_MOE_L2_KEEP");
+        return !(val != nullptr && val[0] == '0' && val[1] == '\0');
+    }();
+    return enabled;
+}
+
+inline bool hy41_moe_unperm_v8_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* val = std::getenv("Q4_HY41_MOE_UNPERM_V8");
+        return !(val != nullptr && val[0] == '0' && val[1] == '\0');
+    }();
+    return enabled;
 }
 
 template <typename KernelFn, typename... Args>
@@ -2141,10 +2158,12 @@ __global__ void __launch_bounds__(512, 1) hy41_moe_fused_bucket_kernel(
     if (tid == E - 1) {
         *num_tiles = warp_t_base + wt;
     }
+    const int32_t multi_tile = (nt > 1) ? 1 : 0;
     for (int t = 0; t < nt; ++t) {
         const int32_t start_rel = t << tile_shift;
         const int32_t rem = c - start_rel;
-        tiles[my_toff + t] = Hy41MoeTile{tid, my_off + start_rel, (rem < tile_m) ? rem : tile_m, 0};
+        tiles[my_toff + t] =
+            Hy41MoeTile{tid, my_off + start_rel, (rem < tile_m) ? rem : tile_m, multi_tile};
     }
     __syncthreads();
 
@@ -2264,10 +2283,12 @@ __global__ void __launch_bounds__(512, 1) hy41_moe_prefix_sum_tiles_kernel(
         expert_offsets[E] = warp_c_base + wc;
         *num_tiles = warp_t_base + wt;
     }
+    const int32_t multi_tile = (nt > 1) ? 1 : 0;
     for (int t = 0; t < nt; ++t) {
         const int32_t start_rel = t << tile_shift;
         const int32_t rem = c - start_rel;
-        tiles[my_toff + t] = Hy41MoeTile{tid, my_off + start_rel, (rem < tile_m) ? rem : tile_m, 0};
+        tiles[my_toff + t] =
+            Hy41MoeTile{tid, my_off + start_rel, (rem < tile_m) ? rem : tile_m, multi_tile};
     }
 }
 
@@ -2455,13 +2476,13 @@ __device__ __forceinline__ void dev_dot64_int4_v8_2rows_c14(
 
 // Sparse count = 1..4 register-tiled 256-bit GEMV for grouped gate_up (64 pairs/CTA).
 // Unpacks each word pair once across all tokens in registers (zero hoisted-shift blowup).
-template <bool kRepacked>
+template <bool kRepacked, int kActStride = 64>
 __device__ __forceinline__ void dev_grouped_gate_up_sparse_v8(
     const __nv_bfloat16* __restrict__ routed_in_bf16,
     const int32_t* __restrict__ s_tok_ids,
     const int32_t* __restrict__ gate_up_packed,
     const __nv_bfloat16* __restrict__ gate_up_scale_bf16,
-    __nv_bfloat16 (*s_act)[64],
+    __nv_bfloat16 (*s_act)[kActStride],
     __nv_bfloat16* __restrict__ sorted_act_bf16,
     int expert_id,
     int tile_row_base,
@@ -2471,6 +2492,7 @@ __device__ __forceinline__ void dev_grouped_gate_up_sparse_v8(
     int moe_intermediate_size,
     float swiglu_limit,
     int tid) noexcept {
+    static_assert((kActStride % 8) == 0, "s_act row stride must be 16-byte aligned");
     const int qw = tid >> 3;   // 0..31 quarter-warps per CTA
     const int qlane = tid & 7; // 0..7
     const int g_off = qlane >> 1;
@@ -3054,7 +3076,8 @@ __global__ void __launch_bounds__(256, (kTileM <= 16) ? 3 : 2) hy41_moe_grouped_
         (count <= 4) &&
         ((num_groups & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(gate_up_packed) & 31u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(routed_in_bf16) & 31u) == 0u);
+        ((reinterpret_cast<uintptr_t>(routed_in_bf16) & 31u) == 0u) &&
+        (ld_global_ca_i32(&tiles[tile_idx].pad) == 0);
 
     if (can_v8_sparse) {
         dev_grouped_gate_up_sparse_v8<kRepacked>(
@@ -3314,6 +3337,7 @@ __global__ void __launch_bounds__(256, (kTileM <= 16) ? 3 : 2) hy41_moe_grouped_
     const int tile_h_base = static_cast<int>(blockIdx.x) * 128;
     const int num_groups = moe_intermediate_size >> 7;
     const bool can_v8_sparse =
+        (raw_tile.w == 0u) &&
         (count <= 4) &&
         ((num_groups & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(down_packed) & 31u) == 0u) &&
@@ -3386,7 +3410,24 @@ __global__ void __launch_bounds__(256, (kTileM <= 16) ? 3 : 2) hy41_moe_grouped_
 //     - Fine-grained kNTiles = 1, 2, 4, 6, 8 (8, 16, 32, 48, 64 tokens) with
 //       zero-prmt interleaved INT4 unpack, 16-row tiled scales, strict FP32 accum.
 // ============================================================================
-template <int kNTiles, bool kRepacked>
+// Load a pair of 128-bit weight vectors: retain in L2 for multi-tile hot experts so
+// sibling tiles hit L2, and evict-first for single-tile cold experts to avoid L2 thrash.
+__device__ __forceinline__ void dev_ld_w_pair_tc64_u4(
+    const uint4* __restrict__ w0_addr,
+    const uint4* __restrict__ w1_addr,
+    bool l2_keep,
+    uint4& w0_out,
+    uint4& w1_out) noexcept {
+    if (l2_keep) {
+        w0_out = ld_na_128b_u4(w0_addr);
+        w1_out = ld_na_128b_u4(w1_addr);
+    } else {
+        w0_out = ld_na_ef_128b_u4(w0_addr);
+        w1_out = ld_na_ef_128b_u4(w1_addr);
+    }
+}
+
+template <int kNTiles, bool kRepacked, bool kDoubleBufX = true>
 __device__ __forceinline__ void dev_w4a16_mma_word_step_tc64(
     uint32_t w0_word,
     uint32_t w1_word,
@@ -3400,11 +3441,10 @@ __device__ __forceinline__ void dev_w4a16_mma_word_step_tc64(
     dev_unpack_int4x8_bf16x2<kRepacked>(w0_word, a0_0, a2_0, a0_1, a2_1);
     dev_unpack_int4x8_bf16x2<kRepacked>(w1_word, a1_0, a3_0, a1_1, a3_1);
 
+    const int su4 = ((w_idx ^ (g & 1)) << 2) | t;
     #pragma unroll
     for (int h = 0; h < kNTiles; ++h) {
-        const int col = h * 8 + g;
-        const int su4 = ((w_idx ^ (col & 1)) << 2) | t;
-        const uint4 xv = s_x[col][su4];
+        const uint4 xv = s_x[h * 8 + g][su4];
         q4::engine::mma_m16n8k16_bf16_f32(
             gd[h][0], gd[h][1], gd[h][2], gd[h][3],
             a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
@@ -3424,6 +3464,7 @@ __device__ __forceinline__ void dev_w4a16_mma_group_accum_tc64(
     int t,
     float (&total)[kNTiles][4]) noexcept {
     if constexpr (kNTiles <= 4) {
+        // Single pass unpacks each INT4 weight word once across all N-tiles (up to 32 tokens).
         float gd[kNTiles][4];
         #pragma unroll
         for (int h = 0; h < kNTiles; ++h) {
@@ -3433,8 +3474,11 @@ __device__ __forceinline__ void dev_w4a16_mma_group_accum_tc64(
             gd[h][3] = 0.0f;
         }
         dev_w4a16_mma_word_step_tc64<kNTiles, kRepacked>(w0_u4.x, w1_u4.x, s_x, 0, g, t, gd);
+        asm volatile("" : "+r"(w0_u4.y), "+r"(w1_u4.y));
         dev_w4a16_mma_word_step_tc64<kNTiles, kRepacked>(w0_u4.y, w1_u4.y, s_x, 1, g, t, gd);
+        asm volatile("" : "+r"(w0_u4.z), "+r"(w1_u4.z));
         dev_w4a16_mma_word_step_tc64<kNTiles, kRepacked>(w0_u4.z, w1_u4.z, s_x, 2, g, t, gd);
+        asm volatile("" : "+r"(w0_u4.w), "+r"(w1_u4.w));
         dev_w4a16_mma_word_step_tc64<kNTiles, kRepacked>(w0_u4.w, w1_u4.w, s_x, 3, g, t, gd);
         const float2 sf = __bfloat1622float2(s01);
         #pragma unroll
@@ -3445,41 +3489,56 @@ __device__ __forceinline__ void dev_w4a16_mma_group_accum_tc64(
             total[h][3] = fmaf(gd[h][3], sf.y, total[h][3]);
         }
     } else {
-        // 2-N-tile chunks bound peak gd (8 regs) and prevent cross-chunk CSE -> STACK:0.
-        constexpr int kChunks = kNTiles / 2;
+        // Use 3-N-tile chunks for kNTiles=6 (1.5x fewer unpacks) and 2-N-tile chunks for
+        // kNTiles=8 so peak registers stay <= 128 for 2 CTAs/SM with zero spills.
+        constexpr int kChunkTiles = (kNTiles == 6) ? 3 : 2;
+        static_assert((kNTiles % kChunkTiles) == 0, "kNTiles > 4 must divide evenly by kChunkTiles");
+        constexpr int kChunks = kNTiles / kChunkTiles;
         #pragma unroll
         for (int ch = 0; ch < kChunks; ++ch) {
             if (ch > 0) {
                 asm volatile("" : "+r"(w0_u4.x), "+r"(w0_u4.y), "+r"(w0_u4.z), "+r"(w0_u4.w),
                                   "+r"(w1_u4.x), "+r"(w1_u4.y), "+r"(w1_u4.z), "+r"(w1_u4.w));
             }
-            float gd[2][4];
-            gd[0][0] = 0.0f; gd[0][1] = 0.0f; gd[0][2] = 0.0f; gd[0][3] = 0.0f;
-            gd[1][0] = 0.0f; gd[1][1] = 0.0f; gd[1][2] = 0.0f; gd[1][3] = 0.0f;
-            const uint4 (*s_x_ch)[16] = &s_x[ch * 16];
-            dev_w4a16_mma_word_step_tc64<2, kRepacked>(
+            float gd[kChunkTiles][4];
+            #pragma unroll
+            for (int h = 0; h < kChunkTiles; ++h) {
+                gd[h][0] = 0.0f;
+                gd[h][1] = 0.0f;
+                gd[h][2] = 0.0f;
+                gd[h][3] = 0.0f;
+            }
+            const uint4 (*s_x_ch)[16] = &s_x[ch * (kChunkTiles * 8)];
+            dev_w4a16_mma_word_step_tc64<kChunkTiles, kRepacked, false>(
                 w0_u4.x, w1_u4.x, s_x_ch, 0, g, t, gd);
-            asm volatile("" : "+f"(gd[0][0]), "+f"(gd[1][0]));
-            dev_w4a16_mma_word_step_tc64<2, kRepacked>(
+            asm volatile("" : "+r"(w0_u4.y), "+r"(w1_u4.y));
+            dev_w4a16_mma_word_step_tc64<kChunkTiles, kRepacked, false>(
                 w0_u4.y, w1_u4.y, s_x_ch, 1, g, t, gd);
-            asm volatile("" : "+f"(gd[0][0]), "+f"(gd[1][0]));
-            dev_w4a16_mma_word_step_tc64<2, kRepacked>(
+            asm volatile("" : "+r"(w0_u4.z), "+r"(w1_u4.z));
+            dev_w4a16_mma_word_step_tc64<kChunkTiles, kRepacked, false>(
                 w0_u4.z, w1_u4.z, s_x_ch, 2, g, t, gd);
-            asm volatile("" : "+f"(gd[0][0]), "+f"(gd[1][0]));
-            dev_w4a16_mma_word_step_tc64<2, kRepacked>(
+            asm volatile("" : "+r"(w0_u4.w), "+r"(w1_u4.w));
+            dev_w4a16_mma_word_step_tc64<kChunkTiles, kRepacked, false>(
                 w0_u4.w, w1_u4.w, s_x_ch, 3, g, t, gd);
             uint32_t s01_u = dev_bf162_to_u32(s01);
             asm volatile("" : "+r"(s01_u));
             const float2 sf = __bfloat1622float2(dev_u32_to_bf162(s01_u));
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int dst = ch * 2 + h;
+            for (int h = 0; h < kChunkTiles; ++h) {
+                const int dst = ch * kChunkTiles + h;
                 total[dst][0] = fmaf(gd[h][0], sf.x, total[dst][0]);
                 total[dst][1] = fmaf(gd[h][1], sf.x, total[dst][1]);
                 total[dst][2] = fmaf(gd[h][2], sf.y, total[dst][2]);
                 total[dst][3] = fmaf(gd[h][3], sf.y, total[dst][3]);
             }
-            asm volatile("" : "+f"(total[ch * 2][0]), "+f"(total[ch * 2 + 1][0]));
+            if constexpr (kChunkTiles == 3) {
+                asm volatile("" : "+f"(total[ch * kChunkTiles + 0][0]),
+                                  "+f"(total[ch * kChunkTiles + 1][0]),
+                                  "+f"(total[ch * kChunkTiles + 2][0]));
+            } else {
+                asm volatile("" : "+f"(total[ch * kChunkTiles + 0][0]),
+                                  "+f"(total[ch * kChunkTiles + 1][0]));
+            }
         }
     }
 }
@@ -3493,6 +3552,7 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_gate_up(
     uint4 (*s_x)[64][16],
     int moe_hidden_size,
     int count,
+    bool l2_keep,
     float (&total)[kNTiles][4]) noexcept {
     #pragma unroll
     for (int h = 0; h < kNTiles; ++h) {
@@ -3540,8 +3600,8 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_gate_up(
     const __nv_bfloat16* scg = sc0_ptr;
 
     issue_x_stage(0, 0);
-    uint4 w0_u4 = ld_na_ef_128b_u4(wg);
-    uint4 w1_u4 = ld_na_ef_128b_u4(wg + (moe_hidden_size >> 2));
+    uint4 w0_u4, w1_u4;
+    dev_ld_w_pair_tc64_u4(wg, wg + (moe_hidden_size >> 2), l2_keep, w0_u4, w1_u4);
     __nv_bfloat162 s01 = __halves2bfloat162(__ldg(scg), __ldg(scg + sc_row8_off));
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
@@ -3556,8 +3616,7 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_gate_up(
             issue_x_stage(nxt, grp + 1);
             wg += 4;
             scg += kScStep;
-            nw0 = ld_na_ef_128b_u4(wg);
-            nw1 = ld_na_ef_128b_u4(wg + (moe_hidden_size >> 2));
+            dev_ld_w_pair_tc64_u4(wg, wg + (moe_hidden_size >> 2), l2_keep, nw0, nw1);
             ns01 = __halves2bfloat162(__ldg(scg), __ldg(scg + sc_row8_off));
         }
 
@@ -3579,7 +3638,7 @@ template <int kNTiles>
 __device__ __forceinline__ void dev_gate_up_epilogue_tc64(
     float (&total)[kNTiles][4],
     float (&s_up)[64][65],
-    __nv_bfloat16 (*s_act)[64],
+    __nv_bfloat16 (*s_act)[72],
     const Hy41MoeTile* __restrict__ tiles,
     __nv_bfloat16* __restrict__ sorted_act_bf16,
     int moe_intermediate_size,
@@ -3664,7 +3723,8 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
     __nv_bfloat16* __restrict__ sorted_act_bf16,
     int moe_hidden_size,
     int moe_intermediate_size,
-    float swiglu_limit) {
+    float swiglu_limit,
+    bool enable_l2_keep) {
     q4::engine::pdl_wait_primary();
 
     const int tile_idx = static_cast<int>(blockIdx.y);
@@ -3677,13 +3737,16 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
     const int expert_id = static_cast<int>(raw_tile.x);
     const int start = static_cast<int>(raw_tile.y);
     const int count = static_cast<int>(raw_tile.z);
+    const bool use_l2_keep = (raw_tile.w != 0u) && enable_l2_keep;
 
     __shared__ int32_t s_tok_ids[64];
     __shared__ __align__(16) union {
         uint4 s_x[2][64][16];
         struct {
             float s_up[64][65];
-            __nv_bfloat16 s_act[64][64];
+            // Padded by 8 BF16 (16 bytes) per row to avoid 4-way shared memory bank
+            // conflicts while keeping 16-byte alignment for vectorized stores.
+            __nv_bfloat16 s_act[64][72];
         } epi;
     } smem_stage;
 
@@ -3695,6 +3758,22 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
 
     const int tile_row_base = static_cast<int>(blockIdx.x) * 64;
     const int num_groups = moe_hidden_size >> 7;
+    const bool can_v8_sparse =
+        (raw_tile.w == 0u) &&
+        (count <= 4) &&
+        ((num_groups & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(gate_up_packed) & 31u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(routed_in_bf16) & 31u) == 0u);
+
+    if (can_v8_sparse) {
+        dev_grouped_gate_up_sparse_v8<kRepacked, 72>(
+            routed_in_bf16, s_tok_ids, gate_up_packed, gate_up_scale_bf16,
+            smem_stage.epi.s_act, sorted_act_bf16,
+            expert_id, tile_row_base, start, count,
+            moe_hidden_size, moe_intermediate_size, swiglu_limit, tid);
+        return;
+    }
+
     const int warp_id = tid >> 5;
     const int is_up = warp_id >> 2;
     const int sub_warp = warp_id & 3;
@@ -3715,7 +3794,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
         float total[1][4];
         dev_w4a16_kloop_tc64_gate_up<1, kRepacked>(
             routed_in_bf16, s_tok_ids, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_hidden_size, count, total);
+            smem_stage.s_x, moe_hidden_size, count, use_l2_keep, total);
         dev_gate_up_epilogue_tc64<1>(
             total, smem_stage.epi.s_up, smem_stage.epi.s_act, tiles, sorted_act_bf16,
             moe_intermediate_size, count, swiglu_limit);
@@ -3723,7 +3802,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
         float total[2][4];
         dev_w4a16_kloop_tc64_gate_up<2, kRepacked>(
             routed_in_bf16, s_tok_ids, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_hidden_size, count, total);
+            smem_stage.s_x, moe_hidden_size, count, use_l2_keep, total);
         dev_gate_up_epilogue_tc64<2>(
             total, smem_stage.epi.s_up, smem_stage.epi.s_act, tiles, sorted_act_bf16,
             moe_intermediate_size, count, swiglu_limit);
@@ -3731,7 +3810,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
         float total[4][4];
         dev_w4a16_kloop_tc64_gate_up<4, kRepacked>(
             routed_in_bf16, s_tok_ids, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_hidden_size, count, total);
+            smem_stage.s_x, moe_hidden_size, count, use_l2_keep, total);
         dev_gate_up_epilogue_tc64<4>(
             total, smem_stage.epi.s_up, smem_stage.epi.s_act, tiles, sorted_act_bf16,
             moe_intermediate_size, count, swiglu_limit);
@@ -3739,7 +3818,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
         float total[6][4];
         dev_w4a16_kloop_tc64_gate_up<6, kRepacked>(
             routed_in_bf16, s_tok_ids, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_hidden_size, count, total);
+            smem_stage.s_x, moe_hidden_size, count, use_l2_keep, total);
         dev_gate_up_epilogue_tc64<6>(
             total, smem_stage.epi.s_up, smem_stage.epi.s_act, tiles, sorted_act_bf16,
             moe_intermediate_size, count, swiglu_limit);
@@ -3747,7 +3826,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
         float total[8][4];
         dev_w4a16_kloop_tc64_gate_up<8, kRepacked>(
             routed_in_bf16, s_tok_ids, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_hidden_size, count, total);
+            smem_stage.s_x, moe_hidden_size, count, use_l2_keep, total);
         dev_gate_up_epilogue_tc64<8>(
             total, smem_stage.epi.s_up, smem_stage.epi.s_act, tiles, sorted_act_bf16,
             moe_intermediate_size, count, swiglu_limit);
@@ -3757,12 +3836,13 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_gate_up_tc64_kernel(
 template <int kNTiles, bool kRepacked>
 __device__ __forceinline__ void dev_w4a16_kloop_tc64_down(
     const __nv_bfloat16* __restrict__ sorted_act_bf16,
-    const Hy41MoeTile* __restrict__ tiles,
+    int start,
     const uint4* __restrict__ w0_ptr,
     const __nv_bfloat16* __restrict__ sc0_ptr,
     uint4 (*s_x)[64][16],
     int moe_intermediate_size,
     int count,
+    bool l2_keep,
     float (&total)[kNTiles][4]) noexcept {
     #pragma unroll
     for (int h = 0; h < kNTiles; ++h) {
@@ -3781,6 +3861,11 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_down(
     constexpr int kScStep = dev_scale_step<kRepacked>();
     constexpr int kLoadIters = (kNTiles + 1) / 2;
 
+    // Hoist the tile's starting row offset out of the K-group loop.
+    const uint4* x_tile_u4 = reinterpret_cast<const uint4*>(
+        sorted_act_bf16 +
+        static_cast<int64_t>(start) * static_cast<int64_t>(moe_intermediate_size));
+
     auto issue_x_stage = [&](int stage, int grp) {
         int tid_x;
         asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid_x));
@@ -3788,20 +3873,17 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_down(
         const int u4_idx = tid_x & 15;
         const int su4 = (((u4_idx & 3) ^ (col0 & 1)) << 2) | (u4_idx >> 2);
         const int x_u4_stride = moe_intermediate_size >> 3;
-        int start_val = ld_global_ca_i32(&tiles[static_cast<int>(blockIdx.y)].start);
-        asm volatile("" : "+r"(start_val));
-        const uint4* x_grp =
-            reinterpret_cast<const uint4*>(sorted_act_bf16) + (grp << 4) + u4_idx;
+        const uint4* x_grp = x_tile_u4 + (grp << 4) + u4_idx;
         #pragma unroll
         for (int it = 0; it < kLoadIters; ++it) {
             const int col = col0 + it * 16;
             if (col < kNTiles * 8) {
                 if (col < count) {
                     const int64_t tok_off =
-                        static_cast<int64_t>(start_val + col) * static_cast<int64_t>(x_u4_stride);
+                        static_cast<int64_t>(col) * static_cast<int64_t>(x_u4_stride);
                     dev_cp_async16_ca_z(&s_x[stage][col][su4], x_grp + tok_off, true);
                 } else if (grp < 2) {
-                    dev_cp_async16_ca_z(&s_x[stage][col][su4], sorted_act_bf16, false);
+                    dev_cp_async16_ca_z(&s_x[stage][col][su4], x_tile_u4, false);
                 }
             }
         }
@@ -3812,8 +3894,8 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_down(
     const __nv_bfloat16* scg = sc0_ptr;
 
     issue_x_stage(0, 0);
-    uint4 w0_u4 = ld_na_ef_128b_u4(wg);
-    uint4 w1_u4 = ld_na_ef_128b_u4(wg + (moe_intermediate_size >> 2));
+    uint4 w0_u4, w1_u4;
+    dev_ld_w_pair_tc64_u4(wg, wg + (moe_intermediate_size >> 2), l2_keep, w0_u4, w1_u4);
     __nv_bfloat162 s01 = __halves2bfloat162(__ldg(scg), __ldg(scg + sc_row8_off));
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
@@ -3828,8 +3910,7 @@ __device__ __forceinline__ void dev_w4a16_kloop_tc64_down(
             issue_x_stage(nxt, grp + 1);
             wg += 4;
             scg += kScStep;
-            nw0 = ld_na_ef_128b_u4(wg);
-            nw1 = ld_na_ef_128b_u4(wg + (moe_intermediate_size >> 2));
+            dev_ld_w_pair_tc64_u4(wg, wg + (moe_intermediate_size >> 2), l2_keep, nw0, nw1);
             ns01 = __halves2bfloat162(__ldg(scg), __ldg(scg + sc_row8_off));
         }
 
@@ -3961,7 +4042,8 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_down_tc64_kernel(
     const float* __restrict__ sorted_weights,
     OutT* __restrict__ down_partials,
     int moe_hidden_size,
-    int moe_intermediate_size) {
+    int moe_intermediate_size,
+    bool enable_l2_keep) {
     q4::engine::pdl_wait_primary();
 
     const int tile_idx = static_cast<int>(blockIdx.y);
@@ -3974,6 +4056,7 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_down_tc64_kernel(
     const int expert_id = static_cast<int>(raw_tile.x);
     const int start = static_cast<int>(raw_tile.y);
     const int count = static_cast<int>(raw_tile.z);
+    const bool use_l2_keep = (raw_tile.w != 0u) && enable_l2_keep;
 
     constexpr int kOutStageCols = std::is_same_v<OutT, float> ? 32 : 64;
     __shared__ float s_w[64];
@@ -3990,6 +4073,22 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_down_tc64_kernel(
 
     const int tile_h_base = static_cast<int>(blockIdx.x) * 128;
     const int num_groups = moe_intermediate_size >> 7;
+    const bool can_v8_sparse =
+        (raw_tile.w == 0u) &&
+        (count <= 4) &&
+        ((num_groups & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(down_packed) & 31u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(sorted_act_bf16) & 31u) == 0u);
+
+    if (can_v8_sparse) {
+        dev_grouped_down_sparse_v8<kRepacked, OutT>(
+            sorted_act_bf16, down_packed, down_scale_bf16,
+            s_w, smem_stage.s_out, down_partials,
+            expert_id, tile_h_base, start, count,
+            moe_hidden_size, moe_intermediate_size);
+        return;
+    }
+
     const int warp_id = tid >> 5; // 0..7 -> 128 output rows/CTA
     const int g = (tid & 31) >> 2;
 
@@ -4006,40 +4105,40 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_down_tc64_kernel(
     if (count <= 8) {
         float total[1][4];
         dev_w4a16_kloop_tc64_down<1, kRepacked>(
-            sorted_act_bf16, tiles, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_intermediate_size, count, total);
+            sorted_act_bf16, start, w0_ptr, sc0_ptr,
+            smem_stage.s_x, moe_intermediate_size, count, use_l2_keep, total);
         dev_down_epilogue_tc64<1, OutT>(
             total, s_w, smem_stage.s_out, tiles, down_partials,
             moe_hidden_size, count);
     } else if (count <= 16) {
         float total[2][4];
         dev_w4a16_kloop_tc64_down<2, kRepacked>(
-            sorted_act_bf16, tiles, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_intermediate_size, count, total);
+            sorted_act_bf16, start, w0_ptr, sc0_ptr,
+            smem_stage.s_x, moe_intermediate_size, count, use_l2_keep, total);
         dev_down_epilogue_tc64<2, OutT>(
             total, s_w, smem_stage.s_out, tiles, down_partials,
             moe_hidden_size, count);
     } else if (count <= 32) {
         float total[4][4];
         dev_w4a16_kloop_tc64_down<4, kRepacked>(
-            sorted_act_bf16, tiles, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_intermediate_size, count, total);
+            sorted_act_bf16, start, w0_ptr, sc0_ptr,
+            smem_stage.s_x, moe_intermediate_size, count, use_l2_keep, total);
         dev_down_epilogue_tc64<4, OutT>(
             total, s_w, smem_stage.s_out, tiles, down_partials,
             moe_hidden_size, count);
     } else if (count <= 48) {
         float total[6][4];
         dev_w4a16_kloop_tc64_down<6, kRepacked>(
-            sorted_act_bf16, tiles, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_intermediate_size, count, total);
+            sorted_act_bf16, start, w0_ptr, sc0_ptr,
+            smem_stage.s_x, moe_intermediate_size, count, use_l2_keep, total);
         dev_down_epilogue_tc64<6, OutT>(
             total, s_w, smem_stage.s_out, tiles, down_partials,
             moe_hidden_size, count);
     } else {
         float total[8][4];
         dev_w4a16_kloop_tc64_down<8, kRepacked>(
-            sorted_act_bf16, tiles, w0_ptr, sc0_ptr,
-            smem_stage.s_x, moe_intermediate_size, count, total);
+            sorted_act_bf16, start, w0_ptr, sc0_ptr,
+            smem_stage.s_x, moe_intermediate_size, count, use_l2_keep, total);
         dev_down_epilogue_tc64<8, OutT>(
             total, s_w, smem_stage.s_out, tiles, down_partials,
             moe_hidden_size, count);
@@ -4049,6 +4148,87 @@ __global__ void __launch_bounds__(256, 2) hy41_moe_grouped_down_tc64_kernel(
 // ============================================================================
 // 5. Deterministic Unpermute-Reduce Kernel (M >= 2, zero atomics, strict FP32)
 // ============================================================================
+
+// Single-CTA 96-thread (3-warp) 256-bit streaming specialization for 1536-channel BF16
+// partials: each thread reads 16 BF16 elements (32 bytes) per expert with L1-bypass
+// evict-first loads, accumulates all top_k partials in FP32, and writes two 128-bit stores.
+__global__ void __launch_bounds__(96) hy41_moe_unpermute_reduce_bf16_h1536_v8_kernel(
+    const __nv_bfloat16* __restrict__ down_partials,
+    const int32_t* __restrict__ inverse_map,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int top_k) {
+    q4::engine::pdl_wait_primary();
+
+    extern __shared__ int32_t s_inv[];
+
+    const int token_idx = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int64_t slot_base = static_cast<int64_t>(token_idx) * static_cast<int64_t>(top_k);
+    for (int s = tid; s < top_k; s += 96) {
+        s_inv[s] = ld_global_ca_i32(inverse_map + slot_base + s);
+    }
+    __syncthreads();
+
+    // 1536 BF16 = 192 uint4 = 96 x 256-bit vectors per partial row.
+    constexpr int kRowU4Stride = 192;
+    const int col_u4 = tid << 1;
+    const uint4* src_base = reinterpret_cast<const uint4*>(down_partials) + col_u4;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    float s8 = 0.0f, s9 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+    float s12 = 0.0f, s13 = 0.0f, s14 = 0.0f, s15 = 0.0f;
+
+    #pragma unroll 2
+    for (int s = 0; s < top_k; ++s) {
+        const int32_t pos = s_inv[s];
+        if (pos >= 0) {
+            uint4 raw0, raw1;
+            ld_na_ef_v8(src_base + static_cast<int64_t>(pos) * kRowU4Stride, raw0, raw1);
+            const float2 a0 = __bfloat1622float2(dev_u32_to_bf162(raw0.x));
+            const float2 a1 = __bfloat1622float2(dev_u32_to_bf162(raw0.y));
+            const float2 a2 = __bfloat1622float2(dev_u32_to_bf162(raw0.z));
+            const float2 a3 = __bfloat1622float2(dev_u32_to_bf162(raw0.w));
+            const float2 b0 = __bfloat1622float2(dev_u32_to_bf162(raw1.x));
+            const float2 b1 = __bfloat1622float2(dev_u32_to_bf162(raw1.y));
+            const float2 b2 = __bfloat1622float2(dev_u32_to_bf162(raw1.z));
+            const float2 b3 = __bfloat1622float2(dev_u32_to_bf162(raw1.w));
+            s0 += a0.x;
+            s1 += a0.y;
+            s2 += a1.x;
+            s3 += a1.y;
+            s4 += a2.x;
+            s5 += a2.y;
+            s6 += a3.x;
+            s7 += a3.y;
+            s8 += b0.x;
+            s9 += b0.y;
+            s10 += b1.x;
+            s11 += b1.y;
+            s12 += b2.x;
+            s13 += b2.y;
+            s14 += b3.x;
+            s15 += b3.y;
+        }
+    }
+
+    uint4 out0, out1;
+    out0.x = dev_bf162_to_u32(__floats2bfloat162_rn(s0, s1));
+    out0.y = dev_bf162_to_u32(__floats2bfloat162_rn(s2, s3));
+    out0.z = dev_bf162_to_u32(__floats2bfloat162_rn(s4, s5));
+    out0.w = dev_bf162_to_u32(__floats2bfloat162_rn(s6, s7));
+    out1.x = dev_bf162_to_u32(__floats2bfloat162_rn(s8, s9));
+    out1.y = dev_bf162_to_u32(__floats2bfloat162_rn(s10, s11));
+    out1.z = dev_bf162_to_u32(__floats2bfloat162_rn(s12, s13));
+    out1.w = dev_bf162_to_u32(__floats2bfloat162_rn(s14, s15));
+
+    uint4* dst_u4 =
+        reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(token_idx) * 1536) + col_u4;
+    dst_u4[0] = out0;
+    dst_u4[1] = out1;
+}
+
 template <typename PartialT>
 __global__ void __launch_bounds__(128) hy41_moe_unpermute_reduce_kernel(
     const PartialT* __restrict__ down_partials,
@@ -4721,6 +4901,7 @@ void launch_hy41_latent_moe_experts_impl(
         }
 
         // Step 2: Grouped W4A16 gate_up + clamped SwiGLU -> sorted_act_bf16.
+        const bool enable_l2_keep = hy41_moe_l2_keep_multitile_enabled();
         const dim3 grid_gu(
             static_cast<unsigned int>(moe_intermediate_size / 64),
             static_cast<unsigned int>(ws_layout.max_tiles));
@@ -4730,7 +4911,7 @@ void launch_hy41_latent_moe_experts_impl(
                 grid_gu, dim3(256u), 0, stream,
                 routed_in_bf16, gate_up_packed, gate_up_scale_bf16,
                 num_tiles_ptr, tiles, sorted_tok_ids, act_workspace,
-                moe_hidden_size, moe_intermediate_size, swiglu_limit);
+                moe_hidden_size, moe_intermediate_size, swiglu_limit, enable_l2_keep);
         } else if (tile_m == 16) {
             launch_pdl_smem_ex(
                 hy41_moe_grouped_gate_up_tc_kernel<16, false, kRepacked>,
@@ -4762,7 +4943,7 @@ void launch_hy41_latent_moe_experts_impl(
                     grid_dn, dim3(256u), 0, stream,
                     act_workspace, down_packed, down_scale_bf16,
                     num_tiles_ptr, tiles, sorted_weights, down_partials_f32,
-                    moe_hidden_size, moe_intermediate_size);
+                    moe_hidden_size, moe_intermediate_size, enable_l2_keep);
             } else if (tile_m == 16) {
                 launch_pdl_smem_ex(
                     hy41_moe_grouped_down_tc_kernel<16, false, kRepacked, float>,
@@ -4795,7 +4976,7 @@ void launch_hy41_latent_moe_experts_impl(
                     grid_dn, dim3(256u), 0, stream,
                     act_workspace, down_packed, down_scale_bf16,
                     num_tiles_ptr, tiles, sorted_weights, down_partials_bf16,
-                    moe_hidden_size, moe_intermediate_size);
+                    moe_hidden_size, moe_intermediate_size, enable_l2_keep);
             } else {
                 launch_pdl_smem_ex(
                     hy41_moe_grouped_down_tc_kernel<32, false, kRepacked, __nv_bfloat16>,
@@ -4805,14 +4986,26 @@ void launch_hy41_latent_moe_experts_impl(
                     moe_hidden_size, moe_intermediate_size);
             }
 
-            const int num_u4 = moe_hidden_size >> 3;
-            const dim3 grid_red(
-                static_cast<unsigned int>(num_tokens),
-                static_cast<unsigned int>((num_u4 + 127) / 128));
-            launch_pdl_smem_ex(
-                hy41_moe_unpermute_reduce_kernel<__nv_bfloat16>,
-                grid_red, dim3(128u), red_smem, stream,
-                down_partials_bf16, inverse_map, out_bf16, moe_hidden_size, top_k);
+            const bool can_unperm_h1536_v8 =
+                hy41_moe_unperm_v8_enabled() &&
+                (moe_hidden_size == 1536) &&
+                ptr_aligned(down_partials_bf16, 32u) &&
+                ptr_aligned(out_bf16, 16u);
+            if (can_unperm_h1536_v8) {
+                launch_pdl_smem_ex(
+                    hy41_moe_unpermute_reduce_bf16_h1536_v8_kernel,
+                    dim3(static_cast<unsigned int>(num_tokens)), dim3(96u), red_smem, stream,
+                    down_partials_bf16, inverse_map, out_bf16, top_k);
+            } else {
+                const int num_u4 = moe_hidden_size >> 3;
+                const dim3 grid_red(
+                    static_cast<unsigned int>(num_tokens),
+                    static_cast<unsigned int>((num_u4 + 127) / 128));
+                launch_pdl_smem_ex(
+                    hy41_moe_unpermute_reduce_kernel<__nv_bfloat16>,
+                    grid_red, dim3(128u), red_smem, stream,
+                    down_partials_bf16, inverse_map, out_bf16, moe_hidden_size, top_k);
+            }
         }
         return;
     }

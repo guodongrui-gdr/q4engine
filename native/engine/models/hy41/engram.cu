@@ -226,11 +226,7 @@ inline const uint16_t* resolve_stream_weight_ptr(
 
 class EngramThreadPool {
 public:
-    explicit EngramThreadPool(size_t initial_workers = 0) {
-        if (initial_workers > 0) {
-            ensure_workers(initial_workers);
-        }
-    }
+    EngramThreadPool() = default;
 
     ~EngramThreadPool() noexcept {
         shutdown();
@@ -358,7 +354,7 @@ private:
 };
 
 EngramThreadPool& shared_engram_gather_pool() {
-    static EngramThreadPool pool(0);
+    static EngramThreadPool pool;
     return pool;
 }
 
@@ -2168,8 +2164,10 @@ struct Hy41EngramPipeline::Impl {
 
     explicit Impl(size_t num_threads)
         : num_threads_(resolve_pool_threads(num_threads)),
-          use_cuda_buffers_(detect_cuda_available()),
-          pool_(num_threads_) {}
+          use_cuda_buffers_(detect_cuda_available()) {
+        // A fully constructed pool joins existing workers if creating another throws.
+        pool_.ensure_workers(num_threads_);
+    }
 
     ~Impl() noexcept {
         // Abort any active streaming poller before stopping workers so teardown never blocks.

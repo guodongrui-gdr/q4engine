@@ -2,6 +2,7 @@
 
 #if defined(Q4_ENGINE_WITH_CUDA) || defined(__CUDACC__)
 
+#include "engine/core/cuda_error.hpp"
 #include <cuda_runtime.h>
 
 #if defined(__has_include)
@@ -28,7 +29,7 @@ namespace detail {
 
 inline void check_cuda_raii(cudaError_t err, const char* expr) {
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("CUDA error in ") + expr + ": " +
+        throw CudaError(err, std::string("CUDA error in ") + expr + ": " +
                                  cudaGetErrorString(err));
     }
 }

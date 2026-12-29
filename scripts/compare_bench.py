@@ -30,7 +30,8 @@ SECTIONS = {
 CONFIG = (
     "mode", "requested_mode", "model", "model_id", "kv_model_revision", "prompt_len", "prompt_preset",
     "mtp_depth", "dflash_model", "dflash_block_size", "kv_cache_dtype", "page_tokens",
-    "max_kv_pages", "decode_steps", "seed", "temperature", "top_p", "top_k",
+    "max_kv_pages", "usable_kv_pages", "scratch_bytes", "inc_cases_configured",
+    "decode_steps", "seed", "temperature", "top_p", "top_k",
     "mixed_temperature", "repeat", "warmup_steps", "warmup_waves_per_plan_per_phase",
     "timed_waves_per_plan_per_phase", "prompts", "skipped_prefill_cases",
 )
@@ -70,11 +71,60 @@ def hashes(row, batch, field="output_ids_fnv1a64"):
     return tuple(values)
 
 
+def normalize_skipped_incremental(report):
+    raw = report.get("skipped_incremental_prefill")
+    if raw is None:
+        return []
+    require(isinstance(raw, list), "invalid skipped_incremental_prefill")
+    normalized = []
+    seen = set()
+    for item in raw:
+        require(isinstance(item, dict), "invalid skipped_incremental_prefill entry")
+        name = item["name"]
+        base_tokens = item["base_tokens"]
+        append_tokens = item["append_tokens"]
+        required_pages = item["required_pages"]
+        usable_pages = item["usable_pages"]
+        reason = item["reason"]
+        require(isinstance(name, str) and bool(name), "invalid skipped case name")
+        require(positive_int(base_tokens) and positive_int(append_tokens),
+                "invalid skipped case token lengths")
+        require(type(required_pages) is int and required_pages >= 0,
+                "invalid skipped case required_pages")
+        require(type(usable_pages) is int and usable_pages >= 0,
+                "invalid skipped case usable_pages")
+        require(isinstance(reason, str) and bool(reason), "invalid skipped case reason")
+        key = (name, base_tokens, append_tokens)
+        require(key not in seen, f"duplicate skipped_incremental_prefill entry {name!r}")
+        seen.add(key)
+        normalized.append(dict(
+            name=name,
+            base_tokens=base_tokens,
+            append_tokens=append_tokens,
+            required_pages=required_pages,
+            usable_pages=usable_pages,
+            reason=reason,
+        ))
+    normalized.sort(key=lambda e: (e["name"], e["base_tokens"], e["append_tokens"]))
+    return normalized
+
+
 def measure(report, section, row):
     """Return the measured metrics and the per-lane greedy output signature."""
     require(row["simulated"] is False, "simulated sample")
     if section in ("cold_prefill", "incremental_prefill"):
-        return {key: row[key] for key in ("tokens_per_sec", "ttft_ms")}, ()
+        metrics = {key: row[key] for key in ("tokens_per_sec", "ttft_ms")}
+        if section == "incremental_prefill":
+            if "warm_ms" in row:
+                require(number(row["warm_ms"]) and row["warm_ms"] >= 0, "invalid warm_ms")
+            if "output_ids_fnv1a64" in row and report.get("temperature", 0) == 0:
+                digest = row["output_ids_fnv1a64"]
+                if isinstance(digest, str):
+                    require(re.fullmatch("[0-9a-f]{16}", digest) and digest != "cbf29ce484222325",
+                            "missing, empty or invalid output_ids_fnv1a64 digest")
+                    return metrics, (digest,)
+                return metrics, hashes(row, 1)
+        return metrics, ()
 
     batch = row["batch_size"]
     steps = row["decode_steps"]
@@ -162,6 +212,10 @@ def extract(report):
                 "invalid kv_model_revision")
 
     config = {key: report[key] for key in CONFIG if key in report}
+    skipped_inc = normalize_skipped_incremental(report)
+    if skipped_inc:
+        config["skipped_incremental_prefill"] = skipped_inc
+    skipped_inc_keys = {(e["name"], e["base_tokens"], e["append_tokens"]) for e in skipped_inc}
     config["profile_stages"] = "stage_profiles" in report
     budget = report.get("vram_budget", {})
     for key in ("max_kv_pages", "max_resident_states", "scratch_arena_bytes"):
@@ -189,6 +243,9 @@ def extract(report):
                 require(valid, f"invalid {field} in {section}")
                 shape[field] = value
             key = tuple(shape.items())
+            if section == "incremental_prefill":
+                require((row["name"], row["base_tokens"], row["append_tokens"]) not in skipped_inc_keys,
+                        f"case {row['name']!r} in both incremental_prefill and skipped_incremental_prefill")
             index = row["repeat_index"] if "repeat" in report else 0
             require(type(index) is int and 0 <= index < repeat and index not in samples[key],
                     f"duplicate or invalid repeat_index in {shape}")

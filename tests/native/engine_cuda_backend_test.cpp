@@ -4206,6 +4206,212 @@ void test_dflash_ragged_lane_block_size_selection() {
 #endif
 }
 
+void test_can_fold_mixed_n1_to_decode_graph() {
+    MixedFoldN1PolicyInput base{};
+    base.enabled = true;
+    base.enable_cuda_graphs = true;
+    base.mtp_enabled = false;
+    base.cache_packed_hidden_needed = false;
+    base.unify_mixed_temp = true;
+    base.any_greedy = true;
+    base.any_stochastic = false;
+    base.num_decode_seqs = 3;
+    base.num_prefill_seqs = 1;
+    base.all_prefill_are_warm_n1 = true;
+    base.graph_bucket = 4;
+
+    expect(can_fold_mixed_n1_to_decode_graph(base),
+           "eligible greedy 3 decode + 1 warm N=1 prefill folds into B=4 decode graph");
+
+    // Disabled env gate blocks folding.
+    {
+        auto p = base;
+        p.enabled = false;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "Q4_QWEN4_MIXED_FOLD_N1=0 disables folding");
+    }
+    // Graphs disabled, MTP enabled, or packed prompt hidden required blocks folding.
+    {
+        auto p = base;
+        p.enable_cuda_graphs = false;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "disabled CUDA graphs block folding");
+        p = base;
+        p.mtp_enabled = true;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "MTP enabled blocks folding");
+        p = base;
+        p.cache_packed_hidden_needed = true;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "packed prompt hidden capture blocks folding");
+    }
+    // Cold or multi-token prefill blocks folding.
+    {
+        auto p = base;
+        p.all_prefill_are_warm_n1 = false;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "cold or multi-token prefill blocks folding");
+    }
+    // Mixed greedy + stochastic requires unify_mixed_temp.
+    {
+        auto p = base;
+        p.any_greedy = true;
+        p.any_stochastic = true;
+        p.unify_mixed_temp = true;
+        expect(can_fold_mixed_n1_to_decode_graph(p),
+               "unified mixed-temp allows folding greedy + stochastic lanes");
+        p.unify_mixed_temp = false;
+        expect(!can_fold_mixed_n1_to_decode_graph(p),
+               "mixed greedy + stochastic without unify_mixed_temp blocks folding");
+    }
+    // Insufficient graph bucket blocks folding.
+    {
+        auto p = base;
+        p.graph_bucket = 3;
+        expect(!can_fold_mixed_n1_to_decode_graph(p), "graph_bucket < B_d + B_p blocks folding");
+    }
+}
+
+void test_dflash_stoch_batch_gate_modes() {
+    // 1. Environment variable parsing & mode defaults (retired cost aliases fall back to IncludeB3).
+    {
+        expect(parse_dflash_stoch_gate_mode(nullptr) == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("unknown") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("b3") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("include_b3") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("1") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("cost") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("cost_aware") == DFlashStochBatchGateMode::IncludeB3 &&
+                   parse_dflash_stoch_gate_mode("2") == DFlashStochBatchGateMode::IncludeB3,
+               "default/unknown/b3/include_b3/1 and retired cost aliases map to IncludeB3");
+        expect(parse_dflash_stoch_gate_mode("legacy") == DFlashStochBatchGateMode::Legacy &&
+                   parse_dflash_stoch_gate_mode("0") == DFlashStochBatchGateMode::Legacy,
+               "legacy/0 map to Legacy");
+        expect(std::string_view(dflash_stoch_gate_mode_name(DFlashStochBatchGateMode::Legacy)) == "legacy" &&
+                   std::string_view(dflash_stoch_gate_mode_name(DFlashStochBatchGateMode::IncludeB3)) == "b3",
+               "mode names format cleanly");
+
+        const auto def_cfg = parse_dflash_adaptive_config(nullptr, nullptr, nullptr);
+        expect(def_cfg.stoch_gate_mode == DFlashStochBatchGateMode::IncludeB3 &&
+                   def_cfg.stoch_gate_min_batch == 3u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(def_cfg) == 3u &&
+                   def_cfg.probe_interval == 8,
+               "default adaptive config uses IncludeB3 with min_batch=3 and probe_interval=8");
+
+        // Explicit Legacy mode defaults to min_batch=4 and honors MIN_B=3 override.
+        const auto legacy_cfg = parse_dflash_adaptive_config(nullptr, "legacy", nullptr);
+        expect(legacy_cfg.stoch_gate_mode == DFlashStochBatchGateMode::Legacy &&
+                   legacy_cfg.stoch_gate_min_batch == 4u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(legacy_cfg) == 4u,
+               "explicit Legacy mode defaults min_batch to 4");
+        const auto legacy_min_b3_cfg = parse_dflash_adaptive_config(nullptr, "legacy", "3");
+        expect(legacy_min_b3_cfg.stoch_gate_mode == DFlashStochBatchGateMode::Legacy &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(legacy_min_b3_cfg) == 3u,
+               "Q4_DFLASH_STOCH_GATE_MIN_B=3 lowers min_batch to 3 in Legacy mode");
+
+        // IncludeB3 defaults to min_batch=3 and honors explicit MIN_B overrides in [2, 8].
+        const auto b3_cfg = parse_dflash_adaptive_config("12", "b3", nullptr);
+        const auto def_min_b2_cfg = parse_dflash_adaptive_config(nullptr, nullptr, "2");
+        const auto def_min_b4_cfg = parse_dflash_adaptive_config(nullptr, nullptr, "4");
+        const auto bad_lo_cfg = parse_dflash_adaptive_config(nullptr, "b3", "1");
+        const auto bad_hi_cfg = parse_dflash_adaptive_config(nullptr, "b3", "9");
+        expect(b3_cfg.stoch_gate_mode == DFlashStochBatchGateMode::IncludeB3 &&
+                   b3_cfg.probe_interval == 12 &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(b3_cfg) == 3u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(def_min_b2_cfg) == 2u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(def_min_b4_cfg) == 4u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(bad_lo_cfg) == 3u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(bad_hi_cfg) == 3u,
+               "IncludeB3 honors probe_interval and valid MIN_B overrides while ignoring out-of-range values");
+
+        // Direct C++ config mutation yields mode-appropriate default min_batch.
+        DFlashAdaptiveConfig direct_legacy{};
+        direct_legacy.stoch_gate_mode = DFlashStochBatchGateMode::Legacy;
+        DFlashAdaptiveConfig direct_b3{};
+        direct_b3.stoch_gate_mode = DFlashStochBatchGateMode::IncludeB3;
+        expect(DFlashAdaptiveController::effective_stoch_gate_min_batch(direct_legacy) == 4u &&
+                   DFlashAdaptiveController::effective_stoch_gate_min_batch(direct_b3) == 3u,
+               "direct C++ Legacy/IncludeB3 configs resolve default effective min_batch to 4/3");
+    }
+
+    auto make_prose = [](int steps, int acc_a, int acc_b, float raw_exp) {
+        DFlashAdaptiveController c(8);
+        for (int i = 0; i < steps; ++i) {
+            c.on_verify((i % 2 == 0) ? acc_a : acc_b, 3, raw_exp);
+        }
+        return c;
+    };
+    auto make_code = [](int steps, int acc, int k) {
+        DFlashAdaptiveController c(8);
+        for (int i = 0; i < steps; ++i) {
+            c.on_verify(acc, k, static_cast<float>(acc));
+        }
+        return c;
+    };
+
+    // 2. Legacy mode exact regression: B=3 skips batch fallback; B>=4 triggers unless probing/high_exp.
+    {
+        const DFlashAdaptiveConfig legacy_cfg =
+            parse_dflash_adaptive_config(nullptr, "legacy", nullptr);
+        DFlashAdaptiveController p0 = make_prose(6, 0, 0, 0.3f);
+        DFlashAdaptiveController p1 = make_prose(6, 0, 1, 0.3f);
+        DFlashAdaptiveController p2 = make_prose(6, 0, 0, 0.3f);
+        DFlashAdaptiveController p3 = make_prose(6, 0, 0, 0.3f);
+        const std::array<const DFlashAdaptiveController*, 3> b3 = {&p0, &p1, &p2};
+        const std::array<const DFlashAdaptiveController*, 4> b4 = {&p0, &p1, &p2, &p3};
+
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b3, /*gate=*/true, /*stoch=*/true, legacy_cfg),
+               "Legacy mode does NOT trigger batch fallback at B=3");
+        expect(DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b4, /*gate=*/true, /*stoch=*/true, legacy_cfg),
+               "Legacy mode triggers batch fallback at B=4 on low acceptance");
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b4, /*gate=*/false, /*stoch=*/true, legacy_cfg),
+               "gate_stoch_batch=false disables fallback in Legacy mode");
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b4, /*gate=*/true, /*stoch=*/false, legacy_cfg),
+               "greedy batches never trigger stochastic batch fallback");
+
+        // Legacy mode preserves single-lane probing veto.
+        DFlashAdaptiveController p_probe = p0;
+        for (int i = 0; i < 8; ++i) p_probe.on_bypass_step();
+        expect(p_probe.is_probing(), "probe lane armed after 8 bypass steps");
+        const std::array<const DFlashAdaptiveController*, 4> b4_probe = {&p_probe, &p1, &p2, &p3};
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b4_probe, true, true, legacy_cfg),
+               "Legacy mode preserves single-lane probing veto");
+    }
+
+    // 3. IncludeB3 default (and Legacy + MIN_B=3): B=3 triggers fallback; B=1 and B=2 protected.
+    {
+        const DFlashAdaptiveConfig def_cfg{};
+        const DFlashAdaptiveConfig b3_cfg = parse_dflash_adaptive_config(nullptr, "b3", nullptr);
+        const DFlashAdaptiveConfig min3_cfg =
+            parse_dflash_adaptive_config(nullptr, "legacy", "3");
+        DFlashAdaptiveController p0 = make_prose(6, 0, 0, 0.3f);
+        DFlashAdaptiveController p1 = make_prose(6, 0, 1, 0.3f);
+        DFlashAdaptiveController p2 = make_prose(6, 0, 0, 0.3f);
+        DFlashAdaptiveController c0 = make_code(6, 3, 3);
+        const std::array<const DFlashAdaptiveController*, 1> b1 = {&p0};
+        const std::array<const DFlashAdaptiveController*, 2> b2 = {&p0, &p1};
+        const std::array<const DFlashAdaptiveController*, 3> b3_lo = {&p0, &p1, &p2};
+        const std::array<const DFlashAdaptiveController*, 3> b3_hi = {&c0, &c0, &c0};
+
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b1, true, true, def_cfg) &&
+                   !DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                       8, b2, true, true, def_cfg),
+               "default IncludeB3 leaves B=1 and B=2 untouched");
+        expect(DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b3_lo, true, true, def_cfg) &&
+                   DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                       8, b3_lo, true, true, b3_cfg) &&
+                   DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                       8, b3_lo, true, true, min3_cfg),
+               "default IncludeB3, explicit b3, and Legacy+MIN_B=3 trigger batch fallback at B=3 on low-AL prose");
+        expect(!DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+                   8, b3_hi, true, true, def_cfg),
+               "IncludeB3 keeps high-AL B=3 active");
+    }
+}
+
 // Exercise the same caller/worker handshake as both model backends, with no
 // engine, CUDA device or loopback connection.
 static void test_generation_delivery() {
@@ -4332,6 +4538,8 @@ int main() {
     test_dflash_target_topk_row();
     test_dflash2_tree_verify_lossless_and_env();
     test_dflash_ragged_lane_block_size_selection();
+    test_can_fold_mixed_n1_to_decode_graph();
+    test_dflash_stoch_batch_gate_modes();
     std::cout << "PASS: engine_cuda_backend_test (" << g_checks << " checks)\n";
     return 0;
 }

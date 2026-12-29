@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -111,6 +112,43 @@ inline constexpr std::pair<int, int> qsa_completed_groups(int chunk_start, int c
         throw std::out_of_range("QSA chunk range invalid");
     }
     return {chunk_start / kQsaCompressRatio, (chunk_end + 1) / kQsaCompressRatio};
+}
+
+// Computes a tight upper bound on newly completed 4-token compression groups per
+// sequence for batched QSA prefill.
+// Even when a sequence has an existing 1..3 token tail (past_len % 4 in {0,1,2,3}),
+// appending q tokens completes floor((past_len + q) / 4) - floor(past_len / 4)
+// <= floor((3 + q) / 4) = (q + 3) / 4 groups.
+inline int qsa_compute_prefill_max_groups_per_seq(
+    int total_tokens,
+    int num_seqs,
+    int max_prefill_seq_len_hint,
+    std::span<const int32_t> host_cu_seqlens_q) noexcept {
+    if (total_tokens <= 0) return 1;
+    if (num_seqs > 0 &&
+        host_cu_seqlens_q.size() >= static_cast<size_t>(num_seqs) + 1u &&
+        host_cu_seqlens_q[0] == 0 &&
+        host_cu_seqlens_q[static_cast<size_t>(num_seqs)] == total_tokens) {
+        int max_len = 0;
+        bool monotonic = true;
+        for (int i = 0; i < num_seqs; ++i) {
+            const int32_t start = host_cu_seqlens_q[static_cast<size_t>(i)];
+            const int32_t end = host_cu_seqlens_q[static_cast<size_t>(i) + 1u];
+            if (end < start) {
+                monotonic = false;
+                break;
+            }
+            const int len = static_cast<int>(end - start);
+            if (len > max_len) max_len = len;
+        }
+        if (monotonic) {
+            return std::max(1, (max_len + 3) / 4);
+        }
+    }
+    if (max_prefill_seq_len_hint > 0 && max_prefill_seq_len_hint <= total_tokens) {
+        return std::max(1, (max_prefill_seq_len_hint + 3) / 4);
+    }
+    return std::max(1, (total_tokens + 3) / 4);
 }
 
 // Recommended FlashDecoding split-K count tuned to saturate SM120 (188 SMs default, 2 KV heads).
@@ -1002,6 +1040,9 @@ void qsa_index_score(const QsaIndexParams& params, cudaStream_t stream);
 
 // Native deterministic tie-free Top-512 selector launcher (CUDA-Graph safe).
 void qsa_topk512(const QsaIndexParams& params, cudaStream_t stream);
+
+// Pre-initialize shared-memory attributes and static Split-CTA Top-512 state before graph capture.
+void qsa_ensure_topk_split_workspace();
 
 // Combined score + Top-512 selection.
 void qsa_index_select(const QsaIndexParams& params, cudaStream_t stream);

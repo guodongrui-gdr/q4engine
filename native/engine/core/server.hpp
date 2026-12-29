@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -42,6 +43,11 @@ struct TransparentStringEqual {
     }
 };
 
+struct ClientEndpoint {
+    std::string ip;
+    uint16_t port = 0;
+};
+
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -51,6 +57,7 @@ struct HttpRequest {
     std::unordered_map<std::string, std::string, TransparentStringHash, TransparentStringEqual>
         headers;
     std::string body;
+    ClientEndpoint peer{};
 
     std::string_view header(std::string_view key) const;
 };
@@ -92,6 +99,15 @@ struct LogRecord {
     std::optional<size_t> tool_calls{};
     std::string_view error_type{};
     std::string_view message{};
+    ClientEndpoint peer{};
+    std::string_view user_agent{};
+    std::optional<double> queue_wait_ms{};
+    std::optional<double> ttft_ms{};
+    std::optional<double> decode_tok_s{};
+    std::optional<size_t> prefill_recompute_tokens{};
+    std::optional<double> tokenize_ms{};
+    std::optional<double> first_step_ms{};
+    std::optional<double> first_token_callback_ms{};
 };
 
 bool parse_log_format(std::string_view value, LogFormat& out) noexcept;
@@ -175,6 +191,7 @@ struct HttpServerConfig {
     size_t keep_alive_max_requests = 100;
     size_t max_tokens_limit = 1048576;
     int listen_backlog = 64;
+    size_t max_model_len = 1048576;
 };
 
 // Load default SamplingParams from <model_dir>/generation_config.json.
@@ -234,6 +251,12 @@ public:
     void set_chat_completion_handler(ChatCompletionHandler handler);
     void set_chat_reasoning_stream_handler(ChatReasoningCompletionHandler handler);
     void set_chat_full_stream_handler(ChatFullCompletionHandler handler);
+    // Register before start. Administration requires a separate key and a loopback peer.
+    using AdminHandler = std::function<HttpResponse(const HttpRequest&)>;
+    void set_admin_handler(std::string key, AdminHandler handler);
+    void block_backend() noexcept { blocked_.store(true); }
+    void with_drained_backend(const std::function<void()>& apply);
+    void publish_defaults(const SamplingParams& sampling, LogFormat format, size_t model_limit);
     void set_metrics_provider(MetricsProvider provider);
     void set_health_provider(HealthProvider provider);
     void set_ready_provider(HealthProvider provider);
@@ -251,7 +274,7 @@ public:
     void stop();
     bool is_running() const { return running_.load(std::memory_order_acquire); }
     bool is_shutting_down() const { return shutting_down_.load(std::memory_order_acquire); }
-    LogFormat log_format() const noexcept { return cfg_.log_format; }
+    LogFormat log_format() const noexcept { return log_format_.load(); }
     uint16_t bound_port() const { return bound_port_.load(); }
     // Number of currently active/queued worker request tasks (0 when idle or stopped).
     size_t tracked_connection_threads() const;
@@ -270,6 +293,7 @@ public:
 private:
     struct ConnState;
 
+    bool backend_healthy() const;
     HttpResponse handle_health() const;
     HttpResponse handle_ready() const;
     HttpResponse handle_version() const;
@@ -330,7 +354,15 @@ private:
     bool send_all(int fd, std::string_view data) const;
     bool is_fd_broken(int fd) const noexcept;
 
+    SamplingParams sampling_defaults() const;
     HttpServerConfig cfg_;
+    std::atomic<LogFormat> log_format_;
+    std::atomic<size_t> model_limit_;
+    std::string admin_key_;
+    AdminHandler admin_handler_;
+    std::shared_timed_mutex backend_access_;
+    std::atomic<bool> blocked_{false};
+    std::atomic<bool> draining_{false};
     std::chrono::steady_clock::time_point start_time_;
     mutable std::mutex callback_mutex_;
     CompletionHandler completion_handler_;

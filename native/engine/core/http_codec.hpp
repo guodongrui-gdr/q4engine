@@ -128,7 +128,8 @@ bool parse_chat_json(std::string_view body,
 
 std::string build_model_object_json(const std::string& model_id,
                                     const std::string& model_root,
-                                    int64_t created);
+                                    int64_t created,
+                                    size_t max_model_len = 1048576);
 
 std::string build_completion_json(const std::string& model, const GenerationResult& res);
 std::string build_chat_json(const std::string& model, const GenerationResult& res);

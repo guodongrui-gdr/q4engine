@@ -545,14 +545,7 @@ MuseDFlash2Model::MuseDFlash2Model(const std::string& model_dir,
     const size_t precommit_bytes = calculate_muse_dflash2_precommit_bytes(max_batch_size_);
 
     StartupTimer pool_timer;
-    // Single contiguous RAII KV allocation holding K then V ([max_kv_slots, 5, 8, 2048, 128] each).
-    const size_t kv_half_bytes =
-        round_up(max_kv_slots_ * kMuseDFlash2KvHalfSlotElems * sizeof(q4::BF16), kArenaAlignment);
-    const size_t kv_total_bytes = kv_half_bytes * 2u;
-    kv_cache_pool_.allocate(kv_total_bytes);
-    k_cache_ = reinterpret_cast<q4::BF16*>(kv_cache_pool_.data());
-    v_cache_ = reinterpret_cast<q4::BF16*>(kv_cache_pool_.data() + kv_half_bytes);
-    Q4_CHECK(cudaMemsetAsync(kv_cache_pool_.data(), 0, kv_total_bytes, stream));
+    resize_kv_slots(max_kv_slots_, stream);
 
     arena_ = std::make_unique<Arena>(arena_bytes);
 
@@ -581,6 +574,23 @@ MuseDFlash2Model::MuseDFlash2Model(const std::string& model_dir,
 }
 
 MuseDFlash2Model::~MuseDFlash2Model() = default;
+
+void MuseDFlash2Model::resize_kv_slots(size_t slots, cudaStream_t stream) {
+    kv_cache_pool_.reset();
+    k_cache_ = v_cache_ = nullptr;
+    max_kv_slots_ = slots;
+    budget_.kv_cache_bytes = 0;
+    if (!slots) return;
+    // Single contiguous RAII KV allocation holding K then V ([max_kv_slots, 5, 8, 2048, 128] each).
+    const size_t kv_half_bytes =
+        round_up(max_kv_slots_ * kMuseDFlash2KvHalfSlotElems * sizeof(q4::BF16), kArenaAlignment);
+    const size_t kv_total_bytes = kv_half_bytes * 2u;
+    kv_cache_pool_.allocate(kv_total_bytes);
+    k_cache_ = reinterpret_cast<q4::BF16*>(kv_cache_pool_.data());
+    v_cache_ = reinterpret_cast<q4::BF16*>(kv_cache_pool_.data() + kv_half_bytes);
+    Q4_CHECK(cudaMemsetAsync(kv_cache_pool_.data(), 0, kv_total_bytes, stream));
+    budget_.kv_cache_bytes = kv_total_bytes;
+}
 
 void MuseDFlash2Model::reset_kv_slot(int kv_slot, cudaStream_t stream) {
     if (kv_slot < 0 || static_cast<size_t>(kv_slot) >= max_kv_slots_) {

@@ -49,6 +49,7 @@ if(NOT TARGET engine_all)
     q4_apps_common
     q4_cli
     q4_serve
+    q4_weight_io
     q4_bench
   )
     if(TARGET "${_q4_engine_tgt}")

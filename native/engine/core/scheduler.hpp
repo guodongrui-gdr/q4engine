@@ -155,6 +155,8 @@ struct SchedulerConfig {
     // request receives deadline-urgent promotion ahead of non-urgent higher-priority traffic.
     // 0 defaults to max(1, 2 * max(prefill_starvation_steps, decode_starvation_steps)).
     size_t max_aging_deadline_steps = 0;
+    // When disabled, a step contains either Prefill or Decode. Both still age.
+    bool allow_mixed_steps = true;
 };
 
 enum class RequestPriority : int32_t {

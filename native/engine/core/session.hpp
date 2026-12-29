@@ -172,6 +172,8 @@ struct SessionStats {
     size_t lru_page_evictions = 0;
     size_t lru_state_evictions = 0;
     size_t lru_session_evictions = 0;
+    uint64_t lru_session_page_evictions = 0;
+    uint64_t lru_session_state_evictions = 0;
     // Detailed prefix-cache & idle-resource eviction telemetry.
     size_t prefix_hits = 0;
     size_t prefix_tokens_matched = 0;

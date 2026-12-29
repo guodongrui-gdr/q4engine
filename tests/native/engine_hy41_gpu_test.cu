@@ -30,11 +30,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(__linux__)
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 namespace {
 
@@ -1332,16 +1340,93 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
         }
     }
 
-    // 8) 零搬运分页 IndexPool（launch_hy41_indexpool_batched）：
-    //    8a) B=4 异构长度（覆盖 <=511 与 >511 Top-511 筛选 + 乱序分页物理页表）
-    //    8b) 单序列 8 查询（触发 8q TC 复读路径）
+    // 8) 零搬运分页 IndexPool（launch_hy41_indexpool_select / launch_hy41_indexpool_batched）：
+    //    覆盖 511/512/513/601/>4096(4101) 组、奇数行宽、乱序物理页、多分块、尾部 1..3 查询、
+    //    同分确定性打破规则、完整索引顺序、当前组因果可见与 -1 填充，以及 BF16/FP8 KV 端到端链路。
     {
+        auto verify_indexpool_row_exact = [](const std::vector<int32_t>& cpu_row,
+                                             const std::vector<int32_t>& gpu_row,
+                                             int num_groups,
+                                             int32_t qpos,
+                                             const std::string& label) {
+            constexpr int kTopK = 2048;
+            constexpr int kPriorToks = 2044;
+            constexpr int kPriorGroups = 511;
+            Q4_TEST_CHECK_MSG(cpu_row.size() == kTopK && gpu_row.size() == kTopK, label);
+
+            const int own_group = (qpos >= 0) ? (qpos / 4) : 0;
+            const int valid_groups = std::min(num_groups, own_group);
+
+            if (valid_groups <= kPriorGroups) {
+                // 全部历史完整组均可容纳：必须逐元素一致，超出部分严格为 -1 填充。
+                for (int i = 0; i < kPriorToks; ++i) {
+                    const int32_t exp_tok = (i < valid_groups * 4) ? i : -1;
+                    Q4_TEST_CHECK_MSG(cpu_row[i] == exp_tok && gpu_row[i] == exp_tok,
+                                      label + " prior<=511 mismatch at slot=" + std::to_string(i));
+                }
+            } else {
+                // GPU 以组 ID 严格升序输出前 511 个入选历史组（每组连续 4 token），无 -1 空槽。
+                for (int s = 0; s < kPriorGroups; ++s) {
+                    const int32_t t0 = gpu_row[s * 4];
+                    Q4_TEST_CHECK_MSG(t0 >= 0 && (t0 & 3) == 0 && t0 < valid_groups * 4,
+                                      label + " invalid group base at slot=" + std::to_string(s));
+                    if (s > 0) {
+                        Q4_TEST_CHECK_MSG(t0 > gpu_row[(s - 1) * 4],
+                                          label + " non-ascending group order at slot=" + std::to_string(s));
+                    }
+                    for (int off = 1; off < 4; ++off) {
+                        Q4_TEST_CHECK_MSG(gpu_row[s * 4 + off] == t0 + off,
+                                          label + " broken 4-token group at slot=" + std::to_string(s));
+                    }
+                }
+                std::vector<int32_t> cpu_prior(cpu_row.begin(), cpu_row.begin() + kPriorToks);
+                std::vector<int32_t> gpu_prior(gpu_row.begin(), gpu_row.begin() + kPriorToks);
+                std::sort(cpu_prior.begin(), cpu_prior.end());
+                Q4_TEST_CHECK_MSG(cpu_prior == gpu_prior, label + " prior>511 canonical mismatch");
+            }
+
+            // 末尾 4 槽固定为当前组因果可见 token [4*own_group .. qpos]，超出因果位置填 -1。
+            for (int off = 0; off < 4; ++off) {
+                const int32_t tok = own_group * 4 + off;
+                const int32_t exp_tok = (qpos >= 0 && tok <= qpos) ? tok : -1;
+                Q4_TEST_CHECK_MSG(
+                    cpu_row[kPriorToks + off] == exp_tok && gpu_row[kPriorToks + off] == exp_tok,
+                    label + " own-group causal mismatch at off=" + std::to_string(off));
+            }
+        };
+
+        struct HookCounters {
+            size_t score_begins = 0;
+            size_t score_ends = 0;
+            size_t select_begins = 0;
+            size_t select_ends = 0;
+        };
+        auto make_hooks = [](HookCounters& hc) {
+            Hy41IndexPoolTimingHooks h{};
+            h.user_data = &hc;
+            h.on_score_begin = [](void* ud, cudaStream_t) {
+                ++static_cast<HookCounters*>(ud)->score_begins;
+            };
+            h.on_score_end = [](void* ud, cudaStream_t) {
+                ++static_cast<HookCounters*>(ud)->score_ends;
+            };
+            h.on_select_begin = [](void* ud, cudaStream_t) {
+                ++static_cast<HookCounters*>(ud)->select_begins;
+            };
+            h.on_select_end = [](void* ud, cudaStream_t) {
+                ++static_cast<HookCounters*>(ud)->select_ends;
+            };
+            return h;
+        };
+
+        // 8a) B=4 异构长度（覆盖 <=511 与 >511 Top-511 筛选 + 乱序分页物理页表 + 奇数行宽 601）
         constexpr int Gpp = 64; // 每物理页 64 组（256 token / 4）
         constexpr int B = 4;
         constexpr int MaxPages = 10;
         const std::array<int32_t, B> num_grps = {30, 520, 560, 600};
         const std::array<int32_t, B> qpos_idx = {118, 2078, 2237, 2399};
-        constexpr int MaxGrpBound = 600;
+        // 两种打分核都使用奇数行宽，使奇数行的起始地址相对 float2 对齐边界偏移 4 字节。
+        constexpr int MaxGrpBound = 601;
 
         int total_pages = 0;
         for (int b = 0; b < B; ++b) total_pages += (num_grps[b] + Gpp - 1) / Gpp;
@@ -1393,10 +1478,16 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
         k_pool.num_seqs = B;
         k_pool.max_groups_bound = MaxGrpBound;
 
+        size_t rounds_b = 0;
+        HookCounters hc_b{};
+        const auto hooks_b = make_hooks(hc_b);
         launch_hy41_indexpool_batched(
             d_qidx_b.data(), k_pool, d_hwb.data(), d_qpb.data(),
-            d_sel_b.data(), d_ws_b.data(), ws_b_bytes, B, 4, 2048, nullptr);
+            d_sel_b.data(), d_ws_b.data(), ws_b_bytes, B, 4, 2048, nullptr,
+            &hooks_b, &rounds_b);
         Q4_CHECK(cudaDeviceSynchronize());
+        Q4_TEST_CHECK(rounds_b == 1u && hc_b.score_begins == 1u && hc_b.score_ends == 1u &&
+                      hc_b.select_begins == 1u && hc_b.select_ends == 1u);
 
         const auto gpu_sel_b = download_vec(d_sel_b);
         for (int b = 0; b < B; ++b) {
@@ -1409,12 +1500,12 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
                 qp1, cpu_row, 1, num_grps[b]);
             std::vector<int32_t> gpu_row(gpu_sel_b.begin() + b * 2048,
                                          gpu_sel_b.begin() + (b + 1) * 2048);
-            std::sort(cpu_row.begin(), cpu_row.end());
-            std::sort(gpu_row.begin(), gpu_row.end());
-            Q4_TEST_CHECK_MSG(cpu_row == gpu_row, "Paged IndexPool batched mismatch at seq=" + std::to_string(b));
+            verify_indexpool_row_exact(
+                cpu_row, gpu_row, num_grps[b], qpos_idx[b],
+                "Paged IndexPool batched seq=" + std::to_string(b));
         }
 
-        // 8b) 单序列 8 查询分页 IndexPool（触发 8q TC 核函数）
+        // 8b) 单序列 8 查询分页 IndexPool（触发 8q TC 核函数，逐槽顺序核对）
         constexpr int Q8 = 8;
         auto q_idx_8 = random_bf16(rng, Q8 * 16 * 128, -0.5f, 0.5f);
         auto hw_8 = random_f32(rng, Q8 * 16, 0.05f, 0.25f);
@@ -1429,7 +1520,7 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
         auto d_ng_1 = upload_vec(ng_1);
         auto d_pt_1 = upload_vec(pt_1);
         CudaDeviceBuffer<int32_t> d_sel_8(Q8 * 2048);
-        const size_t ws_8_bytes = hy41_indexpool_scores_workspace_bytes(Q8, num_grps[3]);
+        const size_t ws_8_bytes = hy41_indexpool_scores_workspace_bytes(Q8, MaxGrpBound);
         CudaDeviceBuffer<std::byte> d_ws_8(ws_8_bytes);
 
         Hy41PagedIndexPoolDeviceView k_pool_8{};
@@ -1439,7 +1530,7 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
         k_pool_8.groups_per_page = Gpp;
         k_pool_8.dev_num_groups = d_ng_1.data();
         k_pool_8.num_seqs = 1;
-        k_pool_8.max_groups_bound = num_grps[3];
+        k_pool_8.max_groups_bound = MaxGrpBound;
 
         launch_hy41_indexpool_batched(
             d_qidx_8.data(), k_pool_8, d_hw_8.data(), d_qp_8.data(),
@@ -1452,9 +1543,408 @@ void test_mla_swa_indexpool_gpu_vs_cpu() {
         for (int q = 0; q < Q8; ++q) {
             std::vector<int32_t> c_row(cpu_sel_8.begin() + q * 2048, cpu_sel_8.begin() + (q + 1) * 2048);
             std::vector<int32_t> g_row(gpu_sel_8.begin() + q * 2048, gpu_sel_8.begin() + (q + 1) * 2048);
-            std::sort(c_row.begin(), c_row.end());
-            std::sort(g_row.begin(), g_row.end());
-            Q4_TEST_CHECK_MSG(c_row == g_row, "Paged IndexPool 8q mismatch at q=" + std::to_string(q));
+            verify_indexpool_row_exact(
+                c_row, g_row, num_grps[3], qp_8[q],
+                "Paged IndexPool 8q q=" + std::to_string(q));
+        }
+
+        // 8c) 边界组数 {511, 512, 513, 601, 4101} + 尾部查询数 {1, 2, 3, 9, 10, 11} + 乱序分页 + 多分块执行。
+        //     4101 同时命中 >4096 流式三趟基数选择与奇数行宽（非 8/16 字节对齐行起始）。
+        struct BoundaryCase {
+            int num_groups;
+            int num_queries;
+            int max_chunk_rows; // 显式缩小 scores_workspace 强制触发多分块
+        };
+        const std::array<BoundaryCase, 9> bcases = {{
+            {511, 3, 2},
+            {512, 1, 1},
+            {512, 2, 1},
+            {513, 3, 2},
+            {513, 9, 4},
+            {601, 10, 4},
+            {601, 11, 5},
+            {4101, 3, 2},
+            {4101, 10, 4},
+        }};
+        for (const auto& bc : bcases) {
+            const int G = bc.num_groups;
+            const int Q = bc.num_queries;
+            const int np = (G + Gpp - 1) / Gpp;
+            auto k_flat = random_bf16(rng, static_cast<size_t>(G) * 128u, -0.5f, 0.5f);
+            auto q_flat = random_bf16(rng, static_cast<size_t>(Q) * 16u * 128u, -0.5f, 0.5f);
+            auto hw_flat = random_f32(rng, static_cast<size_t>(Q) * 16u, 0.05f, 0.25f);
+
+            // 查询位置横跨组边界：既覆盖完整历史组，也覆盖 own_group 的 0/1/2/3 四种组内因果偏移；
+            // 当 G == 512 且 Q >= 2 时，第 0 条查询落在 valid_groups == 511，其余查询落在 valid_groups == 512。
+            std::vector<int32_t> qpos(static_cast<size_t>(Q));
+            for (int q = 0; q < Q; ++q) {
+                if (G == 512 && Q >= 2 && q == 0) {
+                    qpos[static_cast<size_t>(q)] = 511 * 4 + 3;
+                } else {
+                    qpos[static_cast<size_t>(q)] = G * 4 + (q & 3);
+                }
+            }
+
+            std::vector<int32_t> ptab(static_cast<size_t>(np));
+            for (int p = 0; p < np; ++p) ptab[static_cast<size_t>(p)] = p;
+            std::shuffle(ptab.begin(), ptab.end(), rng);
+            std::vector<uint16_t> k_paged(static_cast<size_t>(np) * Gpp * 128u, 0u);
+            for (int p = 0; p < np; ++p) {
+                const int phys = ptab[static_cast<size_t>(p)];
+                const int g0 = p * Gpp;
+                const int cnt = std::min(Gpp, G - g0);
+                std::copy_n(k_flat.data() + static_cast<size_t>(g0) * 128u,
+                            static_cast<size_t>(cnt) * 128u,
+                            k_paged.data() + static_cast<size_t>(phys) * Gpp * 128u);
+            }
+
+            std::vector<int32_t> cpu_sel(static_cast<size_t>(Q) * 2048u);
+            hy41_indexpool_select_cpu(q_flat, k_flat, hw_flat, qpos, cpu_sel, Q, G);
+
+            auto d_q = upload_bf16(q_flat);
+            auto d_kf = upload_bf16(k_flat);
+            auto d_kp = upload_bf16(k_paged);
+            auto d_pt = upload_vec(ptab);
+            std::vector<int32_t> ng1 = {G};
+            auto d_ng1 = upload_vec(ng1);
+            auto d_hw = upload_vec(hw_flat);
+            auto d_qp = upload_vec(qpos);
+            CudaDeviceBuffer<int32_t> d_out_contig(static_cast<size_t>(Q) * 2048u);
+            CudaDeviceBuffer<int32_t> d_out_paged(static_cast<size_t>(Q) * 2048u);
+
+            const size_t cap_bytes = align_up_bytes(
+                static_cast<size_t>(bc.max_chunk_rows) * static_cast<size_t>(G) * sizeof(float),
+                kGemvWorkspaceAlign);
+            const auto ws_plan = hy41_plan_indexpool_scores_workspace(
+                static_cast<size_t>(Q), static_cast<size_t>(G), cap_bytes);
+            CudaDeviceBuffer<std::byte> d_ws(ws_plan.workspace_bytes);
+
+            // 连续路径 launch_hy41_indexpool_select
+            size_t rounds_c = 999u;
+            HookCounters hc_c{};
+            const auto hooks_c = make_hooks(hc_c);
+            launch_hy41_indexpool_select(
+                d_q.data(), d_kf.data(), d_hw.data(), d_qp.data(),
+                d_out_contig.data(), d_ws.data(), ws_plan.workspace_bytes,
+                Q, G, 4, 2048, nullptr, &hooks_c, &rounds_c);
+
+            // 零搬运分页路径 launch_hy41_indexpool_batched
+            Hy41PagedIndexPoolDeviceView kp_view{};
+            kp_view.paged_group_keys = d_kp.data();
+            kp_view.page_tables = d_pt.data();
+            kp_view.max_pages_per_seq = np;
+            kp_view.groups_per_page = Gpp;
+            kp_view.dev_num_groups = d_ng1.data();
+            kp_view.num_seqs = 1;
+            kp_view.max_groups_bound = G;
+
+            size_t rounds_p = 999u;
+            HookCounters hc_p{};
+            const auto hooks_p = make_hooks(hc_p);
+            launch_hy41_indexpool_batched(
+                d_q.data(), kp_view, d_hw.data(), d_qp.data(),
+                d_out_paged.data(), d_ws.data(), ws_plan.workspace_bytes,
+                Q, 4, 2048, nullptr, &hooks_p, &rounds_p);
+            Q4_CHECK(cudaDeviceSynchronize());
+
+            const size_t exp_rounds = (G > 511) ? ws_plan.num_rounds : 0u;
+            const size_t exp_selects = (G > 511) ? ws_plan.num_rounds : 1u;
+            Q4_TEST_CHECK_MSG(rounds_c == exp_rounds && rounds_p == exp_rounds,
+                              "IndexPool rounds mismatch G=" + std::to_string(G) +
+                                  " Q=" + std::to_string(Q));
+            Q4_TEST_CHECK(hc_c.score_begins == exp_rounds && hc_c.score_ends == exp_rounds &&
+                          hc_c.select_begins == exp_selects && hc_c.select_ends == exp_selects);
+            Q4_TEST_CHECK(hc_p.score_begins == exp_rounds && hc_p.score_ends == exp_rounds &&
+                          hc_p.select_begins == exp_selects && hc_p.select_ends == exp_selects);
+
+            const auto gpu_c = download_vec(d_out_contig);
+            const auto gpu_p = download_vec(d_out_paged);
+            for (int q = 0; q < Q; ++q) {
+                std::vector<int32_t> crow(cpu_sel.begin() + q * 2048, cpu_sel.begin() + (q + 1) * 2048);
+                std::vector<int32_t> grow_c(gpu_c.begin() + q * 2048, gpu_c.begin() + (q + 1) * 2048);
+                std::vector<int32_t> grow_p(gpu_p.begin() + q * 2048, gpu_p.begin() + (q + 1) * 2048);
+                const std::string tag = "IndexPool G=" + std::to_string(G) +
+                                        " Q=" + std::to_string(Q) + " q=" + std::to_string(q);
+                verify_indexpool_row_exact(crow, grow_c, G, qpos[static_cast<size_t>(q)], tag + " contig");
+                verify_indexpool_row_exact(crow, grow_p, G, qpos[static_cast<size_t>(q)], tag + " paged");
+            }
+        }
+
+        // 8d) 大量同分确定性打破核对（<=4096 寄存器路径 601 组 与 >4096 流式三趟路径 4101 组）：
+        //     构造大量分数完全相等的候选组，验证按较小 group_id 确定性入选与 CPU 参考逐槽一致。
+        for (int G_tie : {601, 4101}) {
+            constexpr int Q_tie = 9; // 触发 8q + 尾部 1 查询，同时用小工作区强制 3 轮分块
+            const int np = (G_tie + Gpp - 1) / Gpp;
+            std::vector<uint16_t> q_tie(static_cast<size_t>(Q_tie) * 16u * 128u,
+                                        f32_to_bf16_bits(0.5f));
+            std::vector<float> hw_tie(static_cast<size_t>(Q_tie) * 16u, 0.125f);
+            std::vector<uint16_t> k_tie(static_cast<size_t>(G_tie) * 128u, f32_to_bf16_bits(0.0f));
+            // 100 组高分（必选）+ 大量中等同分组（截断线落在同分区间内）+ 其余零分（落选）。
+            for (int g = 0; g < G_tie; ++g) {
+                float v = 0.0f;
+                if (g < 100) v = 1.0f;
+                else if (g < G_tie - 50) v = 0.5f;
+                std::fill_n(k_tie.data() + static_cast<size_t>(g) * 128u, 128u, f32_to_bf16_bits(v));
+            }
+            std::vector<int32_t> qpos_tie(Q_tie);
+            for (int q = 0; q < Q_tie; ++q) {
+                qpos_tie[static_cast<size_t>(q)] = G_tie * 4 + (q & 3);
+            }
+
+            std::vector<int32_t> ptab_t(static_cast<size_t>(np));
+            for (int p = 0; p < np; ++p) ptab_t[static_cast<size_t>(p)] = p;
+            std::shuffle(ptab_t.begin(), ptab_t.end(), rng);
+            std::vector<uint16_t> kp_tie(static_cast<size_t>(np) * Gpp * 128u, 0u);
+            for (int p = 0; p < np; ++p) {
+                const int phys = ptab_t[static_cast<size_t>(p)];
+                const int g0 = p * Gpp;
+                const int cnt = std::min(Gpp, G_tie - g0);
+                std::copy_n(k_tie.data() + static_cast<size_t>(g0) * 128u,
+                            static_cast<size_t>(cnt) * 128u,
+                            kp_tie.data() + static_cast<size_t>(phys) * Gpp * 128u);
+            }
+
+            std::vector<int32_t> cpu_tie(Q_tie * 2048);
+            hy41_indexpool_select_cpu(q_tie, k_tie, hw_tie, qpos_tie, cpu_tie, Q_tie, G_tie);
+
+            auto d_qt = upload_bf16(q_tie);
+            auto d_kft = upload_bf16(k_tie);
+            auto d_kpt = upload_bf16(kp_tie);
+            auto d_ptt = upload_vec(ptab_t);
+            std::vector<int32_t> ngt = {G_tie};
+            auto d_ngt = upload_vec(ngt);
+            auto d_hwt = upload_vec(hw_tie);
+            auto d_qpt = upload_vec(qpos_tie);
+            CudaDeviceBuffer<int32_t> d_out_tc(Q_tie * 2048);
+            CudaDeviceBuffer<int32_t> d_out_tp(Q_tie * 2048);
+
+            const size_t cap_t = align_up_bytes(
+                size_t{3} * static_cast<size_t>(G_tie) * sizeof(float), kGemvWorkspaceAlign);
+            const auto ws_t = hy41_plan_indexpool_scores_workspace(Q_tie, static_cast<size_t>(G_tie), cap_t);
+            Q4_TEST_CHECK(ws_t.num_rounds == 3u);
+            CudaDeviceBuffer<std::byte> d_wst(ws_t.workspace_bytes);
+
+            size_t rc = 0, rp = 0;
+            launch_hy41_indexpool_select(
+                d_qt.data(), d_kft.data(), d_hwt.data(), d_qpt.data(),
+                d_out_tc.data(), d_wst.data(), ws_t.workspace_bytes,
+                Q_tie, G_tie, 4, 2048, nullptr, nullptr, &rc);
+
+            Hy41PagedIndexPoolDeviceView kpv_t{};
+            kpv_t.paged_group_keys = d_kpt.data();
+            kpv_t.page_tables = d_ptt.data();
+            kpv_t.max_pages_per_seq = np;
+            kpv_t.groups_per_page = Gpp;
+            kpv_t.dev_num_groups = d_ngt.data();
+            kpv_t.num_seqs = 1;
+            kpv_t.max_groups_bound = G_tie;
+            launch_hy41_indexpool_batched(
+                d_qt.data(), kpv_t, d_hwt.data(), d_qpt.data(),
+                d_out_tp.data(), d_wst.data(), ws_t.workspace_bytes,
+                Q_tie, 4, 2048, nullptr, nullptr, &rp);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK(rc == 3u && rp == 3u);
+
+            const auto gpu_tc = download_vec(d_out_tc);
+            const auto gpu_tp = download_vec(d_out_tp);
+            for (int q = 0; q < Q_tie; ++q) {
+                std::vector<int32_t> crow(cpu_tie.begin() + q * 2048, cpu_tie.begin() + (q + 1) * 2048);
+                std::vector<int32_t> gc(gpu_tc.begin() + q * 2048, gpu_tc.begin() + (q + 1) * 2048);
+                std::vector<int32_t> gp(gpu_tp.begin() + q * 2048, gpu_tp.begin() + (q + 1) * 2048);
+                const std::string tag = "IndexPool tie G=" + std::to_string(G_tie) +
+                                        " q=" + std::to_string(q);
+                verify_indexpool_row_exact(crow, gc, G_tie, qpos_tie[static_cast<size_t>(q)], tag + " contig");
+                verify_indexpool_row_exact(crow, gp, G_tie, qpos_tie[static_cast<size_t>(q)], tag + " paged");
+            }
+        }
+
+        // 8e) IndexPool 多分块选出的稀疏索引直接接入 BF16 与 FP8 分页 KV 稀疏预填充（块长 <= 1536）。
+        {
+            constexpr int TqE2E = 16;
+            constexpr int nHE2E = 32;
+            constexpr int GE2E = 601;
+            constexpr int KvLenE2E = GE2E * 4; // 2404
+            constexpr int PageSzE2E = static_cast<int>(kHy41PageTokens); // 256
+            constexpr int NumPagesE2E = (KvLenE2E + PageSzE2E - 1) / PageSzE2E; // 10
+            static_assert(TqE2E <= static_cast<int>(kHy41SafePrefillChunk));
+
+            std::vector<int32_t> pt_e(NumPagesE2E);
+            for (int p = 0; p < NumPagesE2E; ++p) pt_e[p] = p;
+            std::shuffle(pt_e.begin(), pt_e.end(), rng);
+
+            auto k_flat_e = random_bf16(rng, static_cast<size_t>(GE2E) * 128u, -0.4f, 0.4f);
+            std::vector<uint16_t> k_paged_e(static_cast<size_t>(NumPagesE2E) * Gpp * 128u, 0u);
+            for (int p = 0; p < NumPagesE2E; ++p) {
+                const int g0 = p * Gpp;
+                const int cnt = std::min(Gpp, GE2E - g0);
+                if (cnt > 0) {
+                    std::copy_n(k_flat_e.data() + static_cast<size_t>(g0) * 128u,
+                                static_cast<size_t>(cnt) * 128u,
+                                k_paged_e.data() + static_cast<size_t>(pt_e[p]) * Gpp * 128u);
+                }
+            }
+            auto q_idx_e = random_bf16(rng, static_cast<size_t>(TqE2E) * 16u * 128u, -0.4f, 0.4f);
+            auto hw_e = random_f32(rng, static_cast<size_t>(TqE2E) * 16u, 0.05f, 0.25f);
+            std::vector<int32_t> qpos_e(TqE2E);
+            for (int q = 0; q < TqE2E; ++q) qpos_e[q] = (KvLenE2E - TqE2E) + q;
+
+            std::vector<int32_t> cpu_sp_e(TqE2E * 2048);
+            hy41_indexpool_select_cpu(q_idx_e, k_flat_e, hw_e, qpos_e, cpu_sp_e, TqE2E, GE2E);
+
+            auto d_qie = upload_bf16(q_idx_e);
+            auto d_kpe = upload_bf16(k_paged_e);
+            auto d_pte = upload_vec(pt_e);
+            std::vector<int32_t> nge = {GE2E};
+            auto d_nge = upload_vec(nge);
+            auto d_hwe = upload_vec(hw_e);
+            auto d_qpe = upload_vec(qpos_e);
+            CudaDeviceBuffer<int32_t> d_spe(TqE2E * 2048);
+
+            const size_t cap_e = align_up_bytes(
+                size_t{4} * static_cast<size_t>(GE2E) * sizeof(float), kGemvWorkspaceAlign);
+            const auto ws_e = hy41_plan_indexpool_scores_workspace(TqE2E, GE2E, cap_e);
+            Q4_TEST_CHECK(ws_e.num_rounds == 4u);
+            CudaDeviceBuffer<std::byte> d_wse(ws_e.workspace_bytes);
+
+            Hy41PagedIndexPoolDeviceView kpv_e{};
+            kpv_e.paged_group_keys = d_kpe.data();
+            kpv_e.page_tables = d_pte.data();
+            kpv_e.max_pages_per_seq = NumPagesE2E;
+            kpv_e.groups_per_page = Gpp;
+            kpv_e.dev_num_groups = d_nge.data();
+            kpv_e.num_seqs = 1;
+            kpv_e.max_groups_bound = GE2E;
+
+            size_t rounds_e = 0;
+            launch_hy41_indexpool_batched(
+                d_qie.data(), kpv_e, d_hwe.data(), d_qpe.data(),
+                d_spe.data(), d_wse.data(), ws_e.workspace_bytes,
+                TqE2E, 4, 2048, nullptr, nullptr, &rounds_e);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK(rounds_e == 4u);
+
+            const auto gpu_sp_e = download_vec(d_spe);
+            for (int q = 0; q < TqE2E; ++q) {
+                std::vector<int32_t> crow(cpu_sp_e.begin() + q * 2048, cpu_sp_e.begin() + (q + 1) * 2048);
+                std::vector<int32_t> grow(gpu_sp_e.begin() + q * 2048, gpu_sp_e.begin() + (q + 1) * 2048);
+                verify_indexpool_row_exact(crow, grow, GE2E, qpos_e[q],
+                                           "IndexPool E2E q=" + std::to_string(q));
+            }
+
+            auto kv_e = random_bf16(rng, KvLenE2E * 576, -0.25f, 0.25f);
+            auto qa_e = random_bf16(rng, TqE2E * nHE2E * 512, -0.25f, 0.25f);
+            auto qr_e = random_bf16(rng, TqE2E * nHE2E * 256, -0.25f, 0.25f);
+            auto sinks_e = random_f32(rng, nHE2E, -0.4f, 0.4f);
+
+            auto d_kv_e = upload_bf16(kv_e);
+            auto d_qa_e = upload_bf16(qa_e);
+            auto d_qr_e = upload_bf16(qr_e);
+            auto d_sinks_e = upload_vec(sinks_e);
+            CudaDeviceBuffer<float> d_olat_e(TqE2E * nHE2E * 512);
+
+            // BF16 分页 KV 稀疏预填充
+            {
+                std::vector<uint16_t> cpu_kv_b(NumPagesE2E * PageSzE2E * 576, 0u);
+                Hy41KvCacheCpuMutView cm{};
+                cm.dtype = Hy41KvDtype::Bf16;
+                cm.kv_bf16 = cpu_kv_b.data();
+                cm.page_table = pt_e.data();
+                cm.page_size = PageSzE2E;
+                hy41_kv_cache_append_cpu(kv_e, cm, 0, KvLenE2E);
+                Hy41KvCacheCpuView cv{};
+                cv.dtype = Hy41KvDtype::Bf16;
+                cv.num_tokens = KvLenE2E;
+                cv.kv_bf16 = cpu_kv_b.data();
+                cv.page_table = pt_e.data();
+                cv.page_size = PageSzE2E;
+
+                std::vector<float> cpu_olat(TqE2E * nHE2E * 512);
+                hy41_mla_absorbed_decode_cpu(
+                    qa_e, qr_e, 256, 192, cv, qpos_e, 0, cpu_sp_e, 2048, false,
+                    {}, 0, sinks_e, {}, cpu_olat, TqE2E, nHE2E);
+
+                CudaDeviceBuffer<__nv_bfloat16> d_paged(NumPagesE2E * PageSzE2E * 576);
+                Hy41KvCacheDeviceMutView dm{};
+                dm.dtype = Hy41KvDtype::Bf16;
+                dm.kv_bf16 = d_paged.data();
+                dm.page_table = d_pte.data();
+                dm.page_size = PageSzE2E;
+                launch_hy41_kv_cache_append(d_kv_e.data(), dm, 0, KvLenE2E, nullptr);
+
+                Hy41KvCacheDeviceView dv{};
+                dv.dtype = Hy41KvDtype::Bf16;
+                dv.num_tokens = KvLenE2E;
+                dv.kv_bf16 = d_paged.data();
+                dv.page_table = d_pte.data();
+                dv.page_size = PageSzE2E;
+
+                launch_hy41_mla_chunked_sparse_prefill(
+                    d_qa_e.data(), d_qr_e.data(), 256, 192, dv, d_qpe.data(), 0,
+                    d_spe.data(), 2048, false, d_sinks_e.data(), nullptr,
+                    d_olat_e.data(), TqE2E, nHE2E, kMlaSoftmaxScale, nullptr);
+                Q4_CHECK(cudaDeviceSynchronize());
+                const double diff = max_abs_diff_f32(download_vec(d_olat_e), cpu_olat);
+                Q4_TEST_CHECK_MSG(diff < 5e-3,
+                                  "IndexPool->MLA BF16 E2E diff=" + std::to_string(diff));
+            }
+
+            // FP8 分页 KV 稀疏预填充
+            {
+                std::vector<uint8_t> cpu_fp8(NumPagesE2E * PageSzE2E * 512, 0u);
+                std::vector<float> cpu_sc(NumPagesE2E * PageSzE2E * 4, 1.0f);
+                std::vector<uint16_t> cpu_kr(NumPagesE2E * PageSzE2E * 64, 0u);
+                Hy41KvCacheCpuMutView cm{};
+                cm.dtype = Hy41KvDtype::Fp8;
+                cm.latent_fp8 = cpu_fp8.data();
+                cm.latent_scales = cpu_sc.data();
+                cm.k_rope_bf16 = cpu_kr.data();
+                cm.page_table = pt_e.data();
+                cm.page_size = PageSzE2E;
+                hy41_kv_cache_append_cpu(kv_e, cm, 0, KvLenE2E);
+                Hy41KvCacheCpuView cv{};
+                cv.dtype = Hy41KvDtype::Fp8;
+                cv.num_tokens = KvLenE2E;
+                cv.latent_fp8 = cpu_fp8.data();
+                cv.latent_scales = cpu_sc.data();
+                cv.k_rope_bf16 = cpu_kr.data();
+                cv.page_table = pt_e.data();
+                cv.page_size = PageSzE2E;
+
+                std::vector<float> cpu_olat(TqE2E * nHE2E * 512);
+                hy41_mla_absorbed_decode_cpu(
+                    qa_e, qr_e, 256, 192, cv, qpos_e, 0, cpu_sp_e, 2048, false,
+                    {}, 0, sinks_e, {}, cpu_olat, TqE2E, nHE2E);
+
+                CudaDeviceBuffer<uint8_t> d_fp8(NumPagesE2E * PageSzE2E * 512);
+                CudaDeviceBuffer<float> d_sc(NumPagesE2E * PageSzE2E * 4);
+                CudaDeviceBuffer<__nv_bfloat16> d_kr(NumPagesE2E * PageSzE2E * 64);
+                Hy41KvCacheDeviceMutView dm{};
+                dm.dtype = Hy41KvDtype::Fp8;
+                dm.latent_fp8 = d_fp8.data();
+                dm.latent_scales = d_sc.data();
+                dm.k_rope_bf16 = d_kr.data();
+                dm.page_table = d_pte.data();
+                dm.page_size = PageSzE2E;
+                launch_hy41_kv_cache_append(d_kv_e.data(), dm, 0, KvLenE2E, nullptr);
+
+                Hy41KvCacheDeviceView dv{};
+                dv.dtype = Hy41KvDtype::Fp8;
+                dv.num_tokens = KvLenE2E;
+                dv.latent_fp8 = d_fp8.data();
+                dv.latent_scales = d_sc.data();
+                dv.k_rope_bf16 = d_kr.data();
+                dv.page_table = d_pte.data();
+                dv.page_size = PageSzE2E;
+
+                launch_hy41_mla_chunked_sparse_prefill(
+                    d_qa_e.data(), d_qr_e.data(), 256, 192, dv, d_qpe.data(), 0,
+                    d_spe.data(), 2048, false, d_sinks_e.data(), nullptr,
+                    d_olat_e.data(), TqE2E, nHE2E, kMlaSoftmaxScale, nullptr);
+                Q4_CHECK(cudaDeviceSynchronize());
+                const double diff = max_abs_diff_f32(download_vec(d_olat_e), cpu_olat);
+                Q4_TEST_CHECK_MSG(diff < 5e-3,
+                                  "IndexPool->MLA FP8 E2E diff=" + std::to_string(diff));
+            }
         }
     }
 
@@ -3438,6 +3928,1211 @@ void test_e2e_hy41_real_model_text_multimodal_and_dfly2() {
               << " text=\"" << mm_text << "\"\n";
 }
 
+// ============================================================================
+// 9. 真机验证 Hy41Engine::forward_prefill_batch 与串行 forward_sequence 逐 token 一致性
+// ============================================================================
+void test_e2e_hy41_batched_prefill_parity() {
+    if (g_model_dir.empty() || !fs::exists(fs::path(g_model_dir) / "model.safetensors.index.json")) {
+        throw q4::test::TestSkip(
+            g_model_dir.empty() ? "Q4_HY41_MODEL_DIR not set"
+                                : "Hy4.1 model directory not found: " + g_model_dir);
+    }
+
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    Q4_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    constexpr size_t kMinRequiredVram = size_t{84} * (size_t{1} << 30);
+    if (free_bytes < kMinRequiredVram) {
+        throw q4::test::TestSkip("insufficient free VRAM for Hy4.1 batched prefill parity test");
+    }
+
+    Hy41EngineConfig ecfg{};
+    ecfg.model_dir = g_model_dir;
+    ecfg.max_batch_size = 8;
+    ecfg.max_batched_tokens = 1024;
+    ecfg.max_kv_pages = 64;
+    ecfg.max_swa_slots = 10;
+    ecfg.kv_dtype = Hy41KvDtype::Bf16;
+    ecfg.load_vision = false;
+    ecfg.load_dfly2 = false;
+    ecfg.load_engram = true;
+
+    Hy41Engine eng(ecfg);
+
+    auto make_prompt = [](size_t len, int32_t seed_base) {
+        std::vector<int32_t> toks(len);
+        if (len > 0u) toks[0] = Hy41Config::kBosTokenId;
+        for (size_t i = 1u; i < len; ++i) {
+            toks[i] = 1000 + static_cast<int32_t>((seed_base * 131 + static_cast<int32_t>(i) * 37) % 40000);
+        }
+        return toks;
+    };
+
+    auto make_pos_iota = [](int32_t start, size_t len) {
+        std::vector<int32_t> pos(len);
+        for (size_t i = 0; i < len; ++i) pos[i] = start + static_cast<int32_t>(i);
+        return pos;
+    };
+
+    const size_t vocab_sz = Hy41Config::kVocabSize;
+    CudaDeviceBuffer<__nv_bfloat16> d_logits_s, d_logits_b;
+    d_logits_s.allocate(vocab_sz);
+    d_logits_b.allocate(vocab_sz);
+    std::vector<__nv_bfloat16> h_logits_s(vocab_sz), h_logits_b(vocab_sz);
+
+    auto compare_logits = [&](const std::string& tag, int32_t tok_s, int32_t tok_b) {
+        Q4_CHECK(cudaMemcpy(h_logits_s.data(), d_logits_s.data(),
+                            vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        Q4_CHECK(cudaMemcpy(h_logits_b.data(), d_logits_b.data(),
+                            vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        double dot = 0.0, ns = 0.0, nb = 0.0, max_abs = 0.0, sum_abs = 0.0;
+        float top1 = -1e30f, top2 = -1e30f;
+        for (size_t i = 0; i < vocab_sz; ++i) {
+            const float vs = __bfloat162float(h_logits_s[i]);
+            const float vb = __bfloat162float(h_logits_b[i]);
+            dot += static_cast<double>(vs) * static_cast<double>(vb);
+            ns += static_cast<double>(vs) * static_cast<double>(vs);
+            nb += static_cast<double>(vb) * static_cast<double>(vb);
+            const double d = std::abs(static_cast<double>(vs) - static_cast<double>(vb));
+            if (d > max_abs) max_abs = d;
+            sum_abs += d;
+            if (vs > top1) { top2 = top1; top1 = vs; }
+            else if (vs > top2) { top2 = vs; }
+        }
+        const double cos_sim = dot / (std::sqrt(ns) * std::sqrt(nb) + 1e-12);
+        const double mean_abs = sum_abs / static_cast<double>(vocab_sz);
+        const float margin = top1 - top2;
+        std::cout << "[Hy4.1 BatchPrefill " << tag << "] tok_s=" << tok_s << " tok_b=" << tok_b
+                  << " cos_sim=" << cos_sim << " mean_abs=" << mean_abs
+                  << " max_abs=" << max_abs << " top2_margin=" << margin << "\n";
+        Q4_TEST_CHECK_MSG(cos_sim >= 0.990 && mean_abs <= 0.32,
+                          tag + " logit divergence: cos_sim=" + std::to_string(cos_sim) +
+                              " mean_abs=" + std::to_string(mean_abs));
+        if (margin > 0.50f) {
+            Q4_TEST_CHECK_MSG(tok_s == tok_b,
+                              tag + " greedy mismatch with large top2 margin=" + std::to_string(margin));
+        }
+    };
+
+    // Case 1: Equal-length batch (4 sequences x 64 tokens).
+    {
+        constexpr size_t kB = 4u;
+        constexpr size_t kLen = 64u;
+        std::array<std::vector<int32_t>, kB> prompts;
+        std::array<std::vector<int32_t>, kB> pos_ids;
+        std::array<std::vector<PageId>, kB> serial_pages;
+        std::array<std::vector<PageId>, kB> batch_pages;
+        std::array<int32_t, kB> serial_first{};
+        std::array<int32_t, kB> serial_second{};
+        std::vector<std::vector<__nv_bfloat16>> serial_second_logits(kB, std::vector<__nv_bfloat16>(vocab_sz));
+
+        for (size_t b = 0; b < kB; ++b) {
+            prompts[b] = make_prompt(kLen, static_cast<int32_t>(10 + b));
+            pos_ids[b] = make_pos_iota(0, kLen);
+            serial_pages[b].assign(1u, static_cast<PageId>(b));
+            batch_pages[b].assign(1u, static_cast<PageId>(kB + b));
+
+            Hy41SequenceForwardInput fin{};
+            fin.token_ids = prompts[b];
+            fin.pos_t = pos_ids[b];
+            fin.start_pos = 0;
+            fin.swa_slot = static_cast<int32_t>(b);
+            fin.page_table = serial_pages[b];
+            fin.is_prefill_call = true;
+
+            std::vector<int32_t> out_tok;
+            eng.forward_sequence(fin, nullptr, &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            serial_first[b] = out_tok[0];
+
+            // Follow-up decode step validates KV Cache, SWA ring, and IndexPool state parity.
+            const std::array<int32_t, 1> dec_tok = {serial_first[b]};
+            const std::array<int32_t, 1> dec_pos = {static_cast<int32_t>(kLen)};
+            Hy41SequenceForwardInput dec_in{};
+            dec_in.token_ids = dec_tok;
+            dec_in.pos_t = dec_pos;
+            dec_in.start_pos = static_cast<int32_t>(kLen);
+            dec_in.prev_token_1 = prompts[b][kLen - 1u];
+            dec_in.prev_token_2 = prompts[b][kLen - 2u];
+            dec_in.swa_slot = static_cast<int32_t>(b);
+            dec_in.page_table = serial_pages[b];
+            eng.forward_sequence(dec_in, d_logits_s.data(), &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            serial_second[b] = out_tok[0];
+            Q4_CHECK(cudaMemcpy(serial_second_logits[b].data(), d_logits_s.data(),
+                                vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        }
+
+        std::vector<Hy41SequenceForwardInput> batch_in(kB);
+        for (size_t b = 0; b < kB; ++b) {
+            batch_in[b].token_ids = prompts[b];
+            batch_in[b].pos_t = pos_ids[b];
+            batch_in[b].start_pos = 0;
+            batch_in[b].swa_slot = static_cast<int32_t>(kB + b);
+            batch_in[b].page_table = batch_pages[b];
+            batch_in[b].is_prefill_call = true;
+        }
+        std::vector<std::optional<int32_t>> batch_first;
+        eng.forward_prefill_batch(batch_in, batch_first);
+        Q4_TEST_CHECK(batch_first.size() == kB);
+        for (size_t b = 0; b < kB; ++b) {
+            Q4_TEST_CHECK_MSG(batch_first[b].has_value(), "missing batch_first at b=" + std::to_string(b));
+
+            const std::array<int32_t, 1> dec_tok = {serial_first[b]};
+            const std::array<int32_t, 1> dec_pos = {static_cast<int32_t>(kLen)};
+            Hy41SequenceForwardInput dec_in{};
+            dec_in.token_ids = dec_tok;
+            dec_in.pos_t = dec_pos;
+            dec_in.start_pos = static_cast<int32_t>(kLen);
+            dec_in.prev_token_1 = prompts[b][kLen - 1u];
+            dec_in.prev_token_2 = prompts[b][kLen - 2u];
+            dec_in.swa_slot = static_cast<int32_t>(kB + b);
+            dec_in.page_table = batch_pages[b];
+            std::vector<int32_t> out_tok;
+            eng.forward_sequence(dec_in, d_logits_b.data(), &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            Q4_CHECK(cudaMemcpy(d_logits_s.data(), serial_second_logits[b].data(),
+                                vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            compare_logits("eq4x64_b" + std::to_string(b), serial_second[b], out_tok[0]);
+        }
+    }
+
+    // Case 2: Mixed short+long lengths {1, 5, 19, 300} crossing the 16-token MLA threshold
+    // and the 256-token KV page boundary, plus incremental continuation & mixed skip_lm_head.
+    {
+        const std::vector<size_t> lens = {1u, 5u, 19u, 300u};
+        const size_t n_mix = lens.size();
+        std::vector<std::vector<int32_t>> prompts(n_mix);
+        std::vector<std::vector<int32_t>> pos_ids(n_mix);
+        std::vector<std::vector<PageId>> serial_pages(n_mix);
+        std::vector<std::vector<PageId>> batch_pages(n_mix);
+        std::vector<int32_t> serial_first(n_mix, 0);
+        std::vector<int32_t> serial_second(n_mix, 0);
+        std::vector<std::vector<__nv_bfloat16>> serial_second_logits_mix(
+            n_mix, std::vector<__nv_bfloat16>(vocab_sz));
+
+        PageId next_page = 16;
+        for (size_t b = 0; b < n_mix; ++b) {
+            prompts[b] = make_prompt(lens[b], static_cast<int32_t>(50 + b));
+            pos_ids[b] = make_pos_iota(0, lens[b]);
+            const size_t np = (lens[b] + 1u + kHy41PageTokens - 1u) / kHy41PageTokens;
+            for (size_t p = 0; p < np; ++p) serial_pages[b].push_back(next_page++);
+            for (size_t p = 0; p < np; ++p) batch_pages[b].push_back(next_page++);
+
+            Hy41SequenceForwardInput fin{};
+            fin.token_ids = prompts[b];
+            fin.pos_t = pos_ids[b];
+            fin.start_pos = 0;
+            fin.swa_slot = static_cast<int32_t>(b);
+            fin.page_table = serial_pages[b];
+            fin.is_prefill_call = (lens[b] > 1u);
+
+            std::vector<int32_t> out_tok;
+            eng.forward_sequence(fin, nullptr, &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            serial_first[b] = out_tok[0];
+
+            const std::array<int32_t, 1> dec_tok = {serial_first[b]};
+            const std::array<int32_t, 1> dec_pos = {static_cast<int32_t>(lens[b])};
+            Hy41SequenceForwardInput dec_in{};
+            dec_in.token_ids = dec_tok;
+            dec_in.pos_t = dec_pos;
+            dec_in.start_pos = static_cast<int32_t>(lens[b]);
+            dec_in.prev_token_1 = prompts[b][lens[b] - 1u];
+            dec_in.prev_token_2 = (lens[b] >= 2u) ? prompts[b][lens[b] - 2u]
+                                                  : Hy41Config::kEngramPadId;
+            dec_in.swa_slot = static_cast<int32_t>(b);
+            dec_in.page_table = serial_pages[b];
+            eng.forward_sequence(dec_in, d_logits_s.data(), &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            serial_second[b] = out_tok[0];
+            Q4_CHECK(cudaMemcpy(serial_second_logits_mix[b].data(), d_logits_s.data(),
+                                vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        }
+
+        std::vector<Hy41SequenceForwardInput> batch_in(n_mix);
+        for (size_t b = 0; b < n_mix; ++b) {
+            batch_in[b].token_ids = prompts[b];
+            batch_in[b].pos_t = pos_ids[b];
+            batch_in[b].start_pos = 0;
+            batch_in[b].swa_slot = static_cast<int32_t>(n_mix + b);
+            batch_in[b].page_table = batch_pages[b];
+            batch_in[b].is_prefill_call = (lens[b] > 1u);
+        }
+        std::vector<std::optional<int32_t>> batch_first;
+        eng.forward_prefill_batch(batch_in, batch_first);
+        Q4_TEST_CHECK(batch_first.size() == n_mix);
+        for (size_t b = 0; b < n_mix; ++b) {
+            Q4_TEST_CHECK_MSG(batch_first[b].has_value(),
+                              "Mixed-length batch missing first token at b=" + std::to_string(b));
+
+            const std::array<int32_t, 1> dec_tok = {serial_first[b]};
+            const std::array<int32_t, 1> dec_pos = {static_cast<int32_t>(lens[b])};
+            Hy41SequenceForwardInput dec_in{};
+            dec_in.token_ids = dec_tok;
+            dec_in.pos_t = dec_pos;
+            dec_in.start_pos = static_cast<int32_t>(lens[b]);
+            dec_in.prev_token_1 = prompts[b][lens[b] - 1u];
+            dec_in.prev_token_2 = (lens[b] >= 2u) ? prompts[b][lens[b] - 2u]
+                                                  : Hy41Config::kEngramPadId;
+            dec_in.swa_slot = static_cast<int32_t>(n_mix + b);
+            dec_in.page_table = batch_pages[b];
+            std::vector<int32_t> out_tok;
+            eng.forward_sequence(dec_in, d_logits_b.data(), &out_tok);
+            Q4_TEST_CHECK(out_tok.size() == 1u);
+            Q4_CHECK(cudaMemcpy(d_logits_s.data(), serial_second_logits_mix[b].data(),
+                                vocab_sz * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            compare_logits("mix_b" + std::to_string(b) + "_len" + std::to_string(lens[b]),
+                           serial_second[b], out_tok[0]);
+        }
+
+        // Case 3: Incremental non-zero start_pos continuation across a 4-token IndexPool group
+        // boundary (start_pos = 19 -> tail_len = 3, +5 tokens) paired with a skip_lm_head=true item.
+        const std::vector<int32_t> cont_toks = {2001, 2002, 2003, 2004, 2005};
+        const std::vector<int32_t> cont_pos = make_pos_iota(19, cont_toks.size());
+        const std::vector<int32_t> skip_toks = make_prompt(8u, 99);
+        const std::vector<int32_t> skip_pos = make_pos_iota(0, skip_toks.size());
+        const std::vector<PageId> skip_pages = {next_page++};
+
+        // Re-prefill slot 2 (serial) and slot 6 (batch) to exact start_pos=19 first.
+        Hy41SequenceForwardInput pre19_s{};
+        pre19_s.token_ids = prompts[2];
+        pre19_s.pos_t = pos_ids[2];
+        pre19_s.start_pos = 0;
+        pre19_s.swa_slot = 2;
+        pre19_s.page_table = serial_pages[2];
+        pre19_s.skip_lm_head = true;
+        eng.forward_sequence(pre19_s, nullptr, nullptr);
+
+        Hy41SequenceForwardInput cont_s{};
+        cont_s.token_ids = cont_toks;
+        cont_s.pos_t = cont_pos;
+        cont_s.start_pos = 19;
+        cont_s.prev_token_1 = prompts[2][18];
+        cont_s.prev_token_2 = prompts[2][17];
+        cont_s.swa_slot = 2;
+        cont_s.page_table = serial_pages[2];
+        cont_s.is_prefill_call = true;
+        std::vector<int32_t> serial_cont_out;
+        eng.forward_sequence(cont_s, nullptr, &serial_cont_out);
+        Q4_TEST_CHECK(serial_cont_out.size() == 1u);
+
+        Hy41SequenceForwardInput pre19_b = pre19_s;
+        pre19_b.swa_slot = 6;
+        pre19_b.page_table = batch_pages[2];
+        eng.forward_sequence(pre19_b, nullptr, nullptr);
+
+        std::array<Hy41SequenceForwardInput, 2> inc_batch{};
+        inc_batch[0] = cont_s;
+        inc_batch[0].swa_slot = 6;
+        inc_batch[0].page_table = batch_pages[2];
+        inc_batch[1].token_ids = skip_toks;
+        inc_batch[1].pos_t = skip_pos;
+        inc_batch[1].start_pos = 0;
+        inc_batch[1].swa_slot = 8;
+        inc_batch[1].page_table = skip_pages;
+        inc_batch[1].skip_lm_head = true;
+        inc_batch[1].is_prefill_call = true;
+
+        std::vector<std::optional<int32_t>> inc_out;
+        eng.forward_prefill_batch(inc_batch, inc_out);
+        Q4_TEST_CHECK(inc_out.size() == 2u);
+        Q4_TEST_CHECK(inc_out[0].has_value() && *inc_out[0] == serial_cont_out[0]);
+        Q4_TEST_CHECK(!inc_out[1].has_value());
+    }
+}
+
+// ============================================================================
+// 10. IndexPool Persistent Score / 1-Read Top-K & 2Q Union Sparse FlashMLA Parity + Microbench
+// ============================================================================
+void test_hy41_indexpool_and_2q_mla_optimizations() {
+    struct ScopedEnvGuard {
+        const char* name;
+        bool had_old = false;
+        std::string old_val;
+        explicit ScopedEnvGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had_old = true;
+                old_val = v;
+            }
+        }
+        void set(const char* val) const {
+            ::setenv(name, val, 1);
+        }
+        ~ScopedEnvGuard() {
+            if (had_old) {
+                ::setenv(name, old_val.c_str(), 1);
+            } else {
+                ::unsetenv(name);
+            }
+        }
+    };
+
+    auto measure_us = [](auto&& fn, int warmup, int iters) -> double {
+        for (int i = 0; i < warmup; ++i) fn();
+        Q4_CHECK(cudaDeviceSynchronize());
+        cudaEvent_t ev0{}, ev1{};
+        Q4_CHECK(cudaEventCreate(&ev0));
+        Q4_CHECK(cudaEventCreate(&ev1));
+        Q4_CHECK(cudaEventRecord(ev0, nullptr));
+        for (int i = 0; i < iters; ++i) fn();
+        Q4_CHECK(cudaEventRecord(ev1, nullptr));
+        Q4_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        Q4_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        Q4_CHECK(cudaEventDestroy(ev0));
+        Q4_CHECK(cudaEventDestroy(ev1));
+        return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+    };
+
+    auto rng = make_rng(20260418u);
+
+    // 0) Adaptive default score cap helper checks (<= 32768 groups -> 32 MiB, > 32768 -> 128 MiB).
+    {
+        ScopedEnvGuard cap_guard("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+        ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+        Q4_TEST_CHECK(!hy41_indexpool_score_cap_is_explicit());
+        Q4_TEST_CHECK(hy41_effective_prefill_score_cap_bytes(32768u, size_t{128} << 20, false) ==
+                      kHy41DefaultIndexPoolScoreCapBytes);
+        Q4_TEST_CHECK(hy41_effective_prefill_score_cap_bytes(32769u, kHy41DefaultIndexPoolScoreCapBytes, false) ==
+                      kHy41LongCtxIndexPoolScoreCapBytes);
+        Q4_TEST_CHECK(hy41_effective_prefill_score_cap_bytes(32768u, size_t{128} << 20, true) ==
+                      (size_t{128} << 20));
+        cap_guard.set("64");
+        Q4_TEST_CHECK(hy41_indexpool_score_cap_is_explicit());
+        Q4_TEST_CHECK(hy41_effective_prefill_score_cap_bytes(131072u, size_t{64} << 20) ==
+                      (size_t{64} << 20));
+    }
+
+    // 1) Persistent vs Legacy IndexPoolScore (Q=1024, G=32768 paged + odd stride G=4101 contiguous).
+    {
+        ScopedEnvGuard persist_guard("Q4_HY41_INDEXPOOL_PERSIST_SCORE");
+        ScopedEnvGuard topk_guard("Q4_HY41_INDEXPOOL_FAST_TOPK");
+        topk_guard.set("1");
+
+        // 1a) Odd-stride contiguous parity (Q=64, G=4101).
+        {
+            constexpr int Q_odd = 64;
+            constexpr int G_odd = 4101;
+            auto q_idx = random_bf16(rng, static_cast<size_t>(Q_odd) * 16 * 128, -0.35f, 0.35f);
+            auto k_grp = random_bf16(rng, static_cast<size_t>(G_odd) * 128, -0.35f, 0.35f);
+            auto hw = random_f32(rng, static_cast<size_t>(Q_odd) * 16, 0.05f, 0.3f);
+            std::vector<int32_t> qpos(Q_odd);
+            for (int q = 0; q < Q_odd; ++q) {
+                qpos[q] = (q < 4) ? (q * 100) : ((G_odd - Q_odd + q) * 4 + (q & 3));
+            }
+            auto d_q = upload_bf16(q_idx);
+            auto d_k = upload_bf16(k_grp);
+            auto d_hw = upload_vec(hw);
+            auto d_qp = upload_vec(qpos);
+            const size_t ws_bytes = hy41_indexpool_scores_workspace_bytes(Q_odd, G_odd);
+            CudaDeviceBuffer<std::byte> d_ws(ws_bytes);
+            CudaDeviceBuffer<int32_t> d_out_leg(static_cast<size_t>(Q_odd) * 2048);
+            CudaDeviceBuffer<int32_t> d_out_per(static_cast<size_t>(Q_odd) * 2048);
+
+            persist_guard.set("0");
+            launch_hy41_indexpool_select(
+                d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out_leg.data(),
+                d_ws.data(), ws_bytes, Q_odd, G_odd, 4, 2048, nullptr);
+            persist_guard.set("1");
+            launch_hy41_indexpool_select(
+                d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out_per.data(),
+                d_ws.data(), ws_bytes, Q_odd, G_odd, 4, 2048, nullptr);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK_MSG(download_vec(d_out_leg) == download_vec(d_out_per),
+                              "Persistent IndexPoolScore odd-stride parity mismatch");
+        }
+
+        // 1b) Full 128K paged parity + latency microbenchmark (Q=1024, G=32768, 128 MiB score buffer).
+        {
+            constexpr int Q = 1024;
+            constexpr int G = 32768;
+            constexpr int Gpp = 64;
+            constexpr int NumPages = G / Gpp;
+
+            auto q_idx = random_bf16(rng, static_cast<size_t>(Q) * 16 * 128, -0.3f, 0.3f);
+            auto k_paged = random_bf16(rng, static_cast<size_t>(G) * 128, -0.3f, 0.3f);
+            auto hw = random_f32(rng, static_cast<size_t>(Q) * 16, 0.05f, 0.25f);
+            std::vector<int32_t> pt(NumPages);
+            for (int p = 0; p < NumPages; ++p) pt[p] = p;
+            std::shuffle(pt.begin(), pt.end(), rng);
+            std::vector<int32_t> qpos(Q);
+            for (int q = 0; q < Q; ++q) {
+                qpos[q] = (G - Q + q) * 4 + (q & 3);
+            }
+            std::vector<int32_t> ng_vec = {G};
+
+            auto d_q = upload_bf16(q_idx);
+            auto d_kp = upload_bf16(k_paged);
+            auto d_hw = upload_vec(hw);
+            auto d_pt = upload_vec(pt);
+            auto d_qp = upload_vec(qpos);
+            auto d_ng = upload_vec(ng_vec);
+
+            const size_t ws_bytes = static_cast<size_t>(Q) * static_cast<size_t>(G) * sizeof(float);
+            CudaDeviceBuffer<std::byte> d_ws(ws_bytes);
+            CudaDeviceBuffer<int32_t> d_out_leg(static_cast<size_t>(Q) * 2048);
+            CudaDeviceBuffer<int32_t> d_out_per(static_cast<size_t>(Q) * 2048);
+
+            Hy41PagedIndexPoolDeviceView k_pool{};
+            k_pool.paged_group_keys = d_kp.data();
+            k_pool.page_tables = d_pt.data();
+            k_pool.max_pages_per_seq = NumPages;
+            k_pool.groups_per_page = Gpp;
+            k_pool.dev_num_groups = d_ng.data();
+            k_pool.num_seqs = 1;
+            k_pool.max_groups_bound = G;
+
+            persist_guard.set("0");
+            launch_hy41_indexpool_batched(
+                d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_leg.data(),
+                d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            persist_guard.set("1");
+            launch_hy41_indexpool_batched(
+                d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_per.data(),
+                d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK_MSG(download_vec(d_out_leg) == download_vec(d_out_per),
+                              "Persistent IndexPoolScore 128K paged parity mismatch");
+
+            persist_guard.set("0");
+            const double leg_us = measure_us([&]() {
+                launch_hy41_indexpool_batched(
+                    d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_leg.data(),
+                    d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            }, 2, 5);
+            persist_guard.set("1");
+            const double per_us = measure_us([&]() {
+                launch_hy41_indexpool_batched(
+                    d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_per.data(),
+                    d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            }, 2, 5);
+            std::cout << "[IndexPoolScore Q=1024 G=32768 Paged] legacy=" << leg_us
+                      << " us persist=" << per_us << " us speedup=" << (leg_us / per_us) << "x\n";
+        }
+    }
+
+    // 2) 1-Read Fast IndexPoolSelect vs Streaming (G=4097..65536 covering kMode=0, kMode=1, and kMode=2 + ties + odd strides).
+    {
+        ScopedEnvGuard persist_guard("Q4_HY41_INDEXPOOL_PERSIST_SCORE");
+        ScopedEnvGuard topk_guard("Q4_HY41_INDEXPOOL_FAST_TOPK");
+        persist_guard.set("1");
+
+        for (int G : {4097, 16384, 32768, 33024, 36864, 40960, 65536}) {
+            constexpr int Q = 32;
+            auto q_idx = random_bf16(rng, static_cast<size_t>(Q) * 16 * 128, -0.35f, 0.35f);
+            auto k_grp = random_bf16(rng, static_cast<size_t>(G) * 128, -0.35f, 0.35f);
+            auto hw = random_f32(rng, static_cast<size_t>(Q) * 16, 0.05f, 0.25f);
+
+            // Force exact score ties across wide group spans to stress smallest-group-id tie-breaking
+            // across 1-read shared-memory boundaries (16384, 20480, 32768) and streaming mode (> 40960).
+            for (int q = 0; q < 4; ++q) {
+                std::fill_n(hw.data() + static_cast<size_t>(q) * 16, 16, 0.0f);
+            }
+            for (int g = 100; g < std::min(G, 2500); ++g) {
+                std::copy_n(k_grp.data() + static_cast<size_t>(100) * 128, 128,
+                            k_grp.data() + static_cast<size_t>(g) * 128);
+            }
+            if (G > 17000) {
+                for (int g = 16500; g < std::min(G, 19000); ++g) {
+                    std::copy_n(k_grp.data() + static_cast<size_t>(100) * 128, 128,
+                                k_grp.data() + static_cast<size_t>(g) * 128);
+                }
+            }
+            if (G > 33000) {
+                for (int g = 32500; g < std::min(G, 35000); ++g) {
+                    std::copy_n(k_grp.data() + static_cast<size_t>(100) * 128, 128,
+                                k_grp.data() + static_cast<size_t>(g) * 128);
+                }
+            }
+            if (G > 42000) {
+                for (int g = 41000; g < std::min(G, 43500); ++g) {
+                    std::copy_n(k_grp.data() + static_cast<size_t>(100) * 128, 128,
+                                k_grp.data() + static_cast<size_t>(g) * 128);
+                }
+            }
+
+            std::vector<int32_t> qpos(Q);
+            for (int q = 0; q < Q; ++q) {
+                if (q == 0 || q == 8) {
+                    qpos[q] = 1200; // valid_groups = 300 <= 511
+                } else if (q == 9 && G > 16384) {
+                    qpos[q] = 16384 * 4 + 2; // exact 16384 boundary inside 1-read tail-SMEM kernel
+                } else if (q == 10 && G > 32768) {
+                    qpos[q] = 32768 * 4 + 1; // exact 32768 boundary inside 1-read tail-SMEM kernel
+                } else if (q == 11 && G > 40960) {
+                    qpos[q] = 40960 * 4 + 3; // exact 40960 boundary inside 1024-thread streaming kernel
+                } else {
+                    qpos[q] = (G - (q & 7)) * 4 + (q & 3);
+                }
+            }
+
+            auto d_q = upload_bf16(q_idx);
+            auto d_k = upload_bf16(k_grp);
+            auto d_hw = upload_vec(hw);
+            auto d_qp = upload_vec(qpos);
+            const size_t ws_bytes = hy41_indexpool_scores_workspace_bytes(Q, G);
+            CudaDeviceBuffer<std::byte> d_ws(ws_bytes);
+            CudaDeviceBuffer<int32_t> d_out_stream(static_cast<size_t>(Q) * 2048);
+            CudaDeviceBuffer<int32_t> d_out_fast(static_cast<size_t>(Q) * 2048);
+
+            // Contiguous path
+            topk_guard.set("0");
+            launch_hy41_indexpool_select(
+                d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out_stream.data(),
+                d_ws.data(), ws_bytes, Q, G, 4, 2048, nullptr);
+            topk_guard.set("1");
+            launch_hy41_indexpool_select(
+                d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out_fast.data(),
+                d_ws.data(), ws_bytes, Q, G, 4, 2048, nullptr);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK_MSG(download_vec(d_out_stream) == download_vec(d_out_fast),
+                              "Fast IndexPoolSelect contiguous mismatch at G=" + std::to_string(G));
+
+            // Paged path (batched)
+            constexpr int Gpp = 64;
+            const int num_pages = (G + Gpp - 1) / Gpp;
+            std::vector<int32_t> pt(num_pages);
+            for (int p = 0; p < num_pages; ++p) pt[p] = p;
+            std::shuffle(pt.begin(), pt.end(), rng);
+            std::vector<uint16_t> k_paged(static_cast<size_t>(num_pages) * Gpp * 128, 0u);
+            for (int g = 0; g < G; ++g) {
+                const int phys_g = pt[g / Gpp] * Gpp + (g % Gpp);
+                std::copy_n(k_grp.data() + static_cast<size_t>(g) * 128, 128,
+                            k_paged.data() + static_cast<size_t>(phys_g) * 128);
+            }
+            std::vector<int32_t> ng_vec = {G};
+            auto d_kp = upload_bf16(k_paged);
+            auto d_pt = upload_vec(pt);
+            auto d_ng = upload_vec(ng_vec);
+
+            Hy41PagedIndexPoolDeviceView k_pool{};
+            k_pool.paged_group_keys = d_kp.data();
+            k_pool.page_tables = d_pt.data();
+            k_pool.max_pages_per_seq = num_pages;
+            k_pool.groups_per_page = Gpp;
+            k_pool.dev_num_groups = d_ng.data();
+            k_pool.num_seqs = 1;
+            k_pool.max_groups_bound = G;
+
+            topk_guard.set("0");
+            launch_hy41_indexpool_batched(
+                d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_stream.data(),
+                d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            topk_guard.set("1");
+            launch_hy41_indexpool_batched(
+                d_q.data(), k_pool, d_hw.data(), d_qp.data(), d_out_fast.data(),
+                d_ws.data(), ws_bytes, Q, 4, 2048, nullptr);
+            Q4_CHECK(cudaDeviceSynchronize());
+            Q4_TEST_CHECK_MSG(download_vec(d_out_stream) == download_vec(d_out_fast),
+                              "Fast IndexPoolSelect paged mismatch at G=" + std::to_string(G));
+        }
+
+        // Microbenchmark Select-only latency at Q=256 across 128K..256K contexts via Hy41IndexPoolTimingHooks.
+        for (int G : {32768, 33024, 36864, 40960, 65536}) {
+            constexpr int Q = 256;
+            auto q_idx = random_bf16(rng, static_cast<size_t>(Q) * 16 * 128, -0.3f, 0.3f);
+            auto k_grp = random_bf16(rng, static_cast<size_t>(G) * 128, -0.3f, 0.3f);
+            auto hw = random_f32(rng, static_cast<size_t>(Q) * 16, 0.05f, 0.25f);
+            std::vector<int32_t> qpos(Q);
+            for (int q = 0; q < Q; ++q) qpos[q] = (G - Q + q) * 4 + (q & 3);
+            auto d_q = upload_bf16(q_idx);
+            auto d_k = upload_bf16(k_grp);
+            auto d_hw = upload_vec(hw);
+            auto d_qp = upload_vec(qpos);
+            const size_t ws_bytes = hy41_indexpool_scores_workspace_bytes(Q, G);
+            CudaDeviceBuffer<std::byte> d_ws(ws_bytes);
+            CudaDeviceBuffer<int32_t> d_out(static_cast<size_t>(Q) * 2048);
+
+            struct SelectTimerCtx {
+                cudaEvent_t begin{};
+                cudaEvent_t end{};
+            } tctx{};
+            Q4_CHECK(cudaEventCreate(&tctx.begin));
+            Q4_CHECK(cudaEventCreate(&tctx.end));
+            Hy41IndexPoolTimingHooks hooks{};
+            hooks.user_data = &tctx;
+            hooks.on_select_begin = [](void* p, cudaStream_t s) {
+                Q4_CHECK(cudaEventRecord(static_cast<SelectTimerCtx*>(p)->begin, s));
+            };
+            hooks.on_select_end = [](void* p, cudaStream_t s) {
+                Q4_CHECK(cudaEventRecord(static_cast<SelectTimerCtx*>(p)->end, s));
+            };
+
+            auto measure_select_only_us = [&](const char* flag_val) -> double {
+                topk_guard.set(flag_val);
+                for (int i = 0; i < 2; ++i) {
+                    launch_hy41_indexpool_select(
+                        d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out.data(),
+                        d_ws.data(), ws_bytes, Q, G, 4, 2048, nullptr, &hooks);
+                }
+                Q4_CHECK(cudaDeviceSynchronize());
+                double sum_us = 0.0;
+                constexpr int kIters = 5;
+                for (int i = 0; i < kIters; ++i) {
+                    launch_hy41_indexpool_select(
+                        d_q.data(), d_k.data(), d_hw.data(), d_qp.data(), d_out.data(),
+                        d_ws.data(), ws_bytes, Q, G, 4, 2048, nullptr, &hooks);
+                    Q4_CHECK(cudaEventSynchronize(tctx.end));
+                    float ms = 0.0f;
+                    Q4_CHECK(cudaEventElapsedTime(&ms, tctx.begin, tctx.end));
+                    sum_us += static_cast<double>(ms) * 1000.0;
+                }
+                return sum_us / static_cast<double>(kIters);
+            };
+
+            const double stream_us = measure_select_only_us("0");
+            const double fast_us = measure_select_only_us("1");
+            Q4_CHECK(cudaEventDestroy(tctx.begin));
+            Q4_CHECK(cudaEventDestroy(tctx.end));
+            const char* mode_tag = (G <= 40960) ? "1read_1024t_kMode1" : "stream_1024t_kMode2";
+            std::cout << "[IndexPoolSelect Q=256 G=" << G << " (" << mode_tag
+                      << ")] legacy_256t=" << stream_us
+                      << " us fast_1024t=" << fast_us << " us speedup=" << (stream_us / fast_us)
+                      << "x\n";
+        }
+    }
+
+    // 3) 2Q Union Sparse FlashMLA vs 1Q tc32 + Direct BF16 o_latent epilogue parity & microbench
+    //    (T=1, 2, 3, 17, 128, 512; overlapping, disjoint, edge, BF16 & FP8 paged KV).
+    {
+        ScopedEnvGuard union_guard("Q4_HY41_MLA_2Q_UNION");
+        ScopedEnvGuard min_q_guard("Q4_HY41_MLA_2Q_MIN_Q");
+        auto blas = CublasHandle::create();
+        constexpr int nH = 32;
+        constexpr int PageSz = 256;
+        constexpr int KvLen = 16384;
+        constexpr int NumPages = KvLen / PageSz;
+        constexpr int NumSp = 2048;
+
+        auto kv_raw = random_bf16(rng, static_cast<size_t>(KvLen) * 576, -0.25f, 0.25f);
+        auto kv_b_proj = random_bf16(
+            rng, static_cast<size_t>(nH) * kMlaKvBProjHeadStride * 512, -0.12f, 0.12f);
+        auto sinks = random_f32(rng, nH, -0.4f, 0.4f);
+        std::vector<int32_t> pt(NumPages);
+        for (int p = 0; p < NumPages; ++p) pt[p] = p;
+        std::shuffle(pt.begin(), pt.end(), rng);
+
+        auto d_kv_raw = upload_bf16(kv_raw);
+        auto d_kv_b_proj = upload_bf16(kv_b_proj);
+        auto d_pt = upload_vec(pt);
+        auto d_sinks = upload_vec(sinks);
+
+        // Prepare BF16 paged KV cache
+        CudaDeviceBuffer<__nv_bfloat16> d_kv_bf16(static_cast<size_t>(NumPages) * PageSz * 576);
+        {
+            Hy41KvCacheDeviceMutView dm{};
+            dm.dtype = Hy41KvDtype::Bf16;
+            dm.kv_bf16 = d_kv_bf16.data();
+            dm.page_table = d_pt.data();
+            dm.page_size = PageSz;
+            launch_hy41_kv_cache_append(d_kv_raw.data(), dm, 0, KvLen, nullptr);
+        }
+        Hy41KvCacheDeviceView dv_bf16{};
+        dv_bf16.dtype = Hy41KvDtype::Bf16;
+        dv_bf16.num_tokens = KvLen;
+        dv_bf16.kv_bf16 = d_kv_bf16.data();
+        dv_bf16.page_table = d_pt.data();
+        dv_bf16.page_size = PageSz;
+
+        // Prepare FP8 paged KV cache
+        CudaDeviceBuffer<uint8_t> d_lat_fp8(static_cast<size_t>(NumPages) * PageSz * 512);
+        CudaDeviceBuffer<float> d_lat_sc(static_cast<size_t>(NumPages) * PageSz * 4);
+        CudaDeviceBuffer<__nv_bfloat16> d_krope(static_cast<size_t>(NumPages) * PageSz * 64);
+        {
+            Hy41KvCacheDeviceMutView dm{};
+            dm.dtype = Hy41KvDtype::Fp8;
+            dm.latent_fp8 = d_lat_fp8.data();
+            dm.latent_scales = d_lat_sc.data();
+            dm.k_rope_bf16 = d_krope.data();
+            dm.page_table = d_pt.data();
+            dm.page_size = PageSz;
+            launch_hy41_kv_cache_append(d_kv_raw.data(), dm, 0, KvLen, nullptr);
+        }
+        Hy41KvCacheDeviceView dv_fp8{};
+        dv_fp8.dtype = Hy41KvDtype::Fp8;
+        dv_fp8.num_tokens = KvLen;
+        dv_fp8.latent_fp8 = d_lat_fp8.data();
+        dv_fp8.latent_scales = d_lat_sc.data();
+        dv_fp8.k_rope_bf16 = d_krope.data();
+        dv_fp8.page_table = d_pt.data();
+        dv_fp8.page_size = PageSz;
+        Q4_CHECK(cudaDeviceSynchronize());
+
+        auto run_case = [&](int T, const std::string& mode, bool broadcast) {
+            auto qa = random_bf16(rng, static_cast<size_t>(T) * nH * 512, -0.25f, 0.25f);
+            auto qr = random_bf16(rng, static_cast<size_t>(T) * nH * 256, -0.25f, 0.25f);
+            std::vector<int32_t> qpos(T);
+            for (int t = 0; t < T; ++t) {
+                qpos[t] = KvLen - T + t;
+            }
+            const int sp_rows = broadcast ? 1 : T;
+            std::vector<int32_t> sp(static_cast<size_t>(sp_rows) * NumSp, -1);
+
+            for (int r = 0; r < sp_rows; ++r) {
+                int32_t* row = sp.data() + static_cast<size_t>(r) * NumSp;
+                if (mode == "overlap") {
+                    // 80% shared prior groups (408 shared + 103 unique) in strictly ascending group order + own group.
+                    std::vector<int32_t> groups;
+                    groups.reserve(511);
+                    for (int g = 0; g < 408; ++g) groups.push_back(g * 4);
+                    const int uniq_base = 2000 + (r & 1) * 200 + (r / 2) * 3;
+                    for (int g = 0; g < 103; ++g) groups.push_back(uniq_base + g);
+                    std::sort(groups.begin(), groups.end());
+                    for (int s = 0; s < 511; ++s) {
+                        for (int o = 0; o < 4; ++o) row[s * 4 + o] = groups[s] * 4 + o;
+                    }
+                    const int og = qpos[r] / 4;
+                    for (int o = 0; o < 4; ++o) {
+                        const int tok = og * 4 + o;
+                        row[2044 + o] = (tok <= qpos[r]) ? tok : -1;
+                    }
+                } else if (mode == "disjoint") {
+                    // 0% overlap between even and odd queries: fills all 4096 union slots.
+                    for (int s = 0; s < 511; ++s) {
+                        const int gid = (r & 1) ? (2 * s + 1) : (2 * s);
+                        for (int o = 0; o < 4; ++o) row[s * 4 + o] = gid * 4 + o;
+                    }
+                    const int og = (r & 1) ? 3501 : 3500;
+                    for (int o = 0; o < 4; ++o) row[2044 + o] = og * 4 + o;
+                } else {
+                    // Edge cases: -1 holes, all-empty query paired with non-empty query, unsorted row.
+                    if (r == 0) {
+                        // All -1 (empty query paired with valid r=1).
+                    } else if (r == 2) {
+                        // Unsorted valid indices with duplicates and holes.
+                        for (int i = 0; i < 64; ++i) {
+                            row[i] = ((i % 7) == 0) ? -1 : ((500 - i * 3) & 1023);
+                        }
+                    } else {
+                        for (int i = 0; i < 512; ++i) {
+                            row[i] = ((i % 11) == 5) ? -1 : (i * 5 + (r & 1));
+                        }
+                    }
+                }
+            }
+
+            auto d_qa = upload_bf16(qa);
+            auto d_qr = upload_bf16(qr);
+            auto d_qp = upload_vec(qpos);
+            auto d_sp = upload_vec(sp);
+            CudaDeviceBuffer<float> d_o1(static_cast<size_t>(T) * nH * 512);
+            CudaDeviceBuffer<float> d_o2(static_cast<size_t>(T) * nH * 512);
+
+            for (int is_fp8 = 0; is_fp8 < 2; ++is_fp8) {
+                const auto& dv = is_fp8 ? dv_fp8 : dv_bf16;
+                // Force 2Q threshold down to 2 during parity checks so small T values actually exercise 2Q_union.
+                union_guard.set("0");
+                launch_hy41_mla_chunked_sparse_prefill(
+                    d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                    d_sp.data(), NumSp, broadcast, d_sinks.data(), nullptr,
+                    d_o1.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                union_guard.set("1");
+                min_q_guard.set("2");
+                launch_hy41_mla_chunked_sparse_prefill(
+                    d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                    d_sp.data(), NumSp, broadcast, d_sinks.data(), nullptr,
+                    d_o2.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                Q4_CHECK(cudaDeviceSynchronize());
+                const auto h_o1 = download_vec(d_o1);
+                const auto h_o2 = download_vec(d_o2);
+                const double diff = max_abs_diff_f32(h_o1, h_o2);
+                Q4_TEST_CHECK_MSG(
+                    diff < 1e-4,
+                    "2Q Union FlashMLA mismatch T=" + std::to_string(T) + " mode=" + mode +
+                        " fp8=" + std::to_string(is_fp8) + " diff=" + std::to_string(diff));
+
+                if ((T == 128 || T == 512) && mode == "overlap" && !broadcast) {
+                    // Restore default auto-dispatch threshold (Q4_HY41_MLA_2Q_MIN_Q unset -> 256).
+                    ::unsetenv("Q4_HY41_MLA_2Q_MIN_Q");
+                    union_guard.set("1");
+
+                    if (T == 128) {
+                        // Verify default auto-dispatch at T=128 stays on 1Q_tc32 (bit-exact with UNION=0).
+                        CudaDeviceBuffer<float> d_o_auto(static_cast<size_t>(T) * nH * 512);
+                        launch_hy41_mla_chunked_sparse_prefill(
+                            d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                            d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                            d_o_auto.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        Q4_CHECK(cudaDeviceSynchronize());
+                        Q4_TEST_CHECK_MSG(
+                            download_vec(d_o_auto) == h_o1,
+                            "SparseFlashMLA T=128 default auto-dispatch should stay on 1Q_tc32");
+
+                        union_guard.set("0");
+                        const double us_1q = measure_us([&]() {
+                            launch_hy41_mla_chunked_sparse_prefill(
+                                d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                                d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                                d_o1.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        }, 2, 5);
+                        union_guard.set("1");
+                        const double us_auto = measure_us([&]() {
+                            launch_hy41_mla_chunked_sparse_prefill(
+                                d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                                d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                                d_o_auto.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        }, 2, 5);
+                        min_q_guard.set("2");
+                        const double us_2q = measure_us([&]() {
+                            launch_hy41_mla_chunked_sparse_prefill(
+                                d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                                d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                                d_o2.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        }, 2, 5);
+                        ::unsetenv("Q4_HY41_MLA_2Q_MIN_Q");
+                        std::cout << "[SparseFlashMLA T=128 H=32 Top2048 "
+                                  << (is_fp8 ? "FP8" : "BF16") << " Paged] 1Q_tc32=" << us_1q
+                                  << " us auto_default=" << us_auto
+                                  << " us forced_2Q_union=" << us_2q << " us\n";
+                    } else {
+                        // T == 512: default auto-dispatch hits 2Q_union (>= 256).
+                        union_guard.set("0");
+                        const double us_1q = measure_us([&]() {
+                            launch_hy41_mla_chunked_sparse_prefill(
+                                d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                                d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                                d_o1.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        }, 2, 5);
+                        union_guard.set("1");
+                        const double us_2q = measure_us([&]() {
+                            launch_hy41_mla_chunked_sparse_prefill(
+                                d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                                d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                                d_o2.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        }, 2, 5);
+                        std::cout << "[SparseFlashMLA T=512 H=32 Top2048 "
+                                  << (is_fp8 ? "FP8" : "BF16") << " Paged] 1Q_tc32=" << us_1q
+                                  << " us auto_2Q_union=" << us_2q
+                                  << " us speedup=" << (us_1q / us_2q) << "x\n";
+                    }
+
+                    // 3b) Direct BF16 o_latent epilogue + direct BF16 unabsorb_v_gated_bf16_gemm
+                    //     vs FP32 o_latent + unabsorb_v_gated_gemm (uses default auto-dispatch:
+                    //     1Q_tc32 at T=128 and 2Q_union at T=512).
+                    union_guard.set("1");
+                    ::unsetenv("Q4_HY41_MLA_2Q_MIN_Q");
+                    auto gate = random_bf16(rng, static_cast<size_t>(T) * nH * 256, -1.0f, 1.0f);
+                    auto d_gate = upload_bf16(gate);
+                    CudaDeviceBuffer<__nv_bfloat16> d_o_bf16(static_cast<size_t>(T) * nH * 512);
+                    CudaDeviceBuffer<__nv_bfloat16> d_unabs_ws(static_cast<size_t>(T) * nH * 512);
+                    CudaDeviceBuffer<__nv_bfloat16> d_out_ref(static_cast<size_t>(T) * nH * 256);
+                    CudaDeviceBuffer<__nv_bfloat16> d_out_bf16(static_cast<size_t>(T) * nH * 256);
+
+                    launch_hy41_mla_chunked_sparse_prefill(
+                        d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                        d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                        d_o1.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                    launch_hy41_mla_unabsorb_v_gated_gemm(
+                        blas.get(), d_o1.data(), d_kv_b_proj.data(), d_gate.data(),
+                        d_out_ref.data(), d_unabs_ws.data(), d_unabs_ws.bytes(),
+                        T, nH, nullptr);
+
+                    launch_hy41_mla_chunked_sparse_prefill_bf16(
+                        d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                        d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                        d_o_bf16.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                    launch_hy41_mla_unabsorb_v_gated_bf16_gemm(
+                        blas.get(), d_o_bf16.data(), d_kv_b_proj.data(), d_gate.data(),
+                        d_out_bf16.data(), T, nH, nullptr);
+                    Q4_CHECK(cudaDeviceSynchronize());
+
+                    const auto h_o_f32_ref = download_vec(d_o1);
+                    std::vector<uint16_t> h_o_f32_rounded(h_o_f32_ref.size());
+                    for (size_t idx = 0; idx < h_o_f32_ref.size(); ++idx) {
+                        h_o_f32_rounded[idx] = f32_to_bf16_bits(h_o_f32_ref[idx]);
+                    }
+                    const double olat_diff =
+                        max_abs_diff_bf16(download_bf16(d_o_bf16), h_o_f32_rounded);
+                    Q4_TEST_CHECK_MSG(
+                        olat_diff <= 1e-2,
+                        "Direct BF16 o_latent epilogue mismatch T=" + std::to_string(T) +
+                            " fp8=" + std::to_string(is_fp8) + " diff=" + std::to_string(olat_diff));
+
+                    const double out_diff =
+                        max_abs_diff_bf16(download_bf16(d_out_bf16), download_bf16(d_out_ref));
+                    Q4_TEST_CHECK_MSG(
+                        out_diff <= 1e-2,
+                        "Direct BF16 unabsorb_v_gated mismatch T=" + std::to_string(T) +
+                            " fp8=" + std::to_string(is_fp8) + " diff=" + std::to_string(out_diff));
+
+                    const double us_fp32_pipe = measure_us([&]() {
+                        launch_hy41_mla_chunked_sparse_prefill(
+                            d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                            d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                            d_o1.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        launch_hy41_mla_unabsorb_v_gated_gemm(
+                            blas.get(), d_o1.data(), d_kv_b_proj.data(), d_gate.data(),
+                            d_out_ref.data(), d_unabs_ws.data(), d_unabs_ws.bytes(),
+                            T, nH, nullptr);
+                    }, 2, 5);
+                    const double us_bf16_pipe = measure_us([&]() {
+                        launch_hy41_mla_chunked_sparse_prefill_bf16(
+                            d_qa.data(), d_qr.data(), 256, 192, dv, d_qp.data(), 0,
+                            d_sp.data(), NumSp, false, d_sinks.data(), nullptr,
+                            d_o_bf16.data(), T, nH, kMlaSoftmaxScale, nullptr);
+                        launch_hy41_mla_unabsorb_v_gated_bf16_gemm(
+                            blas.get(), d_o_bf16.data(), d_kv_b_proj.data(), d_gate.data(),
+                            d_out_bf16.data(), T, nH, nullptr);
+                    }, 2, 5);
+                    std::cout << "[SparseFlashMLA+UnabsorbV T=" << T << " H=32 "
+                              << (is_fp8 ? "FP8" : "BF16") << " Paged] fp32_olat=" << us_fp32_pipe
+                              << " us direct_bf16_olat=" << us_bf16_pipe
+                              << " us speedup=" << (us_fp32_pipe / us_bf16_pipe)
+                              << "x olat_diff=" << olat_diff << " out_diff=" << out_diff << "\n";
+                }
+            }
+        };
+
+        for (int T : {1, 2, 3, 17, 128, 512}) {
+            run_case(T, "overlap", false);
+        }
+        run_case(17, "disjoint", false);
+        run_case(4, "edge", false);
+        run_case(17, "overlap", true);
+    }
+}
+
+// ============================================================================
+// 11. LatentMoE Multi-Tile L2 Keep & Vectorized H=1536 Unpermute-Reduce Parity + Microbench
+// ============================================================================
+void test_hy41_moe_l2_keep_and_unperm_v8() {
+    constexpr int T = 256;
+    constexpr int Hm = static_cast<int>(Hy41Config::kRoutedExpertHiddenSize);
+    constexpr int Im = static_cast<int>(Hy41Config::kMoeIntermediateSize);
+    constexpr int TopK = static_cast<int>(Hy41Config::kTopKExperts);
+    constexpr int Et = 128;
+
+    auto rng = make_rng(20260420u);
+    auto routed_in = random_bf16(rng, static_cast<size_t>(T) * Hm, -0.35f, 0.35f);
+
+    // Deterministic fast fill for packed INT4 weights and BF16 group-128 scales.
+    std::vector<int32_t> gu_p(static_cast<size_t>(Et) * (2 * Im) * (Hm / 8));
+    std::vector<int32_t> dn_p(static_cast<size_t>(Et) * Hm * (Im / 8));
+    uint32_t lcg = 0x5EED41A1u;
+    auto next_u32 = [&]() noexcept -> uint32_t {
+        lcg = lcg * 1664525u + 1013904223u;
+        return lcg;
+    };
+    for (auto& v : gu_p) v = static_cast<int32_t>(next_u32());
+    for (auto& v : dn_p) v = static_cast<int32_t>(next_u32());
+    auto gu_s = random_bf16(rng, static_cast<size_t>(Et) * (2 * Im) * (Hm / 128), 0.005f, 0.02f);
+    auto dn_s = random_bf16(rng, static_cast<size_t>(Et) * Hm * (Im / 128), 0.005f, 0.02f);
+
+    // Construct a routing distribution covering:
+    // - 16 hot multi-tile experts (experts 0..15, count = 192 = 3 full 64-token tiles each)
+    // - 1 partial-tail multi-tile hot expert (expert 16, count = 135 = 2 full + 7-token tail)
+    // - medium single-tile experts (experts 17..47)
+    // - 80 cold sparse experts (experts 48..127, count = 3..4 <= 4)
+    std::vector<int32_t> sel_idx(static_cast<size_t>(T) * TopK);
+    std::vector<float> sel_w(static_cast<size_t>(T) * TopK);
+    std::vector<int> expert_hist(Et, 0);
+    for (int t = 0; t < T; ++t) {
+        float wsum = 0.0f;
+        for (int s = 0; s < TopK; ++s) {
+            int32_t eid = 0;
+            if (s < 12) {
+                eid = (t + s) % 16;
+            } else if (s == 12) {
+                eid = (t < 135) ? 16 : (17 + ((t - 135) % 4));
+            } else if (s == 13) {
+                eid = 21 + ((t * 2) % 27);
+            } else if (s == 14) {
+                eid = 21 + ((t * 2 + 1) % 27);
+            } else {
+                eid = 48 + (t % 80);
+            }
+            sel_idx[static_cast<size_t>(t) * TopK + s] = eid;
+            ++expert_hist[static_cast<size_t>(eid)];
+            const float wv = 0.5f + 0.1f * static_cast<float>((t + s) % 5);
+            sel_w[static_cast<size_t>(t) * TopK + s] = wv;
+            wsum += wv;
+        }
+        for (int s = 0; s < TopK; ++s) {
+            sel_w[static_cast<size_t>(t) * TopK + s] *= (Hy41Config::kRoutedScalingFactor / wsum);
+        }
+    }
+    int hot_multitile = 0;
+    int cold_le4 = 0;
+    for (int e = 0; e < Et; ++e) {
+        if (expert_hist[static_cast<size_t>(e)] > 64) ++hot_multitile;
+        if (expert_hist[static_cast<size_t>(e)] >= 1 && expert_hist[static_cast<size_t>(e)] <= 4) {
+            ++cold_le4;
+        }
+    }
+    Q4_TEST_CHECK(hot_multitile == 17);
+    Q4_TEST_CHECK(expert_hist[16] == 135);
+    Q4_TEST_CHECK(cold_le4 == 80);
+
+    auto run_gpu_repacked = [&](double& out_us) -> std::vector<uint16_t> {
+        auto d_rin = upload_bf16(routed_in);
+        auto d_sidx = upload_vec(sel_idx);
+        auto d_sw = upload_vec(sel_w);
+        auto d_gup = upload_vec(gu_p);
+        auto d_gus = upload_bf16(gu_s);
+        auto d_dnp = upload_vec(dn_p);
+        auto d_dns = upload_bf16(dn_s);
+        launch_hy41_repack_moe_int4_inplace(d_gup.data(), d_gus.data(), Et, 2 * Im, Hm, nullptr);
+        launch_hy41_repack_moe_int4_inplace(d_dnp.data(), d_dns.data(), Et, Hm, Im, nullptr);
+
+        const size_t ws_bytes = hy41_moe_workspace_bytes(T, TopK, Im);
+        CudaDeviceBuffer<std::byte> d_ws(ws_bytes);
+        CudaDeviceBuffer<__nv_bfloat16> d_out(static_cast<size_t>(T) * Hm);
+
+        for (int i = 0; i < 3; ++i) {
+            launch_hy41_latent_moe_experts(
+                d_rin.data(), d_sidx.data(), d_sw.data(),
+                d_gup.data(), d_gus.data(), d_dnp.data(), d_dns.data(),
+                d_out.data(), d_ws.data(), ws_bytes,
+                T, Hm, Im, Et, TopK, Hy41Config::kSwigluLimit, nullptr, /*int4_repacked=*/true);
+        }
+        Q4_CHECK(cudaDeviceSynchronize());
+
+        cudaEvent_t ev0{}, ev1{};
+        Q4_CHECK(cudaEventCreate(&ev0));
+        Q4_CHECK(cudaEventCreate(&ev1));
+        constexpr int kIters = 10;
+        Q4_CHECK(cudaEventRecord(ev0, nullptr));
+        for (int i = 0; i < kIters; ++i) {
+            launch_hy41_latent_moe_experts(
+                d_rin.data(), d_sidx.data(), d_sw.data(),
+                d_gup.data(), d_gus.data(), d_dnp.data(), d_dns.data(),
+                d_out.data(), d_ws.data(), ws_bytes,
+                T, Hm, Im, Et, TopK, Hy41Config::kSwigluLimit, nullptr, /*int4_repacked=*/true);
+        }
+        Q4_CHECK(cudaEventRecord(ev1, nullptr));
+        Q4_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        Q4_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        Q4_CHECK(cudaEventDestroy(ev0));
+        Q4_CHECK(cudaEventDestroy(ev1));
+        out_us = static_cast<double>(ms) * 1000.0 / static_cast<double>(kIters);
+        return download_bf16(d_out);
+    };
+
+    // Subprocess worker mode: execute under fresh static env flags and write binary output + timing.
+    if (const char* dump_path = std::getenv("Q4_HY41_MOE_CHILD_DUMP");
+        dump_path != nullptr && dump_path[0] != '\0') {
+        double us = 0.0;
+        const auto h_out = run_gpu_repacked(us);
+        std::ofstream ofs(dump_path, std::ios::binary | std::ios::trunc);
+        Q4_TEST_CHECK_MSG(ofs.is_open(), std::string("failed to open MoE dump file: ") + dump_path);
+        ofs.write(reinterpret_cast<const char*>(&us), sizeof(us));
+        ofs.write(reinterpret_cast<const char*>(h_out.data()),
+                  static_cast<std::streamsize>(h_out.size() * sizeof(uint16_t)));
+        ofs.flush();
+        Q4_TEST_CHECK_MSG(ofs.good(), "failed to write MoE dump file");
+        return;
+    }
+
+    // 1) In-process verification of the active configuration against CPU reference on the first 4 tokens.
+    {
+        double default_us = 0.0;
+        const auto h_gpu = run_gpu_repacked(default_us);
+        for (uint16_t bits : h_gpu) {
+            Q4_TEST_CHECK(std::isfinite(bf16_bits_to_f32(bits)));
+        }
+        constexpr int kCpuCheckTokens = 4;
+        std::vector<uint16_t> cpu_sub(static_cast<size_t>(kCpuCheckTokens) * Hm);
+        hy41_latent_moe_experts_cpu(
+            routed_in.data(), sel_idx.data(), sel_w.data(),
+            gu_p.data(), gu_s.data(), dn_p.data(), dn_s.data(),
+            cpu_sub.data(), kCpuCheckTokens, Hm, Im, Et, TopK, Hy41Config::kSwigluLimit,
+            /*int4_repacked=*/false);
+        std::vector<uint16_t> gpu_sub(
+            h_gpu.begin(), h_gpu.begin() + static_cast<ptrdiff_t>(kCpuCheckTokens * Hm));
+        const double cpu_diff = max_abs_diff_bf16(gpu_sub, cpu_sub);
+        Q4_TEST_CHECK_MSG(cpu_diff < 0.08,
+                          "LatentMoE T=256 GPU vs CPU reference mismatch: diff=" +
+                              std::to_string(cpu_diff));
+    }
+
+    // 2) Subprocess A/B matrix for static env toggles Q4_HY41_MOE_L2_KEEP and Q4_HY41_MOE_UNPERM_V8.
+    //    Spawns one child process at a time so each toggle initializes cleanly in moe.cu.
+#if defined(__linux__)
+    std::error_code ec;
+    const fs::path self_exe = fs::read_symlink("/proc/self/exe", ec);
+    Q4_TEST_CHECK_MSG(!ec && !self_exe.empty(), "unable to resolve /proc/self/exe");
+    const std::string exe_str = self_exe.string();
+    q4::test::ScopedTempDir tmp_dir("q4-moe-opt");
+
+    struct MoeRunResult {
+        double us = 0.0;
+        std::vector<uint16_t> out;
+    };
+    auto run_config = [&](const char* l2_keep, const char* unperm_v8, const char* tag) -> MoeRunResult {
+        const fs::path dump_file = tmp_dir.path / (std::string("moe_") + tag + ".bin");
+        std::vector<std::string> env_strs;
+        if (environ != nullptr) {
+            for (char** ep = environ; *ep != nullptr; ++ep) {
+                const std::string_view entry(*ep);
+                if (entry.starts_with("Q4_HY41_MOE_L2_KEEP=") ||
+                    entry.starts_with("Q4_HY41_MOE_UNPERM_V8=") ||
+                    entry.starts_with("Q4_HY41_MOE_CHILD_DUMP=")) {
+                    continue;
+                }
+                env_strs.emplace_back(entry);
+            }
+        }
+        env_strs.emplace_back(std::string("Q4_HY41_MOE_L2_KEEP=") + l2_keep);
+        env_strs.emplace_back(std::string("Q4_HY41_MOE_UNPERM_V8=") + unperm_v8);
+        env_strs.emplace_back("Q4_HY41_MOE_CHILD_DUMP=" + dump_file.string());
+
+        std::vector<char*> envp;
+        envp.reserve(env_strs.size() + 1u);
+        for (auto& s : env_strs) envp.push_back(s.data());
+        envp.push_back(nullptr);
+
+        std::string arg0 = exe_str;
+        std::string arg1 = "--filter=hy41_moe_l2_keep_and_unperm_v8";
+        char* argv_child[] = {arg0.data(), arg1.data(), nullptr};
+
+        pid_t pid = -1;
+        const int rc = ::posix_spawn(&pid, exe_str.c_str(), nullptr, nullptr, argv_child, envp.data());
+        Q4_TEST_CHECK_MSG(rc == 0, std::string("posix_spawn failed for MoE config ") + tag);
+        int status = 0;
+        Q4_TEST_CHECK(::waitpid(pid, &status, 0) == pid);
+        Q4_TEST_CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                          std::string("MoE child failed for config ") + tag);
+
+        MoeRunResult res{};
+        res.out.resize(static_cast<size_t>(T) * Hm);
+        std::ifstream ifs(dump_file, std::ios::binary);
+        Q4_TEST_CHECK_MSG(ifs.is_open(), "failed to read MoE dump file: " + dump_file.string());
+        ifs.read(reinterpret_cast<char*>(&res.us), sizeof(res.us));
+        ifs.read(reinterpret_cast<char*>(res.out.data()),
+                 static_cast<std::streamsize>(res.out.size() * sizeof(uint16_t)));
+        Q4_TEST_CHECK_MSG(ifs.good(), "truncated MoE dump file: " + dump_file.string());
+        return res;
+    };
+
+    const MoeRunResult r_base = run_config("0", "0", "00");
+    const MoeRunResult r_l2 = run_config("1", "0", "10");
+    const MoeRunResult r_v8 = run_config("0", "1", "01");
+    const MoeRunResult r_both = run_config("1", "1", "11");
+
+    Q4_TEST_CHECK_MSG(r_l2.out == r_base.out,
+                      "Q4_HY41_MOE_L2_KEEP=1 vs 0 must be bit-exact");
+    Q4_TEST_CHECK_MSG(r_both.out == r_v8.out,
+                      "Q4_HY41_MOE_L2_KEEP=1 vs 0 (with UNPERM_V8=1) must be bit-exact");
+    const double unperm_diff = max_abs_diff_bf16(r_v8.out, r_base.out);
+    Q4_TEST_CHECK_MSG(unperm_diff < 1e-3,
+                      "Q4_HY41_MOE_UNPERM_V8=1 vs 0 mismatch: diff=" +
+                          std::to_string(unperm_diff));
+    const double full_diff = max_abs_diff_bf16(r_both.out, r_base.out);
+    Q4_TEST_CHECK_MSG(full_diff < 1e-3,
+                      "Q4_HY41_MOE_L2_KEEP+UNPERM_V8 combined mismatch: diff=" +
+                          std::to_string(full_diff));
+
+    std::cout << "[LatentMoE T=256 E=128 (17 multi-tile hot + 80 cold <=4) Repacked INT4] "
+              << "base(0,0)=" << r_base.us << " us, "
+              << "l2_keep(1,0)=" << r_l2.us << " us (" << (r_base.us / r_l2.us) << "x), "
+              << "unperm_v8(0,1)=" << r_v8.us << " us (" << (r_base.us / r_v8.us) << "x), "
+              << "both(1,1)=" << r_both.us << " us (" << (r_base.us / r_both.us) << "x), "
+              << "unperm_max_abs=" << unperm_diff << "\n";
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3465,5 +5160,11 @@ int main(int argc, char** argv) {
     runner.add("vision_gpu_vs_cpu", test_vision_gpu_vs_cpu);
     runner.add("e2e_hy41_real_model_text_multimodal_and_dfly2",
                test_e2e_hy41_real_model_text_multimodal_and_dfly2);
+    runner.add("e2e_hy41_batched_prefill_parity",
+               test_e2e_hy41_batched_prefill_parity);
+    runner.add("hy41_indexpool_and_2q_mla_optimizations",
+               test_hy41_indexpool_and_2q_mla_optimizations);
+    runner.add("hy41_moe_l2_keep_and_unperm_v8",
+               test_hy41_moe_l2_keep_and_unperm_v8);
     return runner.run_all();
 }

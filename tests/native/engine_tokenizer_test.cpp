@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -2160,10 +2161,164 @@ void test_muse_glimmer_streaming_edge_cases() {
     }
 }
 
+void test_parser_and_json_reader_regressions() {
+    using namespace q4::engine;
+
+    // 1) JsonReader::read_int() rejects overflowing integers cleanly.
+    for (std::string_view bad_id : {
+             "9223372036854775808",
+             "99999999999999999999999",
+             "-99999999999999999999999",
+         }) {
+        std::string json = build_synthetic_byte_tokenizer_json(false, true);
+        const std::string needle = R"("id":260)";
+        const size_t pos = json.find(needle);
+        check(pos != std::string::npos, "synthetic tokenizer contains id 260");
+        json.replace(pos, needle.size(), std::string(R"("id":)") + std::string(bad_id));
+        bool threw_overflow = false;
+        try {
+            (void)Qwen4Tokenizer::from_json_string(json);
+        } catch (const std::runtime_error& ex) {
+            threw_overflow =
+                std::string_view(ex.what()).find("overflow") != std::string_view::npos;
+        }
+        check(threw_overflow,
+              "JsonReader::read_int rejects overflowing integer " + std::string(bad_id));
+    }
+
+    // 2) hy41_format_tool_json escapes special characters in top-level JSON object keys.
+    {
+        ToolDefinition special_key_tool;
+        special_key_tool.name = "esc_test";
+        special_key_tool.raw_json =
+            R"({"type":"function","function":{"name":"esc_test","a\"b\\c\nd":"val"}})";
+        ChatCompletionRequest req;
+        req.tools = {special_key_tool};
+        req.messages = {{"user", "hi"}};
+        const std::string prompt = render_hy41_chat_prompt(req);
+        check(prompt.find(R"("a\"b\\c\nd": "val")") != std::string::npos,
+              "hy41_format_tool_json escapes JSON object keys: " + prompt);
+    }
+
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+
+    auto make_synth_dir = [&](std::string_view tag, const std::string& added_tokens_json) {
+        const auto unique =
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("q4_tok_reg_" + std::string(tag) + "_" + unique);
+        std::filesystem::create_directories(dir);
+        std::string json = build_synthetic_byte_tokenizer_json(false, true);
+        const size_t open = json.find(R"("added_tokens":[)");
+        const size_t close = json.find("],\"model\"", open);
+        check(open != std::string::npos && close != std::string::npos,
+              "synthetic tokenizer added_tokens bounds found");
+        json.replace(open + std::string(R"("added_tokens":[)").size(),
+                     close - (open + std::string(R"("added_tokens":[)").size()),
+                     added_tokens_json);
+        std::ofstream ofs(dir / "tokenizer.json", std::ios::binary | std::ios::trunc);
+        ofs << json;
+        check(static_cast<bool>(ofs), "wrote synthetic tokenizer.json in " + dir.string());
+        return TempDirGuard{dir};
+    };
+
+    const std::vector<ToolDefinition> tools{
+        {"fn", R"({"type":"function","function":{"name":"fn"}})", {{"s", "string"}}}};
+
+    // 3) MuseGlimmerStreamParser ignores trailing whitespace after </atem:function_calls>
+    //    and whitespace-only tool bodies before <|eom|> or flush.
+    {
+        const TempDirGuard td = make_synth_dir(
+            "muse_ws",
+            R"({"id":260,"content":"<|begin_of_text|>","special":true},)"
+            R"({"id":261,"content":"<|end_of_text|>","special":true},)"
+            R"({"id":262,"content":"<|eom|>","special":true},)"
+            R"({"id":263,"content":"<|eot|>","special":true},)"
+            R"({"id":264,"content":"<|start|>","special":true},)"
+            R"({"id":265,"content":"<|message|>","special":true})");
+        std::string err;
+        auto adapter = create_chat_adapter(ModelSpec::muse_glimmer_1_5_30b_nvfp4(), td.dir, &err);
+        check(adapter && adapter->is_loaded(), "synthetic Muse adapter loaded: " + err);
+
+        auto run_case = [&](std::string_view wire, size_t want_calls, const char* label) {
+            auto parser = adapter->make_chat_stream_parser(tools, "high", 7);
+            std::vector<int64_t> ids;
+            adapter->encode_into(wire, ids, /*parse_special=*/true);
+            for (int64_t id : ids) {
+                if (adapter->is_eos_token(id)) break;
+                check(parser->push_token(static_cast<int32_t>(id), nullptr), label);
+            }
+            parser->flush(nullptr);
+            check(parser->tool_calls().size() == want_calls &&
+                      parser->content_text().empty() &&
+                      parser->tool_parse_failures() == 0 &&
+                      !parser->has_unclosed_tool_call(),
+                  std::string(label) + ": calls=" + std::to_string(parser->tool_calls().size()) +
+                      " content=" + parser->content_text() +
+                      " fails=" + std::to_string(parser->tool_parse_failures()) +
+                      " unclosed=" + std::to_string(parser->has_unclosed_tool_call()));
+        };
+
+        const std::string call =
+            R"(<|start|>assistant to=fn<|message|><atem:function_calls>)"
+            R"(<atem:invoke name="fn"><atem:parameter name="s">hi</atem:parameter></atem:invoke>)"
+            R"(</atem:function_calls>)";
+        run_case(call + "\n<|eom|>", 1, "Muse trailing newline before eom");
+        run_case(call + "  \n\t  ", 1, "Muse trailing whitespace at flush");
+        run_case("<|start|>assistant to=fn<|message|>  \n\t  <|eom|>", 0,
+                 "Muse whitespace-only tool body before eom");
+    }
+
+    // 4) Hy41StreamParser preserves bare tool-call formatting on parse failure
+    //    (does not double-wrap in <tool_calls:opensource>...</tool_calls:opensource>).
+    {
+        const TempDirGuard td = make_synth_dir(
+            "hy41_bare",
+            R"({"id":260,"content":"<think:opensource>","special":true},)"
+            R"({"id":261,"content":"</think:opensource>","special":true},)"
+            R"({"id":262,"content":"<tool_call:opensource>","special":true},)"
+            R"({"id":263,"content":"</tool_call:opensource>","special":true},)"
+            R"({"id":264,"content":"<tool_calls:opensource>","special":true},)"
+            R"({"id":265,"content":"</tool_calls:opensource>","special":true},)"
+            R"({"id":266,"content":"<arg_key:opensource>","special":true},)"
+            R"({"id":267,"content":"</arg_key:opensource>","special":true},)"
+            R"({"id":268,"content":"<arg_value:opensource>","special":true},)"
+            R"({"id":269,"content":"</arg_value:opensource>","special":true})");
+        std::string err;
+        auto adapter = create_chat_adapter(ModelSpec::hy41_flash_int4(), td.dir, &err);
+        check(adapter && adapter->is_loaded(), "synthetic Hy4.1 adapter loaded: " + err);
+
+        auto parser = adapter->make_chat_stream_parser(tools, "no_think", 9);
+        const std::string bad_bare =
+            "<tool_call:opensource>fn<arg_key:opensource>k</tool_call:opensource>";
+        std::vector<int64_t> ids;
+        adapter->encode_into(bad_bare, ids, /*parse_special=*/true);
+        for (int64_t id : ids) {
+            check(parser->push_token(static_cast<int32_t>(id), nullptr),
+                  "Hy4.1 bare tool call push_token");
+        }
+        parser->flush(nullptr);
+        check(parser->tool_calls().empty() &&
+                  parser->tool_parse_failures() == 1 &&
+                  !parser->has_unclosed_tool_call() &&
+                  parser->content_text() == bad_bare &&
+                  parser->content_text().find("<tool_calls:opensource>") == std::string::npos,
+              "Hy4.1 malformed bare tool call emitted without outer wrapper: " +
+                  parser->content_text());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     q4::test::TestRunner runner("engine_tokenizer_test", argc, argv);
+    runner.add("parser_and_json_reader_regressions", test_parser_and_json_reader_regressions);
     runner.add("muse_glimmer_streaming_edge_cases", test_muse_glimmer_streaming_edge_cases);
     runner.add("synthetic_bpe_append_and_ranks", test_synthetic_bpe_append_and_ranks);
     runner.add("synthetic_and_streaming", test_synthetic_and_streaming);
