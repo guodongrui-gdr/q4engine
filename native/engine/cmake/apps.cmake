@@ -50,6 +50,10 @@ q4_configure_app_target(q4_cli)
 add_executable(q4_serve "${Q4_APPS_ENGINE_DIR}/apps/serve.cpp")
 q4_configure_app_target(q4_serve)
 
+add_executable(q4_weight_io EXCLUDE_FROM_ALL "${Q4_APPS_ENGINE_DIR}/apps/weight_io.cpp")
+q4_apply_common_options(q4_weight_io)
+target_link_libraries(q4_weight_io PRIVATE q4_engine_core)
+
 add_executable(q4_bench
   "${Q4_APPS_ENGINE_DIR}/apps/bench.cpp"
   "${Q4_APPS_ENGINE_DIR}/apps/bench_common.cpp"

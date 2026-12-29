@@ -25,6 +25,22 @@
 
 namespace q4::engine {
 
+namespace detail {
+namespace {
+thread_local int32_t g_muse_mixed_prefill_max_kv_len_hint = 0;
+} // namespace
+
+void set_muse_mixed_prefill_max_kv_len_hint(int32_t max_kv_len) noexcept {
+    g_muse_mixed_prefill_max_kv_len_hint = max_kv_len;
+}
+
+int32_t take_muse_mixed_prefill_max_kv_len_hint() noexcept {
+    const int32_t v = g_muse_mixed_prefill_max_kv_len_hint;
+    g_muse_mixed_prefill_max_kv_len_hint = 0;
+    return v;
+}
+} // namespace detail
+
 // ============================================================================
 // Pure-CPU Helpers, Memory Planner, Stage Profiler Formatting & Verifiers
 // ============================================================================
@@ -1166,21 +1182,7 @@ struct MuseEngine::Impl {
 
         // 2. Allocate persistent KV pools + temporary scratch pool + fixed Graph I/O buffers (ZERO runtime cudaMalloc!).
         StartupTimer pool_timer;
-        arena = std::make_unique<Arena>(plan.scratch_arena_bytes);
-        swa_kv_pool.allocate(plan.swa_ring_pool_bytes);
-        Q4_CHECK(cudaMemsetAsync(swa_kv_pool.get(), 0, swa_kv_pool.bytes(), stream.get()));
-        global_kv_pool.allocate(plan.global_kv_pool_bytes);
-        Q4_CHECK(cudaMemsetAsync(global_kv_pool.get(), 0, global_kv_pool.bytes(), stream.get()));
-
-        // Iota sequence IDs [0..max_batch_size-1].
-        const size_t max_b = std::max<size_t>(cfg.max_batch_size, 32u);
-        std::vector<int32_t> host_iota(max_b);
-        for (size_t i = 0; i < max_b; ++i) host_iota[i] = static_cast<int32_t>(i);
-        iota_seq_ids_dev.allocate(max_b);
-        Q4_CHECK(cudaMemcpyAsync(iota_seq_ids_dev.get(), host_iota.data(),
-                                 iota_seq_ids_dev.bytes(), cudaMemcpyHostToDevice, stream.get()));
-
-        allocate_fixed_io_slabs(max_b, std::min(plan.max_kv_pages, kMuseMaxPagesPerSeq));
+        allocate_runtime_storage();
 
         // 3. Optional DFlash2-16 assistant model (<0.5s warm).
         if (cfg.dflash_enabled()) {
@@ -1213,6 +1215,24 @@ struct MuseEngine::Impl {
         if (cfg.enable_stage_profile) {
             profiler.set_enabled(true);
         }
+    }
+
+    void allocate_runtime_storage() {
+        arena = std::make_unique<Arena>(plan.scratch_arena_bytes);
+        swa_kv_pool.allocate(plan.swa_ring_pool_bytes);
+        Q4_CHECK(cudaMemsetAsync(swa_kv_pool.get(), 0, swa_kv_pool.bytes(), stream.get()));
+        global_kv_pool.allocate(plan.global_kv_pool_bytes);
+        Q4_CHECK(cudaMemsetAsync(global_kv_pool.get(), 0, global_kv_pool.bytes(), stream.get()));
+
+        // Iota sequence IDs [0..max_batch_size-1].
+        const size_t max_b = std::max<size_t>(cfg.max_batch_size, 32u);
+        std::vector<int32_t> host_iota(max_b);
+        for (size_t i = 0; i < max_b; ++i) host_iota[i] = static_cast<int32_t>(i);
+        iota_seq_ids_dev.allocate(max_b);
+        Q4_CHECK(cudaMemcpyAsync(iota_seq_ids_dev.get(), host_iota.data(),
+                                 iota_seq_ids_dev.bytes(), cudaMemcpyHostToDevice, stream.get()));
+
+        allocate_fixed_io_slabs(max_b, std::min(plan.max_kv_pages, kMuseMaxPagesPerSeq));
     }
 
     void allocate_fixed_io_slabs(size_t max_b, size_t max_p) {
@@ -1335,7 +1355,8 @@ struct MuseEngine::Impl {
                        int32_t* topk_ids_out,
                        int top_k,
                        cudaStream_t s,
-                       const int32_t* precompute_starts = nullptr) {
+                       const int32_t* precompute_starts = nullptr,
+                       int32_t prefill_max_kv_len_hint = 0) {
         const int M = in.total_tokens;
         const int B = in.num_seqs;
         const int H = static_cast<int>(kMuseHiddenSize);
@@ -1588,7 +1609,10 @@ struct MuseEngine::Impl {
                         dec.paged_bf16_kv = prep.paged_bf16_kv;
                         dec.paged_nvfp4_kv = prep.paged_nvfp4_kv;
                         dec.pdl_wait = true;
-                        dec.pdl_trigger = false;
+                        // Decode (sk_ws, rows [0, B_d)) and prefill (attn_gemm_ws, rows [B_d, M))
+                        // use disjoint buffers and read-only KV caches, so prefill can start
+                        // launching as soon as decode triggers completion.
+                        dec.pdl_trigger = true;
                         launch_gqa_decode(dec, s);
 
                         // Prefill attention over [B_d, B) (offset block_table by B_d * max_pages!).
@@ -1624,8 +1648,9 @@ struct MuseEngine::Impl {
                         }
                         pf.workspace = attn_gemm_ws;
                         pf.workspace_bytes = kMuseW4A16WorkspaceBytes;
-                        pf.max_kv_len_hint = in.max_kv_len;
-                        pf.pdl_wait = false;
+                        pf.max_kv_len_hint =
+                            (prefill_max_kv_len_hint > 0) ? prefill_max_kv_len_hint : in.max_kv_len;
+                        pf.pdl_wait = true;
                         pf.pdl_trigger = true;
                         launch_gqa_prefill(pf, s);
                     }
@@ -1642,9 +1667,10 @@ struct MuseEngine::Impl {
             } // attn_scope closes -> qkvg_buf, q_buf, attn_out_buf, sk_ws reclaimed!
 
             // ---- Fused PostAttnNorm + Residual + PreFFNorm + MLP Block ----
-            // Fused PostNorm+Residual+PreNorm+Quant: when W4A4 StaticPerTensor MLP is active, fuse PreFFNorm
-            // directly into NVFP4 + SF (linear for M<=32, 128x4 swizzled for M>32) with ZERO
-            // [M, 6656] BF16 norm_buf write and ZERO standalone quantize_bf16_to_nvfp4 launch!
+            // When the static-scale W4A4 MLP path is active, fuse the pre-MLP norm directly into
+            // NVFP4 activations and scale factors (row-major up to mxf4_smallm_max_m, 128x4
+            // swizzled above it) to avoid writing a BF16 norm buffer and launching a separate
+            // quantization kernel.
             {
                 auto mlp_scope = arena->scope();
                 const Nvfp4WeightView gu_w = to_nvfp4_view(L.gate_up);
@@ -1918,6 +1944,40 @@ MuseEngine::MuseEngine(MuseEngineConfig cfg)
 
 MuseEngine::~MuseEngine() = default;
 
+void MuseEngine::reconfigure_runtime(MuseEngineConfig next) {
+    auto& e = *impl_;
+    if (next.model_dir != e.cfg.model_dir || next.dflash_model_dir != e.cfg.dflash_model_dir ||
+        next.use_w4a4_mlp != e.cfg.use_w4a4_mlp) {
+        throw std::invalid_argument("Muse runtime update cannot change loaded weights");
+    }
+    const auto plan = plan_muse_engine_memory(next);
+    if (!plan.fits_vram) throw std::invalid_argument("Muse runtime exceeds device capacity");
+
+    e.stream.synchronize();
+    e.transfer_stream.synchronize();
+    if (e.aux.stream) e.aux.stream.synchronize();
+
+    // Captured graphs refer to the old arena, page tables and KV addresses.
+    e.decode_graphs.clear();
+    e.verify_graphs.clear();
+    for (auto& row : e.w2_status) std::fill_n(row, kMuseDFlashMaxVerifyBatch + 1, 0);
+    e.decode_io = {};
+    e.verify_io = {};
+    e.decode_io_storage = {};
+    e.verify_io_storage = {};
+    e.arena.reset();
+    e.swa_kv_pool.reset();
+    e.global_kv_pool.reset();
+    e.iota_seq_ids_dev.reset();
+    if (e.dflash) e.dflash->resize_kv_slots(0, e.stream.get());
+
+    e.cfg = std::move(next);
+    e.plan = plan;
+    e.allocate_runtime_storage();
+    if (e.dflash) e.dflash->resize_kv_slots(e.plan.max_swa_slots, e.stream.get());
+    e.stream.synchronize();
+}
+
 const MuseEngineConfig& MuseEngine::config() const noexcept { return impl_->cfg; }
 const MuseEngineMemoryPlan& MuseEngine::memory_plan() const noexcept { return impl_->plan; }
 const ColdStartProfile& MuseEngine::cold_start_profile() const noexcept { return impl_->cold_start; }
@@ -1967,13 +2027,32 @@ void MuseEngine::forward_mixed(const MuseForwardInputs& in,
                                nv_bfloat16* logits_out,
                                int32_t* token_ids_out,
                                cudaStream_t stream) {
+    const int32_t prefill_max_kv_len_hint = detail::take_muse_mixed_prefill_max_kv_len_hint();
     std::string err;
     if (!validate_muse_forward_inputs(in, &err)) {
         throw std::invalid_argument("MuseEngine::forward_mixed: " + err);
     }
     cudaStream_t s = (stream != nullptr) ? stream : impl_->stream.get();
     impl_->run_52_layers(in, MuseForwardMode::Mixed, 1,
-                         logits_out, token_ids_out, nullptr, nullptr, 0, s);
+                         logits_out, token_ids_out, nullptr, nullptr, 0, s,
+                         nullptr, prefill_max_kv_len_hint);
+    impl_->profiler.flush_step(s);
+}
+
+void MuseEngine::forward_mixed_topk(const MuseForwardInputs& in,
+                                    float* topk_vals_out,
+                                    int32_t* topk_ids_out,
+                                    int top_k,
+                                    cudaStream_t stream) {
+    const int32_t prefill_max_kv_len_hint = detail::take_muse_mixed_prefill_max_kv_len_hint();
+    std::string err;
+    if (!validate_muse_forward_inputs(in, &err)) {
+        throw std::invalid_argument("MuseEngine::forward_mixed_topk: " + err);
+    }
+    cudaStream_t s = (stream != nullptr) ? stream : impl_->stream.get();
+    impl_->run_52_layers(in, MuseForwardMode::Mixed, 1,
+                         nullptr, nullptr, topk_vals_out, topk_ids_out, top_k, s,
+                         nullptr, prefill_max_kv_len_hint);
     impl_->profiler.flush_step(s);
 }
 

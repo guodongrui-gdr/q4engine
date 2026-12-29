@@ -377,6 +377,20 @@ inline size_t muse_compute_swa_recompute_start(size_t matched_tokens,
     return start;
 }
 
+// Reserve a full sequence even when it initially shares prefix pages. A later
+// write may need a private page. One global KV page stays pinned for graph padding.
+inline size_t muse_request_kv_pages(const GenerationRequest& req) noexcept {
+    return (req.prompt_ids.size() + req.max_tokens + kMusePageTokens - 1u) / kMusePageTokens;
+}
+
+inline bool muse_can_admit_kv(size_t max_pages, size_t active_pages,
+                              size_t needed_pages, double watermark) noexcept {
+    if (active_pages > 0 && needed_pages > 2u && watermark > 0.0 && watermark < 1.0) {
+        max_pages = static_cast<size_t>(static_cast<double>(max_pages) * watermark);
+    }
+    return active_pages < max_pages && needed_pages <= max_pages - active_pages - 1u;
+}
+
 // Pure-CPU eligibility predicate for DFlash2-16 speculative decoding on a decode request.
 inline bool muse_dflash_can_use_spec_decode(bool has_dflash,
                                             size_t block_size,
@@ -472,6 +486,7 @@ public:
     GenerationSummary generate(const GenerationRequest& req,
                                const TokenCallback& on_token = {}) override;
     void reset_session_cache() override;
+    void reconfigure(const BackendConfig& next) override;
 
     MuseEngine& engine() { return *engine_; }
     const MuseEngine& engine() const { return *engine_; }
@@ -597,7 +612,9 @@ private:
                                 const std::vector<std::shared_ptr<RequestState>>& df_states);
     void dispatch_decode_step(WorkerContext& ctx, const std::vector<ScheduledItem>& dec_items);
     void fail_all_on_worker_error(WorkerContext& ctx, std::exception_ptr err) noexcept;
-    void worker_loop();
+    void initialize_runtime();
+    void start_worker();
+    void worker_loop(WorkerContext& ctx);
 
     // Private worker pause helper shared by profiling setters/readers.
     template <typename Fn>

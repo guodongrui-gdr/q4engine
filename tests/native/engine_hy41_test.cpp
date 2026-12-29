@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -1763,6 +1764,13 @@ void test_engram_pipeline_cpu() {
         }
         Q4_TEST_CHECK(caught_timeout);
 
+        // Teardown must cancel and join a pending poller before the caller frees its buffers.
+        {
+            Hy41EngramPipeline pending(2);
+            stall_desc.poll_timeout_ms = 5000;
+            pending.submit_dfly2_streaming(tables, lut, anchors, start_pos, p1, p2, stall_desc);
+        }
+
         // 异常后流水线可直接恢复正常工作。
         moved_pipe.submit_layers(tables, lut, std::vector<int32_t>{12433, 3048}, {}, 10, 20);
         for (size_t s = 0; s < Hy41Config::kNumEngramLayers; ++s) {
@@ -2151,6 +2159,104 @@ void test_dfly2_cpu() {
 // ============================================================================
 // 12. Hy41Engine 显存规划、SWA 槽位管理器与后端插件注册测试
 // ============================================================================
+void test_hy41_admission() {
+    SessionCapacitySnapshot cap{};
+    cap.max_pages = 2048;
+    constexpr size_t page = kHy41PageTokens;
+    // Two cold 200K prompts can arrive before either has written any pages.
+    const size_t request = hy41_kv_growth_pages(0, 200000 + 4096);
+    Q4_TEST_CHECK(hy41_can_admit_kv(cap, request, request, 0.90, true));
+    Q4_TEST_CHECK(!hy41_can_admit_kv(cap, request * 2, request, 0.0, true));
+    Q4_TEST_CHECK(hy41_can_admit_kv(cap, 0, 2048, 0.90, false));
+    Q4_TEST_CHECK(!hy41_can_admit_kv(cap, 0, 2049, 0.0, false));
+    Q4_TEST_CHECK(!hy41_can_admit_kv(cap, SIZE_MAX, 1, 0.0, true));
+
+    // A shared partial page may need a private copy. An aligned prefix does not.
+    Q4_TEST_CHECK(hy41_kv_growth_pages(2 * page, 3 * page) == 1u);
+    Q4_TEST_CHECK(hy41_kv_growth_pages(2 * page - 1, 3 * page) == 2u);
+    Q4_TEST_CHECK(hy41_kv_growth_pages(2 * page - 1, 2 * page - 1) == 0u);
+    cap.active_or_pinned_pages = 2046;
+    Q4_TEST_CHECK(hy41_can_admit_kv(cap, 1, 1, 0.90, true));
+    Q4_TEST_CHECK(!hy41_can_admit_kv(cap, 1, 2, 0.90, true));
+    cap.active_or_pinned_pages = 1800;
+    Q4_TEST_CHECK(!hy41_can_admit_kv(cap, 40, 4, 0.90, true));
+    Q4_TEST_CHECK(hy41_can_admit_kv(cap, 40, 4, 1.0, true));
+
+    // A live prefix is already protected. Once its owner finishes, reusing the
+    // same prefix must reserve its idle pages again before another request runs.
+    SessionPoolConfig cfg{};
+    cfg.max_pages = 8;
+    cfg.page_tokens = page;
+    cfg.compress_ratio = 1;
+    cfg.uses_resident_states = false;
+    SessionPool pool(cfg);
+    const auto owner = pool.create_session(42);
+    Q4_TEST_CHECK(pool.set_active(owner, true));
+    std::vector<int32_t> tokens(5 * page, 7);
+    Q4_TEST_CHECK(pool.prepare_write(owner, tokens.size()).has_value());
+    Q4_TEST_CHECK(pool.commit_tokens(owner, tokens));
+    tokens.push_back(8);
+    const auto match = pool.lookup_prefix(tokens, 42, owner);
+    Q4_TEST_CHECK(match.matched_tokens == 5 * page);
+    const auto shared = pool.prefix_reservation(match);
+    Q4_TEST_CHECK(shared.valid && shared.pages == 0);
+    Q4_TEST_CHECK(hy41_can_admit_kv(pool.capacity_snapshot(), 2, shared.pages + 1, 0, true));
+    Q4_TEST_CHECK(pool.set_active(owner, false));
+    const auto idle = pool.prefix_reservation(match);
+    Q4_TEST_CHECK(idle.valid && idle.pages == 5);
+    Q4_TEST_CHECK(!hy41_can_admit_kv(pool.capacity_snapshot(), 3, idle.pages + 1, 0, true));
+    Q4_TEST_CHECK(hy41_can_admit_kv(pool.capacity_snapshot(), 0, idle.pages + 1, 0, false));
+
+#if defined(Q4_ENGINE_WITH_CUDA)
+    // Construct exceptions without initializing a CUDA context.
+    Q4_TEST_CHECK(q4::CudaError(cudaErrorMisalignedAddress, "test").context_lost());
+    Q4_TEST_CHECK(q4::CudaError(cudaErrorIllegalAddress, "test").context_lost());
+    Q4_TEST_CHECK(!q4::CudaError(cudaErrorInvalidValue, "test").context_lost());
+    Q4_TEST_CHECK(!q4::CudaError(cudaErrorMemoryAllocation, "test").context_lost());
+#endif
+}
+
+void test_hy41_runtime_config() {
+    BackendConfig cfg{};
+    cfg.dry_run = true;
+    cfg.kv_cache_dtype = "bf16";
+    cfg.max_batch_size = 16;
+    cfg.max_kv_pages = 2048;
+    cfg.max_kv_pages_explicit = true;
+    const auto initial = to_hy41_engine_config(cfg);
+    const auto scheduler = make_hy41_scheduler_config(cfg, initial);
+    Q4_TEST_CHECK(initial.kv_dtype == Hy41KvDtype::Bf16);
+    Q4_TEST_CHECK(initial.max_swa_slots == 18u);
+    Q4_TEST_CHECK(scheduler.max_seq_len == 524288u);
+    Q4_TEST_CHECK(scheduler.max_prefill_chunk == kHy41SafePrefillChunk);
+    Q4_TEST_CHECK(scheduler.allow_mixed_steps);
+
+    cfg.enable_cuda_graphs = false;
+    cfg.speculation_enabled = false;
+    cfg.enable_mixed_batch = false;
+    cfg.max_prefill_chunk = 512;
+    const auto policy = to_hy41_engine_config(cfg);
+    const auto updated = make_hy41_scheduler_config(cfg, policy);
+    Q4_TEST_CHECK(!hy41_requires_runtime_rebuild(initial, policy));
+    Q4_TEST_CHECK(policy.load_dfly2 && !policy.enable_dfly2_spec);
+    Q4_TEST_CHECK(!policy.enable_cuda_graph && !policy.enable_dfly2_graph);
+    Q4_TEST_CHECK(!updated.allow_mixed_steps && updated.max_prefill_chunk == 512u);
+
+    cfg.kv_cache_dtype = "fp8";
+    const auto fp8 = to_hy41_engine_config(cfg);
+    Q4_TEST_CHECK(fp8.kv_dtype == Hy41KvDtype::Fp8);
+    Q4_TEST_CHECK(hy41_requires_runtime_rebuild(policy, fp8));
+    cfg.max_batch_size = 8;
+    const auto smaller_batch = to_hy41_engine_config(cfg);
+    Q4_TEST_CHECK(hy41_requires_runtime_rebuild(fp8, smaller_batch));
+    Q4_TEST_CHECK(smaller_batch.max_swa_slots == 10u);
+    cfg.max_kv_pages = kHy41MaxPagesPerSeq + 1u;
+    const auto expanded = to_hy41_engine_config(cfg);
+    Q4_TEST_CHECK(hy41_requires_runtime_rebuild(smaller_batch, expanded));
+    Q4_TEST_CHECK(make_hy41_scheduler_config(cfg, expanded).max_seq_len ==
+                  Hy41Config::kMaxContextTokens);
+}
+
 void test_hy41_backend_dry_run_and_swa_manager() {
     register_hy41_cuda_backend();
     Q4_TEST_CHECK(hy41_cuda_backend_registered());
@@ -2189,6 +2295,572 @@ void test_hy41_backend_dry_run_and_swa_manager() {
     Q4_TEST_CHECK((cold_start % 4u) == 0u && cold_start <= 605u - 512u);
 }
 
+void test_hy41_indexpool_workspace_and_stage_profile() {
+    // 1) Environment variable and explicit override resolution for single-sequence prefill score cap.
+    struct EnvRestoreGuard {
+        const char* name;
+        bool had_old = false;
+        std::string old_val;
+        explicit EnvRestoreGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had_old = true;
+                old_val = v;
+            }
+        }
+        ~EnvRestoreGuard() {
+            if (had_old) {
+                ::setenv(name, old_val.c_str(), 1);
+            } else {
+                ::unsetenv(name);
+            }
+        }
+    } env_guard("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(32u) == (size_t{32} << 20));
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(64u) == (size_t{64} << 20));
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(128u) == (size_t{128} << 20));
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(256u) == (size_t{256} << 20));
+    // Out-of-range overrides fall back to default 32 MiB.
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(0u) == kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(16u) == kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(31u) == kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(257u) == kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes(512u) == kHy41DefaultIndexPoolScoreCapBytes);
+
+    ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes() == kHy41DefaultIndexPoolScoreCapBytes);
+    ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", "64", 1);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes() == (size_t{64} << 20));
+    ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", " 128 ", 1);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes() == (size_t{128} << 20));
+    ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", "256", 1);
+    Q4_TEST_CHECK(hy41_resolve_prefill_indexpool_score_cap_bytes() == (size_t{256} << 20));
+    for (const char* bad : {"", "16", "512", "-64", "64MiB", "abc"}) {
+        ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", bad, 1);
+        Q4_TEST_CHECK_MSG(
+            hy41_resolve_prefill_indexpool_score_cap_bytes() == kHy41DefaultIndexPoolScoreCapBytes,
+            std::string("bad env value should fall back to 32 MiB: ") + bad);
+    }
+    ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+
+    // 2) IndexPool score workspace chunk planning across 128K, 512K, and 1M contexts with 1536 queries.
+    struct PlanExpect {
+        size_t groups;
+        size_t cap_mib;
+        size_t expected_rounds;
+        size_t expected_chunk;
+    };
+    const std::array<PlanExpect, 12> table = {{
+        // 128K (32768 groups, 128 KiB/row) -> 6 / 3 / 2 / 1 rounds
+        {32768u, 32u, 6u, 256u},
+        {32768u, 64u, 3u, 512u},
+        {32768u, 128u, 2u, 1024u},
+        {32768u, 256u, 1u, 1536u},
+        // 512K (131072 groups, 512 KiB/row) -> 24 / 12 / 6 / 3 rounds
+        {131072u, 32u, 24u, 64u},
+        {131072u, 64u, 12u, 128u},
+        {131072u, 128u, 6u, 256u},
+        {131072u, 256u, 3u, 512u},
+        // 1M (262144 groups, 1 MiB/row) -> 48 / 24 / 12 / 6 rounds
+        {262144u, 32u, 48u, 32u},
+        {262144u, 64u, 24u, 64u},
+        {262144u, 128u, 12u, 128u},
+        {262144u, 256u, 6u, 256u},
+    }};
+    for (const auto& e : table) {
+        const auto p = hy41_plan_indexpool_scores_workspace(
+            kHy41SafePrefillChunk, e.groups, e.cap_mib << 20);
+        Q4_TEST_CHECK(p.row_bytes == e.groups * sizeof(float));
+        Q4_TEST_CHECK((p.workspace_bytes % kGemvWorkspaceAlign) == 0u);
+        Q4_TEST_CHECK(p.max_q_chunk == e.expected_chunk);
+        Q4_TEST_CHECK(p.num_rounds == e.expected_rounds);
+    }
+    // 128K @ 256 MiB only needs 192 MiB (no over-allocation beyond full_ws).
+    const auto p_128k_256 = hy41_plan_indexpool_scores_workspace(
+        kHy41SafePrefillChunk, 32768u, size_t{256} << 20);
+    Q4_TEST_CHECK(p_128k_256.workspace_bytes == (size_t{192} << 20));
+
+    // Odd row strides and 1-query / sub-row cap edge cases.
+    for (size_t odd_g : {size_t{513}, size_t{601}, size_t{4101}}) {
+        const size_t cap = align_up_bytes(2u * odd_g * sizeof(float), kGemvWorkspaceAlign);
+        const auto p = hy41_plan_indexpool_scores_workspace(11u, odd_g, cap);
+        Q4_TEST_CHECK(p.row_bytes == odd_g * sizeof(float));
+        Q4_TEST_CHECK((p.workspace_bytes % kGemvWorkspaceAlign) == 0u);
+        Q4_TEST_CHECK(p.workspace_bytes >= align_up_bytes(p.row_bytes, kGemvWorkspaceAlign));
+        Q4_TEST_CHECK(p.max_q_chunk == 2u);
+        Q4_TEST_CHECK(p.num_rounds == 6u);
+    }
+    // 1-query edge case at 1M context and cap smaller than one row.
+    const auto p_1q_1m = hy41_plan_indexpool_scores_workspace(1u, 262144u, kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(p_1q_1m.workspace_bytes == (size_t{1} << 20));
+    Q4_TEST_CHECK(p_1q_1m.max_q_chunk == 1u && p_1q_1m.num_rounds == 1u);
+
+    const auto p_tiny_cap = hy41_plan_indexpool_scores_workspace(5u, 262144u, 4096u);
+    Q4_TEST_CHECK(p_tiny_cap.cap_bytes == (size_t{1} << 20));
+    Q4_TEST_CHECK(p_tiny_cap.workspace_bytes == (size_t{1} << 20));
+    Q4_TEST_CHECK(p_tiny_cap.max_q_chunk == 1u && p_tiny_cap.num_rounds == 5u);
+
+    const auto p_zero = hy41_plan_indexpool_scores_workspace(0u, 32768u, kHy41DefaultIndexPoolScoreCapBytes);
+    Q4_TEST_CHECK(p_zero.workspace_bytes == 0u && p_zero.num_rounds == 0u);
+
+    // 3) compute_hy41_min_scratch_bytes parity with plan_hy41_engine_memory across score caps.
+    for (size_t cap_mib : {size_t{32}, size_t{64}, size_t{128}, size_t{256}}) {
+        Hy41EngineConfig ecfg{};
+        ecfg.max_batched_tokens = kHy41SafePrefillChunk;
+        ecfg.prefill_indexpool_score_cap_bytes = cap_mib << 20;
+        const auto mplan = plan_hy41_engine_memory(ecfg);
+        Q4_TEST_CHECK(mplan.prefill_indexpool_score_cap_bytes == (cap_mib << 20));
+        Q4_TEST_CHECK(mplan.min_scratch_bytes ==
+                      compute_hy41_min_scratch_bytes(kHy41SafePrefillChunk, cap_mib << 20));
+        Q4_TEST_CHECK(mplan.scratch_arena_bytes == mplan.min_scratch_bytes);
+    }
+    const size_t scratch_4096_32 = compute_hy41_min_scratch_bytes(4096u, size_t{32} << 20);
+    const size_t scratch_4096_128 = compute_hy41_min_scratch_bytes(4096u, size_t{128} << 20);
+    const size_t scratch_4096_256 = compute_hy41_min_scratch_bytes(4096u, size_t{256} << 20);
+    Q4_TEST_CHECK(scratch_4096_128 >= scratch_4096_32);
+    Q4_TEST_CHECK(scratch_4096_256 == scratch_4096_128 + (size_t{128} << 20));
+
+    // 4) Prefill recompute start boundary cases (SWA reuse vs 512-window + 4-token alignment rollback).
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(0u, 0u, true) == 0u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(0u, 1000u, true) == 0u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(131072u, 132096u, true) == 131072u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(131072u, 131072u, true) == 131071u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(515u, 1000u, false, 512u) == 0u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(516u, 1000u, false, 512u) == 4u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(605u, 1000u, false, 512u) == 92u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(1027u, 2000u, false, 512u) == 512u);
+    Q4_TEST_CHECK(hy41_compute_prefill_recompute_start(131075u, 132096u, false, 512u) == 130560u);
+
+    // 5) Hy41StageProfileReport names, sub-stage mask separation, formatting, and reset semantics.
+    const std::array<const char*, static_cast<size_t>(Hy41StageProfileId::Count)> expected_names = {
+        "Vision", "Embed", "Engram", "Ihc", "MlaAttn",
+        "IndexPool", "IndexPoolScore", "IndexPoolSelect",
+        "MlpMoe", "LmHead", "Dfly2Draft", "Dfly2Verify",
+        "EngramCpuWait", "HostSync",
+    };
+    Hy41StageProfileReport rep{};
+    Q4_TEST_CHECK(!rep.enabled && rep.profiled_steps == 0u && rep.total_measured_us == 0.0);
+    for (size_t i = 0; i < expected_names.size(); ++i) {
+        const auto id = static_cast<Hy41StageProfileId>(i);
+        Q4_TEST_CHECK(std::string_view(hy41_stage_profile_name(id)) == expected_names[i]);
+        Q4_TEST_CHECK(std::string_view(rep.stages[i].name) == expected_names[i]);
+        Q4_TEST_CHECK(rep.stages[i].calls == 0u && rep.stages[i].total_us == 0.0);
+    }
+    Q4_TEST_CHECK(std::string_view(hy41_stage_profile_name(Hy41StageProfileId::Count)) == "Unknown");
+
+    const uint64_t sub_mask = hy41_stage_profile_sub_stage_mask();
+    const uint64_t bit_engram_cpu =
+        uint64_t{1} << static_cast<size_t>(Hy41StageProfileId::EngramCpuWait);
+    const uint64_t bit_host_sync =
+        uint64_t{1} << static_cast<size_t>(Hy41StageProfileId::HostSync);
+    Q4_TEST_CHECK(sub_mask == (bit_engram_cpu | bit_host_sync));
+
+    // Verify GPU totals exclude CPU wait sub-stages and text/JSON formatting reflects both.
+    rep.enabled = true;
+    rep.profiled_steps = 2u;
+    rep.stages[static_cast<size_t>(Hy41StageProfileId::IndexPoolScore)].record(1200.0);
+    rep.stages[static_cast<size_t>(Hy41StageProfileId::IndexPoolSelect)].record(300.0);
+    rep.stages[static_cast<size_t>(Hy41StageProfileId::MlaAttn)].record(500.0);
+    rep.stages[static_cast<size_t>(Hy41StageProfileId::EngramCpuWait)].record(80.0);
+    rep.stages[static_cast<size_t>(Hy41StageProfileId::HostSync)].record(40.0);
+    rep.total_measured_us = 1200.0 + 300.0 + 500.0;
+
+    const auto generic = GenericStageProfileReport::from_basic(
+        rep,
+        StageProfileTextOptions{"Hy4.1 Stage Profile", /*tabular=*/true, sub_mask},
+        StageProfileJsonOptions{/*stages_as_object=*/true, false, false});
+    const std::string text = generic.format_text();
+    const std::string json = generic.format_json();
+    Q4_TEST_CHECK(text.find("IndexPoolScore") != std::string::npos);
+    Q4_TEST_CHECK(text.find("IndexPoolSelect") != std::string::npos);
+    Q4_TEST_CHECK(text.find("  .EngramCpuWait") != std::string::npos);
+    Q4_TEST_CHECK(text.find("  .HostSync") != std::string::npos);
+    Q4_TEST_CHECK(json.find("\"IndexPoolScore\"") != std::string::npos);
+    Q4_TEST_CHECK(json.find("\"IndexPoolSelect\"") != std::string::npos);
+    Q4_TEST_CHECK(json.find("\"EngramCpuWait\"") != std::string::npos);
+    Q4_TEST_CHECK(json.find("\"HostSync\"") != std::string::npos);
+
+    // Resetting report clears all calls and totals while restoring default stage names.
+    rep = Hy41StageProfileReport{};
+    Q4_TEST_CHECK(rep.profiled_steps == 0u && rep.total_measured_us == 0.0);
+    for (size_t i = 0; i < expected_names.size(); ++i) {
+        Q4_TEST_CHECK(rep.stages[i].calls == 0u && rep.stages[i].total_us == 0.0);
+        Q4_TEST_CHECK(std::string_view(rep.stages[i].name) == expected_names[i]);
+    }
+}
+
+void test_hy41_prefill_batch_and_dfly2_grouping() {
+    // 1) Environment toggle Q4_HY41_BATCH_PREFILL (default enabled, 0/false/off disables).
+    struct EnvRestoreGuard {
+        const char* name;
+        bool had_old = false;
+        std::string old_val;
+        explicit EnvRestoreGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had_old = true;
+                old_val = v;
+            }
+        }
+        ~EnvRestoreGuard() {
+            if (had_old) {
+                ::setenv(name, old_val.c_str(), 1);
+            } else {
+                ::unsetenv(name);
+            }
+        }
+    } env_guard("Q4_HY41_BATCH_PREFILL");
+
+    ::unsetenv("Q4_HY41_BATCH_PREFILL");
+    Q4_TEST_CHECK(hy41_batch_prefill_enabled_from_env());
+    ::setenv("Q4_HY41_BATCH_PREFILL", "1", 1);
+    Q4_TEST_CHECK(hy41_batch_prefill_enabled_from_env());
+    ::setenv("Q4_HY41_BATCH_PREFILL", "true", 1);
+    Q4_TEST_CHECK(hy41_batch_prefill_enabled_from_env());
+    for (const char* off_val : {"0", " 0 ", "false", "FALSE", "off", "Off"}) {
+        ::setenv("Q4_HY41_BATCH_PREFILL", off_val, 1);
+        Q4_TEST_CHECK_MSG(!hy41_batch_prefill_enabled_from_env(),
+                          std::string("Expected disabled for Q4_HY41_BATCH_PREFILL=") + off_val);
+    }
+    ::unsetenv("Q4_HY41_BATCH_PREFILL");
+
+    // 2) Single-item prefill batch eligibility checks.
+    Q4_TEST_CHECK(hy41_is_batch_prefill_eligible(1u, false, false));
+    Q4_TEST_CHECK(hy41_is_batch_prefill_eligible(kHy41SafePrefillChunk, false, false));
+    Q4_TEST_CHECK(!hy41_is_batch_prefill_eligible(0u, false, false));
+    Q4_TEST_CHECK(!hy41_is_batch_prefill_eligible(kHy41SafePrefillChunk + 1u, false, false));
+    Q4_TEST_CHECK(!hy41_is_batch_prefill_eligible(64u, true, false));
+    Q4_TEST_CHECK(!hy41_is_batch_prefill_eligible(64u, false, true));
+
+    // 3) Batch partitioning & packing rules.
+    const std::vector<Hy41PrefillPlanItem> mixed_items = {
+        {0u, 300u, false, false},  // eligible
+        {1u, 128u, true, false},   // vision -> solo
+        {2u, 400u, false, false},  // eligible (300 + 400 = 700 <= 1024)
+        {3u, 64u, false, true},    // penalties -> solo
+        {4u, 500u, false, false},  // eligible (starts new chunk: 700 + 500 > 1024)
+        {5u, 200u, false, false},  // eligible (500 + 200 = 700 <= 1024)
+        {6u, 900u, false, false},  // eligible singleton chunk -> solo (700 + 900 > 1024)
+    };
+    const auto disabled_plan = plan_hy41_prefill_batches(mixed_items, false, 8u, 1024u);
+    Q4_TEST_CHECK(disabled_plan.batches.empty());
+    Q4_TEST_CHECK(disabled_plan.solo_indices.size() == mixed_items.size());
+
+    const auto enabled_plan = plan_hy41_prefill_batches(mixed_items, true, 8u, 1024u);
+    Q4_TEST_CHECK((enabled_plan.solo_indices == std::vector<size_t>{1u, 3u, 6u}));
+    Q4_TEST_CHECK(enabled_plan.batches.size() == 2u);
+    Q4_TEST_CHECK((enabled_plan.batches[0] == std::vector<size_t>{0u, 2u}));
+    Q4_TEST_CHECK((enabled_plan.batches[1] == std::vector<size_t>{4u, 5u}));
+
+    // Singleton eligible item stays on solo path.
+    const std::vector<Hy41PrefillPlanItem> single_eligible = {
+        {0u, 128u, true, false},
+        {1u, 256u, false, false},
+    };
+    const auto single_plan = plan_hy41_prefill_batches(single_eligible, true, 8u, 1024u);
+    Q4_TEST_CHECK(single_plan.batches.empty());
+    Q4_TEST_CHECK((single_plan.solo_indices == std::vector<size_t>{0u, 1u}));
+
+    // Batch count cap respects max_batch_size and kHy41MaxDecodeBatch (32).
+    std::vector<Hy41PrefillPlanItem> many_small;
+    for (size_t i = 0; i < 34u; ++i) {
+        many_small.push_back(Hy41PrefillPlanItem{i, 16u, false, false});
+    }
+    const auto capped_plan = plan_hy41_prefill_batches(many_small, true, 64u, 1536u);
+    Q4_TEST_CHECK(capped_plan.solo_indices.empty());
+    Q4_TEST_CHECK(capped_plan.batches.size() == 2u);
+    Q4_TEST_CHECK(capped_plan.batches[0].size() == kHy41MaxDecodeBatch);
+    Q4_TEST_CHECK(capped_plan.batches[1].size() == 2u);
+
+    // 4) DFly2.1 length grouping when batch exceeds 8: stable sort descending by want_drafts.
+    struct FakeDflyCand {
+        int id;
+        uint8_t want_drafts;
+    };
+
+    // <= 8 candidates: preserve original arrival order untouched.
+    std::vector<FakeDflyCand> small_cands = {
+        {0, 4}, {1, 7}, {2, 2}, {3, 7}, {4, 4}, {5, 7}, {6, 2}, {7, 4},
+    };
+    hy41_group_dfly2_candidates_for_chunking(
+        small_cands, 8u, [](const FakeDflyCand& c) { return c.want_drafts; });
+    for (int i = 0; i < 8; ++i) {
+        Q4_TEST_CHECK(small_cands[static_cast<size_t>(i)].id == i);
+    }
+
+    // > 8 candidates: high-draft and low-draft streams separate cleanly while keeping FIFO tie order.
+    std::vector<FakeDflyCand> large_cands = {
+        {0, 4},  {1, 7},  {2, 2},  {3, 7},
+        {4, 4},  {5, 7},  {6, 7},  {7, 4},
+        {8, 7},  {9, 7},  {10, 7}, {11, 7},
+    };
+    hy41_group_dfly2_candidates_for_chunking(
+        large_cands, 8u, [](const FakeDflyCand& c) { return c.want_drafts; });
+    const std::array<int, 12> expected_ids = {1, 3, 5, 6, 8, 9, 10, 11, 0, 4, 7, 2};
+    const std::array<uint8_t, 12> expected_drafts = {7, 7, 7, 7, 7, 7, 7, 7, 4, 4, 4, 2};
+    for (size_t i = 0; i < expected_ids.size(); ++i) {
+        Q4_TEST_CHECK(large_cands[i].id == expected_ids[i]);
+        Q4_TEST_CHECK(large_cands[i].want_drafts == expected_drafts[i]);
+    }
+
+    // 5) Unified adaptive DFly2.1 slot controller: 4-step warm-up, per-batch EMA thresholds,
+    //    slot capping, 12-step cooldown (current step + 11 remaining), and 3-slot recovery probe.
+    {
+        auto make_state = [](double ema, int steps_seen = 4) {
+            Hy41AdaptiveDfly2State st{};
+            st.ema_accept = ema;
+            st.steps_seen = steps_seen;
+            return st;
+        };
+
+        // Disabled mode and zero-slot cap.
+        Hy41AdaptiveDfly2State disabled_st = make_state(0.01);
+        disabled_st.cooldown_ar_steps = 5;
+        disabled_st.probe_after_cooldown = true;
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(disabled_st, 1u, 7u, false) == 7u);
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(disabled_st, 1u, 0u, true) == 0u);
+
+        // First 4 steps stay at max_allowed_slots even if EMA is low.
+        for (int seen = 0; seen < 4; ++seen) {
+            Hy41AdaptiveDfly2State warm = make_state(0.01, seen);
+            Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(warm, 8u, 7u, true) == 7u);
+        }
+
+        // B <= 1 thresholds: 0.25 -> 7, 0.16 -> 4, 0.10 -> 2, below 0.10 -> cooldown.
+        for (const auto& [ema, want] : std::array<std::pair<double, size_t>, 6>{{
+                 {0.25, 7u}, {0.249, 4u}, {0.16, 4u}, {0.159, 2u}, {0.10, 2u}, {0.099, 0u},
+             }}) {
+            Hy41AdaptiveDfly2State st = make_state(ema);
+            Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(st, 1u, 7u, true) == want);
+        }
+
+        // 2 <= B <= 4 thresholds: 0.28 -> 7, 0.18 -> 4, 0.14 -> 2, below 0.14 -> cooldown.
+        for (const auto& [ema, want] : std::array<std::pair<double, size_t>, 6>{{
+                 {0.28, 7u}, {0.279, 4u}, {0.18, 4u}, {0.179, 2u}, {0.14, 2u}, {0.139, 0u},
+             }}) {
+            Hy41AdaptiveDfly2State st = make_state(ema);
+            Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(st, 4u, 7u, true) == want);
+        }
+
+        // B > 4 thresholds: 0.30 -> 7, 0.20 -> 4, 0.16 -> 2, below 0.16 -> cooldown.
+        for (const auto& [ema, want] : std::array<std::pair<double, size_t>, 6>{{
+                 {0.30, 7u}, {0.299, 4u}, {0.20, 4u}, {0.199, 2u}, {0.16, 2u}, {0.159, 0u},
+             }}) {
+            Hy41AdaptiveDfly2State st = make_state(ema);
+            Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(st, 5u, 7u, true) == want);
+        }
+
+        // Slot target respects max_allowed_slots.
+        Hy41AdaptiveDfly2State cap_st = make_state(0.50);
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(cap_st, 1u, 5u, true) == 5u);
+
+        // Exact 12-step cooldown followed by a 3-slot recovery probe (capped by max_allowed_slots).
+        Hy41AdaptiveDfly2State cd = make_state(0.05);
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(cd, 1u, 7u, true) == 0u);
+        Q4_TEST_CHECK(cd.cooldown_ar_steps == 11);
+        Q4_TEST_CHECK(cd.probe_after_cooldown);
+        for (int step = 0; step < 11; ++step) {
+            Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(cd, 1u, 7u, true) == 0u);
+        }
+        Q4_TEST_CHECK(cd.cooldown_ar_steps == 0);
+        Q4_TEST_CHECK(cd.probe_after_cooldown);
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(cd, 1u, 7u, true) == 3u);
+        Q4_TEST_CHECK(!cd.probe_after_cooldown);
+
+        // Probe is capped by max_allowed_slots when remaining budget < 3.
+        Hy41AdaptiveDfly2State cd_cap = make_state(0.05);
+        cd_cap.probe_after_cooldown = true;
+        Q4_TEST_CHECK(hy41_adaptive_dfly2_select_slots(cd_cap, 1u, 2u, true) == 2u);
+        Q4_TEST_CHECK(!cd_cap.probe_after_cooldown);
+
+        // Observe updates EMA and steps_seen and ignores drafted == 0.
+        Hy41AdaptiveDfly2State obs{};
+        hy41_adaptive_dfly2_observe(obs, 0u, 0u);
+        Q4_TEST_CHECK(obs.steps_seen == 0);
+        Q4_TEST_CHECK(std::abs(obs.ema_accept - 0.65) < 1e-12);
+        hy41_adaptive_dfly2_observe(obs, 4u, 2u);
+        Q4_TEST_CHECK(obs.steps_seen == 1);
+        Q4_TEST_CHECK(std::abs(obs.ema_accept - (0.7 * 0.65 + 0.3 * 0.5)) < 1e-12);
+    }
+}
+
+void test_hy41_fused_ihc_and_adaptive_cap() {
+    struct EnvRestoreGuard {
+        const char* name;
+        bool had_old = false;
+        std::string old_val;
+        explicit EnvRestoreGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had_old = true;
+                old_val = v;
+            }
+        }
+        ~EnvRestoreGuard() {
+            if (had_old) {
+                ::setenv(name, old_val.c_str(), 1);
+            } else {
+                ::unsetenv(name);
+            }
+        }
+    };
+
+    // 1) Q4_HY41_FUSED_IHC env toggle parsing (default enabled, 0/false/off disables).
+    {
+        EnvRestoreGuard guard("Q4_HY41_FUSED_IHC");
+        ::unsetenv("Q4_HY41_FUSED_IHC");
+        Q4_TEST_CHECK(hy41_fused_ihc_enabled_from_env());
+        for (const char* on_val : {"1", " 1 ", "true", "TRUE", "on", "yes"}) {
+            ::setenv("Q4_HY41_FUSED_IHC", on_val, 1);
+            Q4_TEST_CHECK_MSG(hy41_fused_ihc_enabled_from_env(),
+                              std::string("Expected enabled for Q4_HY41_FUSED_IHC=") + on_val);
+        }
+        for (const char* off_val : {"0", " 0 ", "false", "FALSE", "off", "Off"}) {
+            ::setenv("Q4_HY41_FUSED_IHC", off_val, 1);
+            Q4_TEST_CHECK_MSG(!hy41_fused_ihc_enabled_from_env(),
+                              std::string("Expected disabled for Q4_HY41_FUSED_IHC=") + off_val);
+        }
+        ::unsetenv("Q4_HY41_FUSED_IHC");
+    }
+
+    // 2) Fused iHC post_norm_add + next pre_collapse_rmsnorm CPU equivalence (0 ULP, in-place & out-of-place).
+    {
+        auto rng = make_rng(7711);
+        constexpr int T = 5;
+        constexpr int H = 64;
+        constexpr int C = 4;
+        constexpr int D = C * H;
+
+        const auto streams_init = random_bf16(rng, T * D, -0.75f, 0.75f);
+        const auto branch_out = random_bf16(rng, T * H, -0.6f, 0.6f);
+        const auto add_in = random_bf16(rng, T * H, -0.4f, 0.4f);
+        const auto post_norm_w = random_bf16(rng, H, 0.5f, 1.5f);
+        const auto post_w_init = random_f32(rng, T * C, 0.1f, 1.9f);
+        const auto next_hc_fn = random_f32(rng, 2 * C * D, -0.3f, 0.3f);
+        const auto next_hc_base = random_f32(rng, 2 * C, -1.0f, 1.0f);
+        const std::vector<float> next_hc_scale = {0.4f, 0.8f};
+        const auto next_norm_w = random_bf16(rng, H, 0.6f, 1.4f);
+
+        for (bool use_add : {false, true}) {
+            for (bool use_weights : {true, false}) {
+                std::span<const uint16_t> add_span =
+                    use_add ? std::span<const uint16_t>(add_in) : std::span<const uint16_t>{};
+                std::span<const uint16_t> pnw_span =
+                    use_weights ? std::span<const uint16_t>(post_norm_w) : std::span<const uint16_t>{};
+                std::span<const uint16_t> nnw_span =
+                    use_weights ? std::span<const uint16_t>(next_norm_w) : std::span<const uint16_t>{};
+
+                // Unfused two-step reference.
+                std::vector<uint16_t> ref_streams(T * D);
+                std::vector<uint16_t> ref_next_normed(T * H);
+                std::vector<float> ref_next_pw(T * C);
+                ihc_post_norm_add_cpu(
+                    streams_init, branch_out, add_span, pnw_span, post_w_init, ref_streams,
+                    T, H, C);
+                ihc_pre_collapse_rmsnorm_cpu(
+                    ref_streams, next_hc_fn, next_hc_base, next_hc_scale, nnw_span,
+                    ref_next_normed, ref_next_pw, T, H, C);
+
+                // Fused out-of-place.
+                std::vector<uint16_t> fused_streams_oop(T * D);
+                std::vector<uint16_t> fused_normed_oop(T * H);
+                std::vector<float> fused_pw_oop(T * C);
+                ihc_post_norm_add_and_next_pre_collapse_rmsnorm_cpu(
+                    streams_init, branch_out, add_span, pnw_span, post_w_init, fused_streams_oop,
+                    next_hc_fn, next_hc_base, next_hc_scale, nnw_span,
+                    fused_normed_oop, fused_pw_oop, T, H, C);
+                Q4_TEST_CHECK(fused_streams_oop == ref_streams);
+                Q4_TEST_CHECK(fused_normed_oop == ref_next_normed);
+                Q4_TEST_CHECK(fused_pw_oop == ref_next_pw);
+
+                // Fused in-place (aliasing both x_streams and post_weights, as used in Hy41Engine).
+                std::vector<uint16_t> fused_streams_ip = streams_init;
+                std::vector<float> fused_pw_ip = post_w_init;
+                std::vector<uint16_t> fused_normed_ip(T * H);
+                ihc_post_norm_add_and_next_pre_collapse_rmsnorm_cpu(
+                    fused_streams_ip, branch_out, add_span, pnw_span, fused_pw_ip, fused_streams_ip,
+                    next_hc_fn, next_hc_base, next_hc_scale, nnw_span,
+                    fused_normed_ip, fused_pw_ip, T, H, C);
+                Q4_TEST_CHECK(fused_streams_ip == ref_streams);
+                Q4_TEST_CHECK(fused_normed_ip == ref_next_normed);
+                Q4_TEST_CHECK(fused_pw_ip == ref_next_pw);
+            }
+        }
+    }
+
+    // 3) Adaptive IndexPool prefill score cap selection and 640 MiB scratch pool fit.
+    {
+        EnvRestoreGuard guard("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+
+        // Unset / invalid env -> std::nullopt (adaptive mode).
+        ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+        Q4_TEST_CHECK(!hy41_parse_explicit_indexpool_score_cap_bytes_from_env().has_value());
+        for (const char* bad : {"", "16", "31", "257", "512", "-32", "64MiB", "abc"}) {
+            ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", bad, 1);
+            Q4_TEST_CHECK(!hy41_parse_explicit_indexpool_score_cap_bytes_from_env().has_value());
+        }
+
+        // Valid explicit env values [32, 256] -> present with exact byte count.
+        for (size_t mib : {size_t{32}, size_t{64}, size_t{128}, size_t{256}}) {
+            ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", std::to_string(mib).c_str(), 1);
+            const auto parsed = hy41_parse_explicit_indexpool_score_cap_bytes_from_env();
+            Q4_TEST_CHECK(parsed.has_value() && *parsed == (mib << 20));
+        }
+        ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", " 128 ", 1);
+        {
+            const auto parsed = hy41_parse_explicit_indexpool_score_cap_bytes_from_env();
+            Q4_TEST_CHECK(parsed.has_value() && *parsed == (size_t{128} << 20));
+        }
+        ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+
+        // Adaptive thresholds when no explicit cap is provided:
+        // <= 32768 groups (<= 128K ctx) -> 32 MiB; > 32768 groups (> 128K ctx) -> 128 MiB.
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(0u, std::nullopt) ==
+                      (size_t{32} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(16384u, std::nullopt) ==
+                      (size_t{32} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(32768u, std::nullopt) ==
+                      (size_t{32} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(32769u, std::nullopt) ==
+                      (size_t{128} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(65536u, std::nullopt) ==
+                      (size_t{128} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(131072u, std::nullopt) ==
+                      (size_t{128} << 20));
+        Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(262144u, std::nullopt) ==
+                      (size_t{128} << 20));
+
+        // Explicit overrides are honored unconditionally at both short and long contexts.
+        for (size_t mib : {size_t{32}, size_t{64}, size_t{128}, size_t{256}}) {
+            const size_t cap = mib << 20;
+            Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(1024u, cap) == cap);
+            Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(32768u, cap) == cap);
+            Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(32769u, cap) == cap);
+            Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(131072u, cap) == cap);
+            Q4_TEST_CHECK(hy41_select_adaptive_indexpool_score_cap_bytes(262144u, cap) == cap);
+        }
+
+        // Verify 128 MiB adaptive score cap fits completely inside the default 640 MiB scratch pool
+        // at max prefill chunk (1536 tokens) with zero extra VRAM.
+        Q4_TEST_CHECK(compute_hy41_min_scratch_bytes(kHy41SafePrefillChunk, size_t{128} << 20) ==
+                      kHy41DefaultScratchBytes);
+        Hy41EngineConfig adaptive_cfg{};
+        adaptive_cfg.max_batched_tokens = kHy41SafePrefillChunk;
+        adaptive_cfg.prefill_indexpool_score_cap_bytes = 0u;
+        const auto adaptive_plan = plan_hy41_engine_memory(adaptive_cfg);
+        Q4_TEST_CHECK(adaptive_plan.min_scratch_bytes == kHy41DefaultScratchBytes);
+        Q4_TEST_CHECK(adaptive_plan.scratch_arena_bytes == kHy41DefaultScratchBytes);
+
+        // BackendConfig -> Hy41EngineConfig leaves score cap at 0u (adaptive) when env is unset,
+        // and propagates explicit env override when set.
+        BackendConfig bcfg{};
+        bcfg.dry_run = true;
+        Q4_TEST_CHECK(to_hy41_engine_config(bcfg).prefill_indexpool_score_cap_bytes == 0u);
+        ::setenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB", "64", 1);
+        Q4_TEST_CHECK(to_hy41_engine_config(bcfg).prefill_indexpool_score_cap_bytes ==
+                      (size_t{64} << 20));
+        ::unsetenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2211,6 +2883,11 @@ int main(int argc, char** argv) {
     runner.add("engram_pipeline_cpu", test_engram_pipeline_cpu);
     runner.add("vision_and_mrope_3d_cpu", test_vision_and_mrope_3d_cpu);
     runner.add("dfly2_cpu", test_dfly2_cpu);
+    runner.add("hy41_admission", test_hy41_admission);
+    runner.add("hy41_runtime_config", test_hy41_runtime_config);
     runner.add("hy41_backend_dry_run_and_swa_manager", test_hy41_backend_dry_run_and_swa_manager);
+    runner.add("hy41_indexpool_workspace_and_stage_profile", test_hy41_indexpool_workspace_and_stage_profile);
+    runner.add("hy41_prefill_batch_and_dfly2_grouping", test_hy41_prefill_batch_and_dfly2_grouping);
+    runner.add("hy41_fused_ihc_and_adaptive_cap", test_hy41_fused_ihc_and_adaptive_cap);
     return runner.run_all();
 }

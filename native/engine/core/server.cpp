@@ -3,6 +3,7 @@
 #include "engine/core/json.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -14,6 +15,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <stdexcept>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -24,6 +26,51 @@ namespace q4::engine {
 using namespace http_detail;
 
 namespace {
+
+// Use the TCP peer. A client can supply arbitrary forwarding headers.
+ClientEndpoint socket_peer(int fd) {
+    sockaddr_storage addr{};
+    socklen_t len = sizeof(addr);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return {};
+    char ip[INET6_ADDRSTRLEN]{};
+    if (addr.ss_family == AF_INET) {
+        const auto& v4 = reinterpret_cast<const sockaddr_in&>(addr);
+        if (::inet_ntop(AF_INET, &v4.sin_addr, ip, sizeof(ip))) return {ip, ntohs(v4.sin_port)};
+    } else if (addr.ss_family == AF_INET6) {
+        const auto& v6 = reinterpret_cast<const sockaddr_in6&>(addr);
+        if (::inet_ntop(AF_INET6, &v6.sin6_addr, ip, sizeof(ip))) return {ip, ntohs(v6.sin6_port)};
+    }
+    return {};
+}
+
+LogRecord request_log(const HttpRequest& req, std::string_view id,
+                      std::optional<size_t> prompt_tokens = {}) {
+    LogRecord rec{};
+    rec.req_id = id;
+    rec.method = req.method;
+    rec.path = req.path;
+    rec.peer = req.peer;
+    rec.prompt_tokens = prompt_tokens;
+    // Retain only the first product and version, omitting comments and device details.
+    const auto ua = trim_ows(req.header("user-agent")).substr(0, 128);
+    rec.user_agent = ua.substr(0, ua.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-/"));
+    return rec;
+}
+
+void log_generation_stats(LogRecord& rec, const GenerationResult& res) {
+    rec.prompt_tokens = res.prompt_tokens;
+    rec.completion_tokens = res.completion_tokens;
+    rec.prefix_matched = res.prefix_matched_tokens;
+    rec.finish_reason = res.finish_reason;
+    rec.queue_wait_ms = res.queue_wait_ms;
+    rec.prefill_recompute_tokens = res.prefill_recompute_tokens;
+    rec.tokenize_ms = res.tokenize_ms;
+    rec.first_step_ms = res.first_step_ms;
+    rec.first_token_callback_ms = res.first_token_callback_ms;
+    if (res.completion_tokens > 0 && res.ttft_ms > 0.0) rec.ttft_ms = res.ttft_ms;
+    if (res.completion_tokens > 1 && res.tpot_ms > 0.0) rec.decode_tok_s = 1000.0 / res.tpot_ms;
+}
 
 struct StreamErrorSlot {
     int status_code = 0;
@@ -263,7 +310,8 @@ struct HttpServer::ConnState {
 // -----------------------------------------------------------------------------
 
 HttpServer::HttpServer(HttpServerConfig config)
-    : cfg_(std::move(config)), start_time_(std::chrono::steady_clock::now()) {
+    : cfg_(std::move(config)), log_format_(cfg_.log_format), model_limit_(cfg_.max_model_len),
+      start_time_(std::chrono::steady_clock::now()) {
     const uint64_t ts = static_cast<uint64_t>(
         std::chrono::system_clock::now().time_since_epoch().count());
     instance_nonce_ = ts ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
@@ -271,6 +319,43 @@ HttpServer::HttpServer(HttpServerConfig config)
 
 HttpServer::~HttpServer() {
     stop();
+}
+
+void HttpServer::set_admin_handler(std::string key, AdminHandler handler) {
+    if (is_running() || key.empty() || key == cfg_.api_key ||
+        key.find_first_of(" \t\r\n") != std::string::npos) {
+        throw std::invalid_argument("Set a separate admin key before starting the server");
+    }
+    admin_key_ = std::move(key);
+    admin_handler_ = std::move(handler);
+}
+
+SamplingParams HttpServer::sampling_defaults() const {
+    std::lock_guard lock(callback_mutex_);
+    return cfg_.default_sampling;
+}
+
+void HttpServer::publish_defaults(const SamplingParams& sampling, LogFormat format, size_t limit) {
+    std::lock_guard lock(callback_mutex_);
+    cfg_.default_sampling.temperature = sampling.temperature;
+    cfg_.default_sampling.top_p = sampling.top_p;
+    cfg_.default_sampling.top_k = sampling.top_k;
+    log_format_.store(format);
+    model_limit_.store(limit);
+}
+
+void HttpServer::with_drained_backend(const std::function<void()>& apply) {
+    if (draining_.exchange(true)) throw std::runtime_error("An update is already running");
+    struct Resume {
+        std::atomic<bool>& flag;
+        ~Resume() { flag.store(false); }
+    } resume{draining_};
+    std::unique_lock lock(backend_access_, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(100))) {
+        if (is_shutting_down()) throw std::runtime_error("Shutdown interrupted the update");
+    }
+    if (is_shutting_down()) throw std::runtime_error("Server is shutting down");
+    apply();
 }
 
 void HttpServer::set_completion_handler(CompletionHandler handler) {
@@ -517,14 +602,17 @@ std::string HttpServer::format_metrics_prometheus() const {
     return out;
 }
 
-HttpResponse HttpServer::handle_health() const {
+bool HttpServer::backend_healthy() const {
     HealthProvider hp;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
         hp = health_provider_;
     }
-    const bool shutting_down = shutting_down_.load(std::memory_order_acquire);
-    const bool ready = !shutting_down && (hp ? hp() : true);
+    return !hp || hp();
+}
+
+HttpResponse HttpServer::handle_health() const {
+    const bool ready = !is_shutting_down() && backend_healthy();
     HttpResponse r;
     r.status_code = ready ? 200 : 503;
     r.status_text = ready ? "OK" : "Service Unavailable";
@@ -579,6 +667,11 @@ HttpResponse HttpServer::handle_models() const {
     r.status_code = 200;
     r.status_text = "OK";
     r.content_type = "application/json";
+    if (const size_t limit = model_limit_.load(); limit > 0) {
+        r.body = "{\"object\":\"list\",\"data\":[" +
+                 build_model_object_json(cfg_.model_id, cfg_.model_id, unix_now(), limit) + "]}";
+        return r;
+    }
     r.body = "{\"object\":\"list\",\"data\":[" +
              build_model_object_json(cfg_.model_id, cfg_.model_id, unix_now()) + "]}";
     return r;
@@ -597,6 +690,11 @@ HttpResponse HttpServer::handle_model_by_id(std::string_view id) {
     HttpResponse r;
     r.status_code = 200;
     r.status_text = "OK";
+    if (const size_t limit = model_limit_.load(); limit > 0) {
+        r.content_type = "application/json";
+        r.body = build_model_object_json(cfg_.model_id, cfg_.model_id, unix_now(), limit);
+        return r;
+    }
     r.content_type = "application/json";
     r.body = build_model_object_json(cfg_.model_id, cfg_.model_id, unix_now());
     return r;
@@ -676,6 +774,7 @@ std::string HttpServer::resolve_request_id(const HttpRequest& req) {
 
 std::string HttpServer::resolve_cors_origin(const HttpRequest* req, bool& emit_vary) const {
     emit_vary = false;
+    if (req && req->path.starts_with("/admin/")) return {};
     const std::string_view configured = trim_ws(cfg_.cors_origin);
     if (configured.empty()) {
         return {};
@@ -737,7 +836,7 @@ void HttpServer::finalize_response(const HttpRequest* req,
 }
 
 void HttpServer::emit_log(const LogRecord& rec, std::string_view text_fallback) const {
-    if (cfg_.log_format == LogFormat::Json) {
+    if (log_format() == LogFormat::Json) {
         write_log_line(stderr, format_log_json(rec));
     } else if (!text_fallback.empty()) {
         write_log_line(stderr, text_fallback);
@@ -762,27 +861,22 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
                                                  void* pre_parsed_json,
                                                  int client_fd,
                                                  std::string_view request_id) {
+    CompletionRequest parsed;
     const auto req_t0 = std::chrono::steady_clock::now();
     auto log_sync_cmpl = [&](const HttpResponse& resp,
                              const GenerationResult* res_ptr = nullptr,
                              std::string_view err_type_override = {}) {
-        if (cfg_.log_format != LogFormat::Json) return;
-        LogRecord rec{};
+        if (log_format() != LogFormat::Json) return;
+        LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_for_status(resp.status_code);
         rec.event = "request";
-        rec.req_id = request_id;
-        rec.method = req.method;
-        rec.path = req.path;
         rec.status = resp.status_code;
         rec.latency_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
                 .count();
         rec.stream = false;
         if (res_ptr != nullptr) {
-            rec.prompt_tokens = res_ptr->prompt_tokens;
-            rec.completion_tokens = res_ptr->completion_tokens;
-            rec.prefix_matched = res_ptr->prefix_matched_tokens;
-            rec.finish_reason = res_ptr->finish_reason;
+            log_generation_stats(rec, *res_ptr);
         }
         if (!err_type_override.empty()) {
             rec.error_type = err_type_override;
@@ -791,8 +885,7 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
         }
         emit_log(rec);
     };
-    CompletionRequest parsed;
-    parsed.sampling = cfg_.default_sampling;
+    parsed.sampling = sampling_defaults();
     parsed.request_id.assign(request_id.data(), request_id.size());
     std::string err;
     int err_status = 400;
@@ -830,14 +923,16 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
     GenerationResult res;
     try {
         res = handler(parsed, StreamCallback{});
+    } catch (const std::invalid_argument& e) {
+        requests_error_.fetch_add(1, std::memory_order_relaxed);
+        auto r = json_error(400, "Bad Request", e.what());
+        log_sync_cmpl(r);
+        return r;
     } catch (const std::exception& e) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = e.what();
@@ -847,12 +942,9 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
         return r;
     } catch (...) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = "unknown exception";
@@ -892,27 +984,22 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
                                                       void* pre_parsed_json,
                                                       int client_fd,
                                                       std::string_view request_id) {
+    ChatCompletionRequest parsed;
     const auto req_t0 = std::chrono::steady_clock::now();
     auto log_sync_chat = [&](const HttpResponse& resp,
                              const GenerationResult* res_ptr = nullptr,
                              std::string_view err_type_override = {}) {
-        if (cfg_.log_format != LogFormat::Json) return;
-        LogRecord rec{};
+        if (log_format() != LogFormat::Json) return;
+        LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_for_status(resp.status_code);
         rec.event = "request";
-        rec.req_id = request_id;
-        rec.method = req.method;
-        rec.path = req.path;
         rec.status = resp.status_code;
         rec.latency_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
                 .count();
         rec.stream = false;
         if (res_ptr != nullptr) {
-            rec.prompt_tokens = res_ptr->prompt_tokens;
-            rec.completion_tokens = res_ptr->completion_tokens;
-            rec.prefix_matched = res_ptr->prefix_matched_tokens;
-            rec.finish_reason = res_ptr->finish_reason;
+            log_generation_stats(rec, *res_ptr);
             rec.tool_calls = res_ptr->tool_calls.size();
         }
         if (!err_type_override.empty()) {
@@ -922,8 +1009,7 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
         }
         emit_log(rec);
     };
-    ChatCompletionRequest parsed;
-    parsed.sampling = cfg_.default_sampling;
+    parsed.sampling = sampling_defaults();
     parsed.request_id.assign(request_id.data(), request_id.size());
     std::string err;
     int err_status = 400;
@@ -969,14 +1055,16 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
                            : (reasoning_handler
                                   ? reasoning_handler(parsed, ReasoningStreamCallback{})
                                   : handler(parsed, StreamCallback{}));
+    } catch (const std::invalid_argument& e) {
+        requests_error_.fetch_add(1, std::memory_order_relaxed);
+        auto r = json_error(400, "Bad Request", e.what());
+        log_sync_chat(r);
+        return r;
     } catch (const std::exception& e) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = e.what();
@@ -986,12 +1074,9 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
         return r;
     } catch (...) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = "unknown exception";
@@ -1038,28 +1123,23 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
                                            void* pre_parsed_json,
                                            int client_fd,
                                            std::string_view request_id) {
+    CompletionRequest parsed;
     const auto req_t0 = std::chrono::steady_clock::now();
     auto log_stream_cmpl = [&](int status,
                                const GenerationResult* res_ptr = nullptr,
                                std::string_view err_type_override = {},
                                std::string_view level_override = {}) {
-        if (cfg_.log_format != LogFormat::Json) return;
-        LogRecord rec{};
+        if (log_format() != LogFormat::Json) return;
+        LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_override.empty() ? level_for_status(status) : level_override;
         rec.event = "request";
-        rec.req_id = request_id;
-        rec.method = req.method;
-        rec.path = req.path;
         rec.status = status;
         rec.latency_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
                 .count();
         rec.stream = true;
         if (res_ptr != nullptr) {
-            rec.prompt_tokens = res_ptr->prompt_tokens;
-            rec.completion_tokens = res_ptr->completion_tokens;
-            rec.prefix_matched = res_ptr->prefix_matched_tokens;
-            rec.finish_reason = res_ptr->finish_reason;
+            log_generation_stats(rec, *res_ptr);
         }
         if (!err_type_override.empty()) {
             rec.error_type = err_type_override;
@@ -1068,8 +1148,7 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
         }
         emit_log(rec);
     };
-    CompletionRequest parsed;
-    parsed.sampling = cfg_.default_sampling;
+    parsed.sampling = sampling_defaults();
     parsed.request_id.assign(request_id.data(), request_id.size());
     std::string err;
     int err_status = 400;
@@ -1152,13 +1231,16 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
             return send_comp_chunk(delta, "");
         });
     } catch (const std::exception& e) {
+        if (!sse.headers_sent() && dynamic_cast<const std::invalid_argument*>(&e)) {
+            requests_error_.fetch_add(1, std::memory_order_relaxed);
+            set_stream_error(400, "Bad Request", e.what());
+            log_stream_cmpl(400);
+            return;
+        }
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = sse.headers_sent() ? 200 : 500;
         erec.error_type = "server_error";
         erec.message = e.what();
@@ -1173,12 +1255,9 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
         return;
     } catch (...) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = sse.headers_sent() ? 200 : 500;
         erec.error_type = "server_error";
         erec.message = "unknown exception";
@@ -1230,6 +1309,10 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
         tpot_ms = ttft_ms;
     }
     record_latency_stats(ttft_ms, tpot_ms);
+    if (saw_first_tok) {
+        res.ttft_ms = ttft_ms;
+        res.tpot_ms = tpot_ms;
+    }
     const int final_status =
         (!sse.headers_sent() && force_cancel_.load(std::memory_order_acquire)) ? 503 : 200;
     log_stream_cmpl(final_status, &res);
@@ -1240,28 +1323,23 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
                                                 void* pre_parsed_json,
                                                 int client_fd,
                                                 std::string_view request_id) {
+    ChatCompletionRequest parsed;
     const auto req_t0 = std::chrono::steady_clock::now();
     auto log_stream_chat = [&](int status,
                                const GenerationResult* res_ptr = nullptr,
                                std::string_view err_type_override = {},
                                std::string_view level_override = {}) {
-        if (cfg_.log_format != LogFormat::Json) return;
-        LogRecord rec{};
+        if (log_format() != LogFormat::Json) return;
+        LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_override.empty() ? level_for_status(status) : level_override;
         rec.event = "request";
-        rec.req_id = request_id;
-        rec.method = req.method;
-        rec.path = req.path;
         rec.status = status;
         rec.latency_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
                 .count();
         rec.stream = true;
         if (res_ptr != nullptr) {
-            rec.prompt_tokens = res_ptr->prompt_tokens;
-            rec.completion_tokens = res_ptr->completion_tokens;
-            rec.prefix_matched = res_ptr->prefix_matched_tokens;
-            rec.finish_reason = res_ptr->finish_reason;
+            log_generation_stats(rec, *res_ptr);
             rec.tool_calls = res_ptr->tool_calls.size();
         }
         if (!err_type_override.empty()) {
@@ -1271,8 +1349,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         }
         emit_log(rec);
     };
-    ChatCompletionRequest parsed;
-    parsed.sampling = cfg_.default_sampling;
+    parsed.sampling = sampling_defaults();
     parsed.request_id.assign(request_id.data(), request_id.size());
     std::string err;
     int err_status = 400;
@@ -1398,13 +1475,16 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
             });
         }
     } catch (const std::exception& e) {
+        if (!sse.headers_sent() && dynamic_cast<const std::invalid_argument*>(&e)) {
+            requests_error_.fetch_add(1, std::memory_order_relaxed);
+            set_stream_error(400, "Bad Request", e.what());
+            log_stream_chat(400);
+            return;
+        }
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = sse.headers_sent() ? 200 : 500;
         erec.error_type = "server_error";
         erec.message = e.what();
@@ -1419,12 +1499,9 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         return;
     } catch (...) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id, parsed.log_prompt_tokens);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = sse.headers_sent() ? 200 : 500;
         erec.error_type = "server_error";
         erec.message = "unknown exception";
@@ -1491,6 +1568,10 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         tpot_ms = ttft_ms;
     }
     record_latency_stats(ttft_ms, tpot_ms);
+    if (saw_first_tok) {
+        res.ttft_ms = ttft_ms;
+        res.tpot_ms = tpot_ms;
+    }
     const int final_status =
         (!sse.headers_sent() && force_cancel_.load(std::memory_order_acquire)) ? 503 : 200;
     log_stream_chat(final_status, &res);
@@ -1505,13 +1586,10 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     const std::string request_id = resolve_request_id(req);
     auto finish = [&](HttpResponse resp, bool emit_req_log = true) -> HttpResponse {
         finalize_response(&req, resp, request_id);
-        if (emit_req_log && cfg_.log_format == LogFormat::Json) {
-            LogRecord rec{};
+        if (emit_req_log && log_format() == LogFormat::Json) {
+            LogRecord rec = request_log(req, request_id);
             rec.level = level_for_status(resp.status_code);
             rec.event = "request";
-            rec.req_id = request_id;
-            rec.method = req.method;
-            rec.path = req.path;
             rec.status = resp.status_code;
             rec.latency_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
@@ -1529,8 +1607,30 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             return finish(json_error(413, "Payload Too Large", "body exceeds limit"));
         }
+        if (req.path.starts_with("/admin/")) {
+            if (!admin_handler_ || (req.peer.ip != "127.0.0.1" && req.peer.ip != "::1" &&
+                                    req.peer.ip != "::ffff:127.0.0.1")) {
+                requests_error_.fetch_add(1, std::memory_order_relaxed);
+                return finish(json_error(404, "Not Found", "unknown endpoint"));
+            }
+            const auto auth = req.header("authorization");
+            if (!auth.starts_with("Bearer ") || !constant_time_equals(auth.substr(7), admin_key_)) {
+                requests_error_.fetch_add(1, std::memory_order_relaxed);
+                return finish(make_unauthorized_response());
+            }
+            return finish(admin_handler_(req));
+        }
         if (req.method == "OPTIONS") {
             return finish(handle_options(req));
+        }
+        std::shared_lock access(backend_access_, std::defer_lock);
+        if (admin_handler_ && (draining_.load() || !access.try_lock() || blocked_.load())) {
+            requests_error_.fetch_add(1, std::memory_order_relaxed);
+            requests_rejected_503_.fetch_add(1, std::memory_order_relaxed);
+            auto busy = json_error(503, "Service Unavailable",
+                                   blocked_.load() ? "backend unavailable" : "configuration update in progress");
+            busy.extra_headers.emplace_back("Retry-After", "1");
+            return finish(std::move(busy));
         }
         if (!is_auth_exempt(req) && !is_authorized(req)) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
@@ -1574,11 +1674,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             if (req.method != "GET") return finish(json_error(405, "Method Not Allowed", "expected GET"));
             return finish(handle_metrics());
         }
-        if (is_shutting_down() && req.method == "POST" &&
-            (req.path == "/v1/completions" || req.path == "/v1/chat/completions")) {
+        if (req.method == "POST" &&
+            (req.path == "/v1/completions" || req.path == "/v1/chat/completions") &&
+            (is_shutting_down() || !backend_healthy())) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             requests_rejected_503_.fetch_add(1, std::memory_order_relaxed);
-            auto resp = json_error(503, "Service Unavailable", "server is shutting down");
+            auto resp = json_error(503, "Service Unavailable",
+                                   is_shutting_down() ? "server is shutting down" : "backend unavailable");
             resp.extra_headers.emplace_back(
                 "Retry-After", std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
             return finish(std::move(resp));
@@ -1595,12 +1697,9 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         return finish(json_error(404, "Not Found", "unknown endpoint"));
     } catch (const std::exception& e) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = e.what();
@@ -1608,12 +1707,9 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         return finish(json_error(500, "Internal Server Error", e.what()));
     } catch (...) {
         requests_error_.fetch_add(1, std::memory_order_relaxed);
-        LogRecord erec{};
+        LogRecord erec = request_log(req, request_id);
         erec.level = "error";
         erec.event = "handler_error";
-        erec.req_id = request_id;
-        erec.method = req.method;
-        erec.path = req.path;
         erec.status = 500;
         erec.error_type = "server_error";
         erec.message = "unknown exception";
@@ -1704,11 +1800,12 @@ void HttpServer::send_early_response(int fd,
                                      bool non_blocking_best_effort) {
     const std::string rid = generate_request_id();
     finalize_response(nullptr, resp, rid);
-    if (cfg_.log_format == LogFormat::Json) {
+    if (log_format() == LogFormat::Json) {
         LogRecord rec{};
         rec.level = level_for_status(resp.status_code);
         rec.event = "request";
         rec.req_id = rid;
+        rec.peer = socket_peer(fd);
         rec.status = resp.status_code;
         rec.latency_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - read_start)
@@ -1750,11 +1847,12 @@ void HttpServer::reject_connection_503(int fd, std::string_view reason) {
         "Retry-After", std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
     const std::string rid = generate_request_id();
     finalize_response(nullptr, r, rid);
-    if (cfg_.log_format == LogFormat::Json) {
+    if (log_format() == LogFormat::Json) {
         LogRecord rec{};
         rec.level = "error";
         rec.event = "request";
         rec.req_id = rid;
+        rec.peer = socket_peer(fd);
         rec.status = 503;
         rec.error_type = default_error_type(503);
         rec.message = reason;
@@ -1768,6 +1866,7 @@ void HttpServer::reject_connection_503(int fd, std::string_view reason) {
 bool HttpServer::dispatch_connection_request(ConnState& conn) {
     const int fd = conn.fd;
     HttpRequest& req = conn.req;
+    if (log_format() == LogFormat::Json || req.path.starts_with("/admin/")) req.peer = socket_peer(fd);
     const std::string_view body_view =
         conn.scan.is_chunked
             ? std::string_view(req.body)
@@ -1811,13 +1910,10 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             HttpResponse unauth = make_unauthorized_response();
             finalize_response(&req, unauth, request_id);
-            if (cfg_.log_format == LogFormat::Json) {
-                LogRecord rec{};
+            if (log_format() == LogFormat::Json) {
+                LogRecord rec = request_log(req, request_id);
                 rec.level = "warn";
                 rec.event = "request";
-                rec.req_id = request_id;
-                rec.method = req.method;
-                rec.path = req.path;
                 rec.status = 401;
                 rec.latency_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -1828,9 +1924,27 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
             }
             return finish_or_keep_alive(unauth);
         }
-        if (is_shutting_down()) {
-            reject_connection_503(fd, "server is shutting down");
-            return false;
+        // Hold through the final SSE callback. The admin thread can only
+        // replace device resources after every request has released its lease.
+        std::shared_lock access(backend_access_, std::defer_lock);
+        const bool updating = admin_handler_ && (draining_.load() || !access.try_lock() || blocked_.load());
+        if (updating || is_shutting_down() || !backend_healthy()) {
+            requests_total_.fetch_add(1, std::memory_order_relaxed);
+            requests_error_.fetch_add(1, std::memory_order_relaxed);
+            requests_rejected_503_.fetch_add(1, std::memory_order_relaxed);
+            auto resp = json_error(503, "Service Unavailable",
+                                   is_shutting_down() ? "server is shutting down" : "backend unavailable");
+            resp.extra_headers.emplace_back(
+                "Retry-After", std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
+            finalize_response(&req, resp, request_id);
+            if (log_format() == LogFormat::Json) {
+                auto rec = request_log(req, request_id);
+                rec.level = "error";
+                rec.status = 503;
+                rec.error_type = default_error_type(503);
+                emit_log(rec);
+            }
+            return finish_or_keep_alive(resp);
         }
         json::Value root;
         std::string jerr;
@@ -1843,13 +1957,10 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
                           : std::string_view(jerr);
             HttpResponse bad = json_error(400, "Bad Request", err_msg);
             finalize_response(&req, bad, request_id);
-            if (cfg_.log_format == LogFormat::Json) {
-                LogRecord rec{};
+            if (log_format() == LogFormat::Json) {
+                LogRecord rec = request_log(req, request_id);
                 rec.level = level_for_status(400);
                 rec.event = "request";
-                rec.req_id = request_id;
-                rec.method = req.method;
-                rec.path = req.path;
                 rec.status = 400;
                 rec.latency_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -1868,6 +1979,12 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
 
             const auto* sv = root.find("stream");
             const bool is_stream = (sv && sv->is_bool() && *sv->as_bool());
+            if (log_format() == LogFormat::Json) {
+                auto rec = request_log(req, request_id);
+                rec.event = "request_started";
+                rec.stream = is_stream;
+                emit_log(rec);
+            }
             if (is_stream) {
                 SseWriter sse([this, fd](std::string_view sv_data) { return send_all(fd, sv_data); },
                               true);
@@ -2735,7 +2852,8 @@ void HttpServer::accept_loop() {
                 }
                 if (rem < min_rem) min_rem = rem;
             }
-            wait_ms = static_cast<int>(std::clamp<int64_t>(min_rem, 1, 50));
+            wait_ms =
+                (min_rem == 0) ? 0 : static_cast<int>(std::clamp<int64_t>(min_rem, 1, 50));
         }
 
         const int n_ev = ::epoll_wait(epoll_fd_, events.data(), kMaxEpollEvents, wait_ms);
@@ -2834,10 +2952,7 @@ void HttpServer::accept_loop() {
         (void)fd;
         if (!conn) continue;
         if (!conn->buffer.empty()) {
-            HttpResponse r = json_error(503, "Service Unavailable", "server is shutting down");
-            r.extra_headers.emplace_back(
-                "Retry-After", std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
-            send_early_response(conn->fd, std::move(r), conn->read_start, true);
+            reject_connection_503(conn->fd, "server is shutting down");
         }
         close_io_conn(std::move(conn), true);
     }

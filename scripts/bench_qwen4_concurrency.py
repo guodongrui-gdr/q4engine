@@ -31,6 +31,17 @@ DEFAULT_MAX_BATCH_SIZE = 32
 DEFAULT_MAX_KV_PAGES = 512
 DEFAULT_MAX_RESIDENT_STATES = 64
 DEFAULT_DFLASH_BLOCK_SIZE = 8
+ALLOWED_SERVER_ENV_KEYS = frozenset(
+    {
+        "Q4_DFLASH_STOCH_BATCH_GATE",
+        "Q4_DFLASH_GREEDY_BATCH_GATE",
+        "Q4_DFLASH_STOCH_GATE_MIN_B",
+        "Q4_DFLASH_STOCH_GATE_MODE",
+        "Q4_DFLASH_PROBE_INTERVAL",
+        "Q4_DFLASH_RAGGED_KB",
+        "Q4_DFLASH_B2_BLK8",
+    }
+)
 
 clock = time.perf_counter
 TASKS = [
@@ -405,6 +416,30 @@ def nonblank_path(value):
     return value
 
 
+def parse_server_env(items):
+    if items is None:
+        return {}
+    if isinstance(items, dict):
+        pairs = list(items.items())
+    else:
+        pairs = []
+        for item in items:
+            if not isinstance(item, str) or "=" not in item:
+                raise ValueError(f"invalid --server-env {item!r}: expected KEY=VAL")
+            pairs.append(item.split("=", 1))
+    parsed = {}
+    for key, value in pairs:
+        if key not in ALLOWED_SERVER_ENV_KEYS:
+            raise ValueError(
+                f"disallowed --server-env key {key!r}; allowed: "
+                f"{', '.join(sorted(ALLOWED_SERVER_ENV_KEYS))}"
+            )
+        if not isinstance(value, str) or not value or any(c in value for c in ("\r", "\n", "\x00")):
+            raise ValueError(f"invalid --server-env value for {key!r}")
+        parsed[key] = value
+    return dict(sorted(parsed.items()))
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -459,7 +494,18 @@ def parse_args(argv=None):
         action="store_true",
         help="Send four separate waves per round. Time each from the final request byte.",
     )
+    parser.add_argument(
+        "--server-env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help=(
+            "Repeatable allowlisted Qwen4 DFlash strategy env var "
+            f"({', '.join(sorted(ALLOWED_SERVER_ENV_KEYS))})."
+        ),
+    )
     args = parser.parse_args(argv)
+    args.server_env = parse_server_env(args.server_env)
     if args.model is None:
         args.model = os.environ.get("Q4_MODEL_DIR", "").strip()
     if not args.model:
@@ -608,14 +654,17 @@ def run(kind, args):
         dflash_block_size=args.dflash_block_size,
         disable_mixed_batch=args.disable_mixed_batch,
     )
+    server_env = parse_server_env(getattr(args, "server_env", None))
     env = {k: v for k, v in os.environ.items() if not k.startswith("Q4_")}
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
         filter(None, [str(server.parent), env.get("LD_LIBRARY_PATH")])
     )
+    env.update(server_env)
     out = dict(
         kind=kind,
         server_args=cmd,
+        server_env=server_env,
         tasks=TASKS,
         max_tokens=args.max_tokens,
         synchronized=args.synchronized,
@@ -678,6 +727,8 @@ def summarize(ar, df):
     no_mixing = ar.get("disable_mixed_batch", False)
     if no_mixing != df.get("disable_mixed_batch", False):
         raise RuntimeError("Inconsistent mixed batch settings")
+    if ar.get("server_env", {}) != df.get("server_env", {}):
+        raise RuntimeError("Inconsistent server environment settings")
     rows = []
     for a, d in zip(ar["bench"], df["bench"], strict=True):
         if any(a[k] != d[k] for k in ("temperature", "concurrency", "requests")):

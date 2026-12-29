@@ -95,14 +95,10 @@ struct DFlashDecodeBuffers {
 #if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
 
 inline DFlashAdaptiveConfig make_dflash_adaptive_config_from_env() noexcept {
-    DFlashAdaptiveConfig cfg{};
-    if (const char* v = std::getenv("Q4_DFLASH_PROBE_INTERVAL")) {
-        const int parsed = std::atoi(v);
-        if (parsed >= 1 && parsed <= 1024) {
-            cfg.probe_interval = parsed;
-        }
-    }
-    return cfg;
+    return parse_dflash_adaptive_config(
+        std::getenv("Q4_DFLASH_PROBE_INTERVAL"),
+        std::getenv("Q4_DFLASH_STOCH_GATE_MODE"),
+        std::getenv("Q4_DFLASH_STOCH_GATE_MIN_B"));
 }
 
 struct MixedH2DSlabWriter {
@@ -143,8 +139,9 @@ inline SchedulerConfig make_local_scheduler_config(const BackendConfig& cfg) {
     sc.decode_recent_grace_steps = cfg.decode_recent_grace_steps;
     sc.short_prefill_fast_tokens = cfg.short_prefill_fast_tokens;
     sc.short_prefill_first = cfg.short_prefill_first;
+    sc.allow_mixed_steps = cfg.enable_mixed_batch;
     sc.max_seq_len = cfg.max_seq_len;
-    sc.mtp_depth = std::min<size_t>(cfg.mtp_depth, kMaxMtpDepth);
+    sc.mtp_depth = cfg.speculation_enabled ? std::min<size_t>(cfg.mtp_depth, kMaxMtpDepth) : 0u;
     if (cfg.max_batch_size >= 64u && cfg.max_resident_states >= 64u &&
         std::find(sc.cuda_graph_buckets.begin(), sc.cuda_graph_buckets.end(), size_t{64}) ==
             sc.cuda_graph_buckets.end()) {
@@ -339,6 +336,7 @@ struct Q4EngineBackend::WorkerContext {
     const bool cache_packed_hidden;
     const bool penalty_graph_enabled;
     const bool mixed_ar_enabled;
+    const bool mixed_fold_n1_env;
     const size_t spec_adaptive_max_k;
     const size_t spec_drafter_pool_cap;
     const bool df_hybrid_spec_active;
@@ -416,6 +414,9 @@ struct Q4EngineBackend::WorkerContext {
 
     detail::DFlashDecodeBuffers<RequestState> df_groups;
 
+    // Batch-level stochastic DFlash2 fallback step counter.
+    uint64_t dflash_batch_fallbacks_total = 0;
+
     // Admission planning buffers.
     std::vector<std::shared_ptr<RequestState>> to_admit;
     std::vector<std::shared_ptr<RequestState>> pending_admissions;
@@ -447,6 +448,7 @@ struct Q4EngineBackend::WorkerContext {
                                 detail::env_flag_default_on("Q4_PENALTY_GRAPH")),
           mixed_ar_enabled(cfg.enable_cuda_graphs && unify_mixed_temp_env &&
                            detail::env_flag_default_on("Q4_DFLASH_MIXED_AR")),
+          mixed_fold_n1_env(detail::env_flag_default_on("Q4_QWEN4_MIXED_FOLD_N1")),
           spec_adaptive_max_k(effective_adaptive_mtp_depth(cfg)),
           spec_drafter_pool_cap(std::max<size_t>(cfg.max_batch_size, 4u)),
           df_hybrid_spec_active(df_hybrid_spec_env &&
@@ -460,7 +462,7 @@ struct Q4EngineBackend::WorkerContext {
         adm_cfg.enable_lpm = cfg.enable_lpm_admission;
         adm_cfg.short_prefill_first = cfg.short_prefill_first;
         adm_cfg.prefix_coalesce_min_tokens = cfg.prefix_coalesce_min_tokens;
-        adm_cfg.kv_admission_watermark = cfg.kv_admission_watermark;
+        adm_cfg.kv_admission_watermark = cfg.admission_watermark();
     }
 };
 

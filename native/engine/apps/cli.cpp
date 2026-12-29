@@ -288,8 +288,8 @@ static void print_usage(std::ostream& os) {
        << "  --mtp-depth <0.." << kMaxMtpDepth << ">            MTP speculative draft depth (default: " << def.mtp_depth << ")\n"
        << "  --dflash-model <path>         DFlash2 speculative drafter directory (or Q4_DFLASH_MODEL_DIR; mutually exclusive with --mtp-depth > 0)\n"
        << "  --dflash-block-size <2..16>   DFlash2 speculative block size (default: " << def.dflash_block_size << ")\n"
-       << "  --kv-cache-dtype <bf16|nvfp4> Global KV cache dtype for Muse Glimmer (default: " << def.kv_cache_dtype << ")\n"
-       << "  --max-kv-pages <N>            Planned QSA KV pages (default: " << kDefaultMaxKvPages << ")\n"
+       << "  --kv-cache-dtype <bf16|nvfp4|fp8> Global KV cache dtype (nvfp4 for Muse, fp8 for Hy4.1; default: " << def.kv_cache_dtype << ")\n"
+       << "  --max-kv-pages <N>            Planned KV cache pages (default: " << kDefaultMaxKvPages << ")\n"
        << "  --max-resident-states <N>     Planned resident GDN/Conv/PLE slots (default: " << kDefaultMaxResidentStates << ")\n"
        << "  --scratch-bytes <N>           Scratch arena bytes (default: " << kDefaultScratchArenaBytes << ")\n"
        << "  --l2-kv-cache-gb <float>      L2 Host RAM KV/State cache GiB in [0.0, 1024.0] (default: 0.0, disabled)\n"
@@ -394,11 +394,13 @@ int main(int argc, char** argv) {
             opts.index_path_explicit = true;
         }
     }
+    bool dflash_model_from_env = false;
     if (!opts.dflash_model_dir_explicit && opts.mtp_depth == 0) {
         if (const char* env_dflash = std::getenv("Q4_DFLASH_MODEL_DIR");
             env_dflash != nullptr && env_dflash[0] != '\0') {
             opts.dflash_model_dir = env_dflash;
             opts.dflash_model_dir_explicit = true;
+            dflash_model_from_env = true;
         }
     }
 
@@ -424,6 +426,14 @@ int main(int argc, char** argv) {
 
     const ModelSpec spec = resolve_model_spec(bcfg.model_dir, bcfg.architecture);
     cold_start.config_ms = startup_timer.lap_ms();
+    if (dflash_model_from_env &&
+        (spec.arch == ModelArchitecture::Hy41Flash ||
+         spec.arch == ModelArchitecture::MuseGlimmer)) {
+        // Do not inherit Q4_DFLASH_MODEL_DIR into Hy4.1 or Muse unless explicitly passed.
+        opts.dflash_model_dir.clear();
+        opts.dflash_model_dir_explicit = false;
+        bcfg.dflash_model_dir.clear();
+    }
     if (opts.kv_cache_dtype_explicit && opts.kv_cache_dtype == "fp8" &&
         spec.arch != ModelArchitecture::Hy41Flash) {
         cli::emit_error(opts.json,

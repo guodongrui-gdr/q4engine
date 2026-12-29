@@ -1,6 +1,7 @@
 #include "engine/models/muse/cuda_backend.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -54,6 +55,35 @@ void test_kv_dtype_env_fallback_and_setter() {
            "explicit setter overrides env fallback back to Bf16");
 
     ::unsetenv("Q4_MUSE_KV_DTYPE");
+}
+
+void test_muse_live_kv_admission() {
+    GenerationRequest request{};
+    request.prompt_ids.resize(kMusePageTokens - 1);
+    request.max_tokens = 1;
+    expect(muse_request_kv_pages(request) == 1, "prompt and output exactly fill one KV page");
+    request.max_tokens = 2;
+    expect(muse_request_kv_pages(request) == 2, "output crosses the page boundary");
+
+    expect(muse_can_admit_kv(10, 0, 9, 0.5), "idle worker can exceed the soft watermark");
+    expect(!muse_can_admit_kv(10, 0, 10, 0), "one page stays pinned for graph padding");
+    expect(!muse_can_admit_kv(10, 10, 1, 0), "full pool cannot admit another page");
+    expect(muse_can_admit_kv(10, 2, 2, 0.2), "small requests bypass the soft limit");
+    expect(!muse_can_admit_kv(10, 8, 2, 0.2), "small requests obey the physical limit");
+    expect(muse_can_admit_kv(10, 2, 7, 0), "zero watermark permits all remaining pages");
+    expect(!muse_can_admit_kv(10, 2, 8, 0), "zero watermark still protects the pad page");
+
+    BackendConfig cfg{};
+    cfg.kv_admission_watermark = 0.9;
+    expect(!cfg.live_watermark && cfg.admission_watermark() == 0.9,
+           "static configuration has no live controller");
+    cfg.live_watermark = std::make_shared<std::atomic<double>>(0.5);
+    const auto worker = cfg;
+    expect(!muse_can_admit_kv(10, 2, 4, worker.admission_watermark()),
+           "live watermark defers a large request while busy");
+    cfg.live_watermark->store(0.7);
+    expect(muse_can_admit_kv(10, 2, 4, worker.admission_watermark()),
+           "worker observes the raised watermark at the exact reservation boundary");
 }
 
 void test_to_muse_engine_config_mapping() {
@@ -494,6 +524,7 @@ void test_dflash2_verify_selection_and_verifiers() {
 
 int main() {
     test_kv_dtype_env_fallback_and_setter();
+    test_muse_live_kv_admission();
     test_to_muse_engine_config_mapping();
     test_muse_budget_from_engine();
     test_registry_registration_and_device_guard();

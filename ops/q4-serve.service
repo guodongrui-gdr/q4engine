@@ -64,7 +64,7 @@ ExecStartPre=/bin/sh -c 'test -r "$1/tokenizer.json" || test -r "$1/tokenizer-co
 # To cap auto-sized KV pages, also add --max-kv-pages ${Q4_MAX_KV_PAGES} below.
 # Optional architecture / DFlash2 / KV-tier flags supported by q4_serve:
 #   --index ${Q4_WEIGHTS_INDEX}   Optional explicit weight index (omit to auto-scan *.safetensors)
-#   --arch <name>                 Override auto-detected architecture (e.g. qwen4, muse_glimmer)
+#   --arch <name>                 Override auto-detected architecture (e.g. qwen4, muse_glimmer, hy_v4_flash)
 #   --dflash-model <dir>          DFlash2 drafter directory (mutually exclusive with --mtp-depth > 0)
 #   --dflash-block-size <2..16>   DFlash2 speculative block size (default: 8; 16 for Muse)
 #   --l2-kv-cache-gb <float>      L2 Host RAM KV/State tier GiB in [0.0, 1024.0] (or Q4_L2_KV_CACHE_GB)
@@ -72,7 +72,7 @@ ExecStartPre=/bin/sh -c 'test -r "$1/tokenizer.json" || test -r "$1/tokenizer-co
 #   --l2-write-through / --no-l2-write-through   (toggle background backup to host RAM cache)
 #   --l4-kv-endpoint <host:port>  Optional L4 remote LAN SSD node endpoint
 #   --l4-bandwidth-mbps <float>   L4 LAN bandwidth MB/s (default: 100.0)
-#   --kv-cache-dtype <bf16|nvfp4> Global KV cache dtype for Muse Glimmer (default: bf16)
+#   --kv-cache-dtype <bf16|nvfp4|fp8> KV cache dtype (Muse Glimmer: bf16|nvfp4; Hy4.1: fp8)
 # Security setup template (do not place # comments inside backslash-continued ExecStart):
 #   --api-key ${Q4_API_KEY} \          # prefer Q4_API_KEY env var in /etc/default/q4-serve (0600)
 #   --cors-origin "${Q4_CORS_ORIGIN}" \ # tighten from default '*' (or "" to disable ACAO)

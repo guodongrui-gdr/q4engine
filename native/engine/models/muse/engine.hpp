@@ -129,7 +129,7 @@ struct MuseEngineConfig {
     size_t scratch_bytes = 0;           // 0 => auto-size exact minimum temporary memory pool for max_batched_tokens
     MuseGlobalKvDtype global_kv_dtype = MuseGlobalKvDtype::Bf16;
     bool enable_cuda_graphs = true;
-    bool use_w4a4_mlp = true;           // use SM120a W4A4 Fused MLP (mxf4nvf4 M<=32, cublasLt M>32)
+    bool use_w4a4_mlp = true;           // use fused W4A4 MLP (small-M kernel up to threshold, cuBLASLt above)
     size_t w4a4_min_m = 1;              // unify ALL M=1..4096 on QAT-native W4A4 (overridable via Q4_MUSE_W4A4_MIN_M)
     double gpu_memory_utilization = 0.0; // 0 => fixed max_kv_pages; [0.10..0.98] => auto-size KV
     bool max_kv_pages_explicit = false;
@@ -467,6 +467,9 @@ public:
     explicit MuseEngine(MuseEngineConfig cfg);
     ~MuseEngine();
 
+    // The caller drains requests and resets all session metadata before replacing KV storage.
+    void reconfigure_runtime(MuseEngineConfig next);
+
     MuseEngine(const MuseEngine&) = delete;
     MuseEngine& operator=(const MuseEngine&) = delete;
 
@@ -508,6 +511,14 @@ public:
                        nv_bfloat16* logits_out,
                        int32_t* token_ids_out,
                        cudaStream_t stream = nullptr);
+
+    // Fused W4A16 lm_head + top-K (k <= 64) for mixed prefill+decode steps with
+    // penalty-free stochastic sampling, without writing full [num_emit, 202048] logits to VRAM.
+    void forward_mixed_topk(const MuseForwardInputs& in,
+                            float* topk_vals_out,
+                            int32_t* topk_ids_out,
+                            int top_k = 64,
+                            cudaStream_t stream = nullptr);
 
     void forward_decode(const MuseForwardInputs& in,
                         nv_bfloat16* logits_out,

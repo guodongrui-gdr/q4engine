@@ -49,6 +49,192 @@ std::string_view mode_name(BenchMode m) noexcept {
     return "all";
 }
 
+std::string format_token_len(size_t tokens) {
+    constexpr size_t kMiB = 1024ULL * 1024ULL;
+    constexpr size_t kKiB = 1024ULL;
+    if (tokens >= kMiB && tokens % kMiB == 0) {
+        return std::to_string(tokens / kMiB) + "M";
+    }
+    if (tokens >= kKiB && tokens % kKiB == 0) {
+        return std::to_string(tokens / kKiB) + "K";
+    }
+    return std::to_string(tokens);
+}
+
+bool parse_token_len_arg(std::string_view raw, size_t& out, std::string& err, const char* flag) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) {
+        err = std::string("empty token length in ") + flag;
+        return false;
+    }
+    size_t mult = 1;
+    std::string_view digits = raw;
+    const char last = raw.back();
+    if (last == 'K' || last == 'k') {
+        mult = 1024ULL;
+        digits.remove_suffix(1);
+    } else if (last == 'M' || last == 'm') {
+        mult = 1024ULL * 1024ULL;
+        digits.remove_suffix(1);
+    }
+    if (digits.empty()) {
+        err = std::string("invalid token length in ") + flag + ": " + std::string(raw);
+        return false;
+    }
+    std::string digits_str(digits);
+    size_t base = 0;
+    if (!cli_common::parse_size_arg(digits_str.c_str(), base, err, flag)) {
+        return false;
+    }
+    if (base == 0) {
+        err = std::string(flag) + " entries must be >= 1: " + std::string(raw);
+        return false;
+    }
+    if (base > std::numeric_limits<size_t>::max() / mult) {
+        err = std::string("token length overflow in ") + flag + ": " + std::string(raw);
+        return false;
+    }
+    out = base * mult;
+    return true;
+}
+
+bool parse_token_lens_csv(const char* raw,
+                          std::vector<size_t>& out,
+                          std::string& err,
+                          const char* flag) {
+    out.clear();
+    if (raw == nullptr || raw[0] == '\0') {
+        err = std::string("invalid ") + flag + ": must be a non-empty comma-separated list";
+        return false;
+    }
+    const std::string_view csv(raw);
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        const std::string_view item = comma == std::string_view::npos
+                                          ? csv.substr(pos)
+                                          : csv.substr(pos, comma - pos);
+        size_t val = 0;
+        if (!parse_token_len_arg(item, val, err, flag)) {
+            return false;
+        }
+        out.push_back(val);
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    if (out.empty()) {
+        err = std::string("invalid ") + flag + ": must not be empty";
+        return false;
+    }
+    return true;
+}
+
+bool parse_inc_cases_csv(const char* raw, std::vector<IncrementalCase>& out, std::string& err) {
+    out.clear();
+    if (raw == nullptr || raw[0] == '\0') {
+        err = "invalid --inc-cases: must be a non-empty comma-separated list of history+append pairs";
+        return false;
+    }
+    const std::string_view csv(raw);
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        std::string_view item = comma == std::string_view::npos
+                                    ? csv.substr(pos)
+                                    : csv.substr(pos, comma - pos);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) {
+            item.remove_prefix(1);
+        }
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) {
+            item.remove_suffix(1);
+        }
+        if (item.empty()) {
+            err = std::string("empty entry in --inc-cases: ") + raw;
+            return false;
+        }
+        const size_t plus = item.find('+');
+        if (plus == std::string_view::npos || item.find('+', plus + 1) != std::string_view::npos) {
+            err = std::string("invalid --inc-cases entry (expected history+append): ") +
+                  std::string(item);
+            return false;
+        }
+        size_t base_tokens = 0;
+        size_t append_tokens = 0;
+        if (!parse_token_len_arg(item.substr(0, plus), base_tokens, err, "--inc-cases") ||
+            !parse_token_len_arg(item.substr(plus + 1), append_tokens, err, "--inc-cases")) {
+            return false;
+        }
+        if (base_tokens > std::numeric_limits<size_t>::max() - append_tokens) {
+            err = std::string("token length overflow in --inc-cases: ") + std::string(item);
+            return false;
+        }
+        IncrementalCase c{};
+        c.name = format_token_len(base_tokens) + "+" + format_token_len(append_tokens);
+        c.base_tokens = base_tokens;
+        c.append_tokens = append_tokens;
+        out.push_back(std::move(c));
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    if (out.empty()) {
+        err = "invalid --inc-cases: must not be empty";
+        return false;
+    }
+    return true;
+}
+
+std::vector<ColdCase> resolve_cold_cases(const BenchOptions& opts) {
+    std::vector<ColdCase> out;
+    if (!opts.cold_lens.empty()) {
+        out.reserve(opts.cold_lens.size());
+        for (size_t len : opts.cold_lens) {
+            out.push_back(ColdCase{format_token_len(len), len});
+        }
+        return out;
+    }
+    out.reserve(kCoreColdCases.size());
+    for (const auto& c : kCoreColdCases) {
+        out.push_back(ColdCase{c.first, c.second});
+    }
+    return out;
+}
+
+std::vector<IncrementalCase> resolve_incremental_cases(const BenchOptions& opts) {
+    if (!opts.inc_cases.empty()) {
+        return opts.inc_cases;
+    }
+    if (opts.inc_history_lens.empty() && opts.inc_append_lens.empty()) {
+        std::vector<IncrementalCase> defaults;
+        defaults.reserve(kCoreIncCases.size());
+        for (const auto& c : kCoreIncCases) {
+            defaults.push_back(IncrementalCase{c.first, c.second, 512u});
+        }
+        return defaults;
+    }
+    std::vector<size_t> histories = opts.inc_history_lens;
+    if (histories.empty()) {
+        histories = {32768u, 131072u, 524288u};
+    }
+    std::vector<size_t> appends = opts.inc_append_lens;
+    if (appends.empty()) {
+        appends = {512u};
+    }
+    std::vector<IncrementalCase> out;
+    out.reserve(histories.size() * appends.size());
+    for (size_t h : histories) {
+        for (size_t a : appends) {
+            out.push_back(IncrementalCase{
+                format_token_len(h) + "+" + format_token_len(a), h, a});
+        }
+    }
+    return out;
+}
+
 bool parse_batches_arg(const char* raw, std::vector<size_t>& out, std::string& err) {
     out.clear();
     if (raw == nullptr || raw[0] == '\0') {
@@ -227,6 +413,30 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
             if (!v) return false;
             if (!parse_batches_arg(v, opts.batches, err)) return false;
             opts.batches_explicit = true;
+        } else if (arg == "--inc-history-lens") {
+            const char* v = need_val();
+            if (!v) return false;
+            if (!parse_token_lens_csv(v, opts.inc_history_lens, err, "--inc-history-lens")) {
+                return false;
+            }
+        } else if (arg == "--inc-append-lens") {
+            const char* v = need_val();
+            if (!v) return false;
+            if (!parse_token_lens_csv(v, opts.inc_append_lens, err, "--inc-append-lens")) {
+                return false;
+            }
+        } else if (arg == "--inc-cases") {
+            const char* v = need_val();
+            if (!v) return false;
+            if (!parse_inc_cases_csv(v, opts.inc_cases, err)) {
+                return false;
+            }
+        } else if (arg == "--cold-lens") {
+            const char* v = need_val();
+            if (!v) return false;
+            if (!parse_token_lens_csv(v, opts.cold_lens, err, "--cold-lens")) {
+                return false;
+            }
         } else if (arg == "--prompt-len") {
             const char* v = need_val();
             if (!v) return false;
@@ -279,6 +489,7 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
             const char* v = need_val();
             if (!v) return false;
             if (!parse_size_arg(v, opts.max_kv_pages, err, "--max-kv-pages")) return false;
+            opts.max_kv_pages_explicit = true;
         } else if (arg == "--max-resident-states") {
             const char* v = need_val();
             if (!v) return false;
@@ -346,15 +557,51 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
             opts.index_path_explicit = true;
         }
     }
-    if (!opts.dflash_model_dir_explicit && opts.mode != BenchMode::Muse && opts.mtp_depth == 0) {
+    bool dflash_model_from_env = false;
+    if (!opts.dflash_model_dir_explicit &&
+        opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41 &&
+        opts.mtp_depth == 0) {
         if (const char* env_dflash = std::getenv("Q4_DFLASH_MODEL_DIR");
             env_dflash != nullptr && env_dflash[0] != '\0') {
             opts.dflash_model_dir = env_dflash;
             opts.dflash_model_dir_explicit = true;
+            dflash_model_from_env = true;
         }
     }
-    if ((opts.seed || opts.repeat || opts.warmup) && opts.mode != BenchMode::MtpReal) {
-        err = "--seed, --repeat and --warmup require --mode mtp-real or dflash-real";
+    if (dflash_model_from_env && (!opts.model_dir.empty() || !opts.architecture.empty())) {
+        const ModelSpec spec = resolve_model_spec(opts.model_dir, opts.architecture);
+        if (spec.arch == ModelArchitecture::Hy41Flash ||
+            spec.arch == ModelArchitecture::MuseGlimmer) {
+            // Do not inherit Q4_DFLASH_MODEL_DIR into Hy4.1 or Muse unless explicitly passed.
+            opts.dflash_model_dir.clear();
+            opts.dflash_model_dir_explicit = false;
+        }
+    }
+    if (!opts.inc_cases.empty() &&
+        (!opts.inc_history_lens.empty() || !opts.inc_append_lens.empty())) {
+        err = "--inc-cases is mutually exclusive with --inc-history-lens and --inc-append-lens";
+        return false;
+    }
+    if (!opts.inc_history_lens.empty() || !opts.inc_append_lens.empty()) {
+        const std::vector<size_t> default_histories = {32768u, 131072u, 524288u};
+        const std::vector<size_t> default_appends = {512u};
+        const auto& hs = opts.inc_history_lens.empty() ? default_histories : opts.inc_history_lens;
+        const auto& as = opts.inc_append_lens.empty() ? default_appends : opts.inc_append_lens;
+        for (size_t h : hs) {
+            for (size_t a : as) {
+                if (h > std::numeric_limits<size_t>::max() - a) {
+                    err = "incremental history + append token length overflow";
+                    return false;
+                }
+            }
+        }
+    }
+    if ((opts.seed || opts.warmup) && opts.mode != BenchMode::MtpReal) {
+        err = "--seed and --warmup require --mode mtp-real or dflash-real";
+        return false;
+    }
+    if (opts.repeat && opts.mode != BenchMode::MtpReal && opts.mode != BenchMode::Incremental) {
+        err = "--repeat requires --mode mtp-real, dflash-real, or incremental";
         return false;
     }
     if (opts.mode == BenchMode::MtpReal && !opts.batches_explicit) {
@@ -407,25 +654,29 @@ void print_usage(std::ostream& os) {
        << "                                Benchmark suite selection (default: all; dflash-real aliases mtp-real with --dflash-model)\n"
        << "  --json                        Emit JSON report (and JSON error envelopes on failure)\n"
        << "  --profile-stages              Collect per-stage CUDA-Event micro-profile breakdown (live CUDA mode)\n"
-       << "  --seed <N>                    Nonnegative int64 base + lane, reused across mtp-real/dflash-real waves\n"
-       << "  --warmup <N>                  Untimed full waves per shape per phase in mtp-real/dflash-real (0..1000)\n"
-       << "                                Replaces the default two-token wave, independent of --warmup-steps\n"
-       << "  --repeat <N>                  Timed waves per shape in mtp-real/dflash-real (1..1000, default 1)\n"
-       << "  --allow-tie-mismatch          Allow benign BF16 tie flips in mtp-real/hybrid-spec (strict prompts & ,, still fail)\n"
+       << "  --seed <N>                    Nonnegative int64 base + lane, reused across mtp-real/dflash-real trials\n"
+       << "  --warmup <N>                  Untimed full trials per shape per phase in mtp-real/dflash-real (0..1000)\n"
+       << "                                Replaces the default two-token trial, independent of --warmup-steps\n"
+       << "  --repeat <N>                  Timed repetitions per case in mtp-real/dflash-real/incremental (1..1000, default 1)\n"
+       << "  --allow-tie-mismatch          Allow benign BF16 tie flips in mtp-real/hybrid-spec (strict prompts & repeated \",,\" still fail)\n"
        << "  --mtp-depth <0.." << kMaxMtpDepth << ">            MTP speculative draft depth (default: " << def.mtp_depth << ")\n"
        << "  --dflash-model <path>         DFlash2 speculative drafter directory (or Q4_DFLASH_MODEL_DIR; mutually exclusive with --mtp-depth > 0)\n"
        << "  --dflash-block-size <2..16>   DFlash2 speculative block size (default: " << def.dflash_block_size << ")\n"
-       << "  --kv-cache-dtype <bf16|nvfp4> Global KV cache dtype for Muse Glimmer (default: " << def.kv_cache_dtype << ")\n"
+       << "  --kv-cache-dtype <bf16|nvfp4|fp8> Global KV cache dtype (nvfp4 for Muse, fp8 for Hy4.1; default: " << def.kv_cache_dtype << ")\n"
        << "  --decode-steps <N>            Decode steps per concurrency point (default: " << def.decode_steps << ")\n"
-       << "  --batches <csv>               Batch sizes for decode/soak sweep (default: 1,2,4,8,16,32)\n"
+       << "  --batches <csv>               Batch sizes for decode/soak sweep (default: 1,2,4,8,16,32; mtp-real/dflash-real: 1,4,8,16; hy41: 1,2,4)\n"
+       << "  --cold-lens <csv>             Custom prompt lengths for cold prefill (supports K/M suffixes, e.g. 132096,175104,147456)\n"
+       << "  --inc-history-lens <csv>      History lengths for incremental prefill (supports K/M suffixes, e.g. 64K,128K,256K,512K)\n"
+       << "  --inc-append-lens <csv>       Append lengths for incremental prefill (supports K/M suffixes; Cartesian product with --inc-history-lens)\n"
+       << "  --inc-cases <csv>             Explicit history+append pairs for incremental prefill (e.g. 128K+1K,174080+1K; mutually exclusive with --inc-history-lens/--inc-append-lens)\n"
        << "  --prompt-len <N>              Prompt length for decode sweep (default: " << def.prompt_len << ")\n"
        << "  --prompt-preset <P>           Decode prompt preset for --mode muse: synthetic|real (default: " << def.prompt_preset << ")\n"
        << "  --warmup-steps <N>            Warmup decode steps before timed suites (default: " << def.warmup_steps << ")\n"
        << "  --mixed-temperature           dflash-real only, --temperature > 0, batches >= 2. Even lanes greedy, odd lanes sample\n"
-       << "  --temperature <float>         Sampling temperature >= 0 for mtp-real/hybrid-spec/soak (default: 0.0)\n"
-       << "  --top-p <float>               Top-p nucleus in (0,1] for mtp-real/hybrid-spec/soak (default: 1.0)\n"
-       << "  --top-k <int>                 Top-k filter for mtp-real/hybrid-spec/soak, -1 disables (default: " << def.top_k << ")\n"
-       << "  --max-kv-pages <N>            Planned QSA KV pages (default: " << kDefaultMaxKvPages << ")\n"
+       << "  --temperature <float>         Sampling temperature >= 0 for mtp-real/dflash-real/hybrid-spec/multi-concurrency-soak (default: 0.0)\n"
+       << "  --top-p <float>               Top-p nucleus in (0,1] for mtp-real/dflash-real/hybrid-spec/multi-concurrency-soak (default: 1.0)\n"
+       << "  --top-k <int>                 Top-k filter for mtp-real/dflash-real/hybrid-spec/multi-concurrency-soak, -1 disables (default: " << def.top_k << ")\n"
+       << "  --max-kv-pages <N>            Planned KV cache pages (default: " << kDefaultMaxKvPages << ")\n"
        << "  --max-resident-states <N>     Planned resident GDN/Conv/PLE slots (default: " << kDefaultMaxResidentStates << ")\n"
        << "  --scratch-bytes <N>           Scratch arena bytes (default: " << kDefaultScratchArenaBytes << ")\n"
        << "  --l2-kv-cache-gb <float>      L2 Host RAM KV/State cache GiB in [0.0, 1024.0] (default: 0.0, disabled)\n"

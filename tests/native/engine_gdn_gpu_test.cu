@@ -5964,6 +5964,219 @@ int main() {
         std::cout << "[PASS] fused Cluster-DSMEM multi-step verify (14 configs 0-ULP + CUDA Graph)\n";
     }
 
+    // ------------------------------------------------------------------------
+    // Verify launch_gdn_chunked_prefill_cp and launch_gdn_chunked_prefill_cp_fused_norm
+    // produce bit-exact results with cp_ws.U_tmp == nullptr && cp_ws.W_tmp == nullptr
+    // across chunk counts {1, 4, 8, 10, 12, 16} (covering both [7, 11] local and wide kernels,
+    // and both Splits=5 and Splits=4 fixup paths) and leave poisoned legacy buffers untouched.
+    // ------------------------------------------------------------------------
+    {
+        constexpr int kMaxChunks = 16;
+        constexpr int kMaxToks = kMaxChunks * gdn::kGdnChunkSize;  // 1024
+        constexpr int kMaxSeqs = 4;
+
+        float* d_G = nullptr;
+        float* d_dH = nullptr;
+        float* d_U_poison = nullptr;
+        float* d_W_poison = nullptr;
+        float* d_Qe = nullptr;
+        float* d_Ol = nullptr;
+        float* d_H_ref = nullptr;
+        float* d_H_null = nullptr;
+        __nv_bfloat16* d_q = nullptr;
+        __nv_bfloat16* d_k = nullptr;
+        __nv_bfloat16* d_v = nullptr;
+        __nv_bfloat16* d_z = nullptr;
+        __nv_bfloat16* d_nw = nullptr;
+        __nv_bfloat16* d_stage_ref = nullptr;
+        __nv_bfloat16* d_stage_null = nullptr;
+        __nv_bfloat16* d_gated_ref = nullptr;
+        __nv_bfloat16* d_gated_null = nullptr;
+        float* d_g = nullptr;
+        float* d_b = nullptr;
+        std::int32_t* d_cu = nullptr;
+        std::int32_t* d_co = nullptr;
+        std::int32_t* d_ci = nullptr;
+        bool* d_hi = nullptr;
+
+        const std::size_t uw_elems =
+            std::size_t(kMaxChunks) * gdn::kGdnNumVHeads * gdn::kGdnChunkSize * gdn::kGdnHeadDim;
+        CHECK_CUDA(cudaMalloc(&d_G, std::size_t(kMaxChunks) * gdn::kGdnRecurrentStateElems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_dH, std::size_t(kMaxChunks) * gdn::kGdnRecurrentStateElems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_U_poison, uw_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_W_poison, uw_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_Qe, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_Ol, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_H_ref, std::size_t(kMaxSeqs) * gdn::kGdnRecurrentStateElems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_H_null, std::size_t(kMaxSeqs) * gdn::kGdnRecurrentStateElems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, std::size_t(kMaxToks) * gdn::kGdnQDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_k, std::size_t(kMaxToks) * gdn::kGdnKDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_v, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_z, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_nw, std::size_t(gdn::kGdnHeadDim) * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_stage_ref, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_stage_null, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_gated_ref, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_gated_null, std::size_t(kMaxToks) * gdn::kGdnVDim * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_g, std::size_t(kMaxToks) * gdn::kGdnNumVHeads * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_b, std::size_t(kMaxToks) * gdn::kGdnNumVHeads * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cu, std::size_t(kMaxSeqs + 1) * sizeof(std::int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_co, std::size_t(kMaxSeqs + 1) * sizeof(std::int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_ci, std::size_t(kMaxSeqs) * sizeof(std::int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_hi, std::size_t(kMaxSeqs) * sizeof(bool)));
+
+        auto q_f = make_random_bf16_f32(rng, std::size_t(kMaxToks) * gdn::kGdnQDim, 0.08f);
+        auto k_f = make_random_bf16_f32(rng, std::size_t(kMaxToks) * gdn::kGdnKDim, 0.08f);
+        auto v_f = make_random_bf16_f32(rng, std::size_t(kMaxToks) * gdn::kGdnVDim, 0.25f);
+        auto z_f = make_random_bf16_f32(rng, std::size_t(kMaxToks) * gdn::kGdnVDim, 0.8f);
+        auto nw_f = make_random_bf16_f32(rng, gdn::kGdnHeadDim, 0.2f);
+        for (float& x : nw_f) x = ref::bf16_round(x + 1.0f);
+        std::uniform_real_distribution<float> gd(0.85f, 0.99f), bd(0.1f, 0.8f);
+        std::vector<float> g_fv(std::size_t(kMaxToks) * gdn::kGdnNumVHeads);
+        std::vector<float> b_fv(std::size_t(kMaxToks) * gdn::kGdnNumVHeads);
+        for (float& x : g_fv) x = gd(rng);
+        for (float& x : b_fv) x = bd(rng);
+        std::vector<float> init_h(std::size_t(kMaxSeqs) * gdn::kGdnRecurrentStateElems);
+        for (float& x : init_h) x = st_dist(rng);
+
+        const auto q_bf = to_bf16_vec(q_f), k_bf = to_bf16_vec(k_f), v_bf = to_bf16_vec(v_f);
+        const auto z_bf = to_bf16_vec(z_f), nw_bf = to_bf16_vec(nw_f);
+        CHECK_CUDA(cudaMemcpyAsync(d_q, q_bf.data(), q_bf.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_k, k_bf.data(), k_bf.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_v, v_bf.data(), v_bf.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_z, z_bf.data(), z_bf.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_nw, nw_bf.data(), nw_bf.size() * 2, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_g, g_fv.data(), g_fv.size() * 4, cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_b, b_fv.data(), b_fv.size() * 4, cudaMemcpyHostToDevice, stream));
+
+        std::vector<std::uint8_t> expected_u(uw_elems * sizeof(float), 0xA5u);
+        std::vector<std::uint8_t> expected_w(uw_elems * sizeof(float), 0x5Au);
+        std::vector<std::uint8_t> got_u(uw_elems * sizeof(float));
+        std::vector<std::uint8_t> got_w(uw_elems * sizeof(float));
+
+        const int chunk_counts[] = {1, 4, 8, 10, 12, 16};
+        for (int chunks : chunk_counts) {
+            // Exercise both Splits=5 (num_seqs <= 3) and Splits=4 (num_seqs == 4) when chunks >= 4.
+            const int num_seqs = (chunks == 1) ? 1 : ((chunks == 4 || chunks == 10 || chunks == 16) ? 4 : 2);
+            std::vector<std::int32_t> cu(std::size_t(num_seqs + 1), 0);
+            std::vector<std::int32_t> co(std::size_t(num_seqs + 1), 0);
+            std::vector<std::int32_t> ci(std::size_t(num_seqs), 0);
+            std::vector<bool> hi(std::size_t(num_seqs), false);
+
+            const int base_chunks = chunks / num_seqs;
+            int rem_chunks = chunks % num_seqs;
+            for (int s = 0; s < num_seqs; ++s) {
+                const int sc = base_chunks + (rem_chunks > 0 ? 1 : 0);
+                if (rem_chunks > 0) --rem_chunks;
+                // Make last chunk of each sequence non-aligned (partial) to test tail masking.
+                const int slen = sc * gdn::kGdnChunkSize - ((s % 2 == 0) ? 7 : 3);
+                cu[std::size_t(s + 1)] = cu[std::size_t(s)] + slen;
+                co[std::size_t(s + 1)] = co[std::size_t(s)] + sc;
+                ci[std::size_t(s)] = s;
+                hi[std::size_t(s)] = (s % 2 == 0);
+            }
+            const int total_toks = cu.back();
+            std::vector<std::uint8_t> hi_bytes(static_cast<std::size_t>(num_seqs), 0u);
+            for (int s = 0; s < num_seqs; ++s) hi_bytes[std::size_t(s)] = hi[std::size_t(s)] ? 1u : 0u;
+
+            CHECK_CUDA(cudaMemcpyAsync(d_cu, cu.data(), cu.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_co, co.data(), co.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_ci, ci.data(), ci.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_hi, hi_bytes.data(), hi_bytes.size(), cudaMemcpyHostToDevice, stream));
+
+            gdn::GdnCpWorkspace ws_ref{d_G, d_dH, d_U_poison, d_W_poison, d_Qe, d_Ol};
+            gdn::GdnCpWorkspace ws_null{d_G, d_dH, nullptr, nullptr, d_Qe, d_Ol};
+            gdn::GdnRecurrentStateDesc sd_ref{d_H_ref, static_cast<std::int64_t>(gdn::kGdnRecurrentStateElems)};
+            gdn::GdnRecurrentStateDesc sd_null{d_H_null, static_cast<std::int64_t>(gdn::kGdnRecurrentStateElems)};
+
+            const std::size_t state_bytes =
+                std::size_t(num_seqs) * gdn::kGdnRecurrentStateElems * sizeof(float);
+            const std::size_t out_bytes =
+                std::size_t(total_toks) * gdn::kGdnVDim * sizeof(__nv_bfloat16);
+
+            // 1. launch_gdn_chunked_prefill_cp: poisoned U_tmp/W_tmp vs nullptr U_tmp/W_tmp.
+            CHECK_CUDA(cudaMemsetAsync(d_U_poison, 0xA5, uw_elems * sizeof(float), stream));
+            CHECK_CUDA(cudaMemsetAsync(d_W_poison, 0x5A, uw_elems * sizeof(float), stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_H_ref, init_h.data(), state_bytes, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_H_null, init_h.data(), state_bytes, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_stage_ref, 0x33, out_bytes, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_stage_null, 0x44, out_bytes, stream));
+
+            gdn::launch_gdn_chunked_prefill_cp(
+                d_q, d_k, d_v, d_g, d_b, d_H_ref, sd_ref, d_cu, d_co, d_ci, d_hi,
+                num_seqs, chunks, ws_ref, d_stage_ref, stream, gdn::kGdnScale);
+            gdn::launch_gdn_chunked_prefill_cp(
+                d_q, d_k, d_v, d_g, d_b, d_H_null, sd_null, d_cu, d_co, d_ci, d_hi,
+                num_seqs, chunks, ws_null, d_stage_null, stream, gdn::kGdnScale);
+
+            std::vector<__nv_bfloat16> h_core_ref(std::size_t(total_toks) * gdn::kGdnVDim);
+            std::vector<__nv_bfloat16> h_core_null(std::size_t(total_toks) * gdn::kGdnVDim);
+            std::vector<float> h_H_ref(std::size_t(num_seqs) * gdn::kGdnRecurrentStateElems);
+            std::vector<float> h_H_null(std::size_t(num_seqs) * gdn::kGdnRecurrentStateElems);
+            CHECK_CUDA(cudaMemcpyAsync(h_core_ref.data(), d_stage_ref, out_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_core_null.data(), d_stage_null, out_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_H_ref.data(), d_H_ref, state_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_H_null.data(), d_H_null, state_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_u.data(), d_U_poison, uw_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_w.data(), d_W_poison, uw_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            check_true(std::memcmp(h_core_null.data(), h_core_ref.data(), out_bytes) == 0,
+                       "GDN CP null U_tmp/W_tmp out_core bit-exact");
+            check_true(std::memcmp(h_H_null.data(), h_H_ref.data(), state_bytes) == 0,
+                       "GDN CP null U_tmp/W_tmp final_state bit-exact");
+            check_true(std::memcmp(got_u.data(), expected_u.data(), uw_elems * sizeof(float)) == 0,
+                       "GDN CP leaves U_tmp untouched");
+            check_true(std::memcmp(got_w.data(), expected_w.data(), uw_elems * sizeof(float)) == 0,
+                       "GDN CP leaves W_tmp untouched");
+
+            // 2. launch_gdn_chunked_prefill_cp_fused_norm: poisoned U_tmp/W_tmp vs nullptr U_tmp/W_tmp.
+            CHECK_CUDA(cudaMemcpyAsync(d_H_ref, init_h.data(), state_bytes, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_H_null, init_h.data(), state_bytes, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_gated_ref, 0x55, out_bytes, stream));
+            CHECK_CUDA(cudaMemsetAsync(d_gated_null, 0x66, out_bytes, stream));
+
+            gdn::launch_gdn_chunked_prefill_cp_fused_norm(
+                d_q, d_k, d_v, d_g, d_b, d_z, d_nw,
+                d_H_ref, sd_ref, d_cu, d_co, d_ci, d_hi, num_seqs, chunks, ws_ref,
+                d_stage_ref, d_gated_ref, stream, gdn::kGdnVDim, gdn::kGdnScale, gdn::kGdnNormEps);
+            gdn::launch_gdn_chunked_prefill_cp_fused_norm(
+                d_q, d_k, d_v, d_g, d_b, d_z, d_nw,
+                d_H_null, sd_null, d_cu, d_co, d_ci, d_hi, num_seqs, chunks, ws_null,
+                d_stage_null, d_gated_null, stream, gdn::kGdnVDim, gdn::kGdnScale, gdn::kGdnNormEps);
+
+            CHECK_CUDA(cudaMemcpyAsync(h_core_ref.data(), d_gated_ref, out_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_core_null.data(), d_gated_null, out_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_H_ref.data(), d_H_ref, state_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_H_null.data(), d_H_null, state_bytes, cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_u.data(), d_U_poison, uw_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(got_w.data(), d_W_poison, uw_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            check_true(std::memcmp(h_core_null.data(), h_core_ref.data(), out_bytes) == 0,
+                       "GDN CP fused_norm null U_tmp/W_tmp out_gated bit-exact");
+            check_true(std::memcmp(h_H_null.data(), h_H_ref.data(), state_bytes) == 0,
+                       "GDN CP fused_norm null U_tmp/W_tmp final_state bit-exact");
+            check_true(std::memcmp(got_u.data(), expected_u.data(), uw_elems * sizeof(float)) == 0,
+                       "GDN CP fused_norm leaves U_tmp untouched");
+            check_true(std::memcmp(got_w.data(), expected_w.data(), uw_elems * sizeof(float)) == 0,
+                       "GDN CP fused_norm leaves W_tmp untouched");
+        }
+
+        CHECK_CUDA(cudaFree(d_hi)); CHECK_CUDA(cudaFree(d_ci)); CHECK_CUDA(cudaFree(d_co)); CHECK_CUDA(cudaFree(d_cu));
+        CHECK_CUDA(cudaFree(d_b)); CHECK_CUDA(cudaFree(d_g));
+        CHECK_CUDA(cudaFree(d_gated_null)); CHECK_CUDA(cudaFree(d_gated_ref));
+        CHECK_CUDA(cudaFree(d_stage_null)); CHECK_CUDA(cudaFree(d_stage_ref));
+        CHECK_CUDA(cudaFree(d_nw)); CHECK_CUDA(cudaFree(d_z));
+        CHECK_CUDA(cudaFree(d_v)); CHECK_CUDA(cudaFree(d_k)); CHECK_CUDA(cudaFree(d_q));
+        CHECK_CUDA(cudaFree(d_H_null)); CHECK_CUDA(cudaFree(d_H_ref));
+        CHECK_CUDA(cudaFree(d_Ol)); CHECK_CUDA(cudaFree(d_Qe));
+        CHECK_CUDA(cudaFree(d_W_poison)); CHECK_CUDA(cudaFree(d_U_poison));
+        CHECK_CUDA(cudaFree(d_dH)); CHECK_CUDA(cudaFree(d_G));
+        g_alloc_bytes = 0;
+        std::cout << "[PASS] GDN CP prefill & fused_norm null U_tmp/W_tmp bit-exact (chunks={1,4,8,10,12,16})\n";
+    }
+
     CHECK_CUDA(cudaStreamDestroy(stream));
 
     if (g_failures != 0) {

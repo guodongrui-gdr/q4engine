@@ -84,6 +84,7 @@ EngineConfig to_engine_config(const BackendConfig& cfg) {
             ec.cuda_graph_buckets.end()) {
         ec.cuda_graph_buckets.push_back(64u);
     }
+    ec.speculation_enabled = cfg.speculation_enabled;
     ec.mtp_depth = cfg.mtp_depth;
     ec.enable_compact_ar_graphs = cfg.enable_cuda_graphs && cfg.mtp_depth == 0;
     // Explicit tuning can introduce other shape-dependent dispatch boundaries.
@@ -1332,7 +1333,11 @@ Q4EngineBackend::Q4EngineBackend(BackendConfig cfg)
         throw std::runtime_error(dev_err);
     }
     cfg_.dry_run = false;
-    engine_ = std::make_unique<Q4Engine>(engine_cfg_);
+    start_runtime(nullptr);
+}
+
+void Q4EngineBackend::start_runtime(std::shared_ptr<Q4Engine::ResidentWeights> resident) {
+    engine_.reset(new Q4Engine(engine_cfg_, std::move(resident)));
     stage_profile_enabled_.store(engine_->stage_profile_enabled(), std::memory_order_release);
     try {
         allocate_step_buffers();
@@ -1343,22 +1348,21 @@ Q4EngineBackend::Q4EngineBackend(BackendConfig cfg)
             kv_tier_ = std::make_unique<kv_tier::TieredKvCoordinator>(
                 cfg_.kv_tier, std::move(codec));
         }
+        metrics_ = BackendMetrics{};
+        metrics_.budget = budget_;
+        start_worker(/*prewarm=*/true);
     } catch (...) {
-        kv_tier_.reset();
-        destroy_pad_session_locked();
-        free_step_buffers();
-        engine_.reset();
+        release_runtime();
         throw;
     }
-    metrics_.budget = budget_;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        worker_busy_ = true;
-    }
-    worker_ = std::thread([this]() { worker_loop(); });
 }
 
 Q4EngineBackend::~Q4EngineBackend() {
+    stop_worker();
+    release_runtime();
+}
+
+void Q4EngineBackend::stop_worker() {
     {
         std::lock_guard<std::mutex> lock(mu_);
         stop_ = true;
@@ -1368,12 +1372,144 @@ Q4EngineBackend::~Q4EngineBackend() {
     if (worker_.joinable()) {
         worker_.join();
     }
+}
+
+void Q4EngineBackend::release_runtime() {
     if (kv_tier_ != nullptr) {
         kv_tier_->flush_pending_writes();
         kv_tier_.reset();
     }
     destroy_pad_session_locked();
+    // Finish all engine streams before releasing pinned host and device buffers.
+    engine_.reset();
     free_step_buffers();
+    clear_runtime_metadata();
+}
+
+void Q4EngineBackend::clear_runtime_metadata() {
+    last_session_id_ = kInvalidSession;
+    kv_tier_exported_full_pages_.clear();
+    extra_graph_bucket_hits_.clear();
+    ple_histories_.clear();
+    dflash_slot_kv_meta_.clear();
+    std::fill(prompt_hidden_tags_.begin(), prompt_hidden_tags_.end(), PromptHiddenTag{});
+    session_parent_sid_.clear();
+    session_prompt_snap_sid_.clear();
+    captured_buckets_.clear();
+    bucket_capture_failed_.clear();
+    captured_logits_buckets_.clear();
+    logits_bucket_capture_failed_.clear();
+    captured_topk_buckets_.clear();
+    topk_bucket_capture_failed_.clear();
+    bucket_staged_lanes_.clear();
+    mtp_batch_verify_staged_lanes_.clear();
+    mtp_batch_verify_captured_topk_k_.clear();
+    mtp_b1_verify_bt_key_ = BlockTableLaneKey{};
+    mtp_b1_draft_bt_key_ = BlockTableLaneKey{};
+    dflash_b1_verify_bt_key_ = BlockTableLaneKey{};
+    dflash_batch_verify_bt_keys_.fill(BlockTableLaneKey{});
+}
+
+EngineConfig Q4EngineBackend::prepare_reconfiguration(const BackendConfig& next) const {
+    if (!engine_) throw std::runtime_error("Qwen4 backend is unavailable");
+    if (next.model_dir != cfg_.model_dir || next.index_path != cfg_.index_path ||
+        next.model_id != cfg_.model_id || next.architecture != cfg_.architecture ||
+        next.kv_cache_dtype != cfg_.kv_cache_dtype || next.config_hash != cfg_.config_hash ||
+        next.max_batched_tokens != cfg_.max_batched_tokens ||
+        next.max_resident_states != cfg_.max_resident_states ||
+        next.force_ple_on_cpu != cfg_.force_ple_on_cpu || next.mtp_depth != cfg_.mtp_depth ||
+        next.dflash_model_dir != cfg_.dflash_model_dir || next.dflash_block_size != cfg_.dflash_block_size ||
+        next.scratch_arena_bytes != cfg_.scratch_arena_bytes || next.dry_run) {
+        throw std::invalid_argument("Qwen4 model and weight layout changes require a restart");
+    }
+    if (next.max_batch_size < 1 || next.max_batch_size > 64 ||
+        next.max_batch_size > next.max_resident_states || next.max_kv_pages < 2 ||
+        next.max_kv_pages > 65536 || next.max_resident_states < 2 || next.max_prefill_chunk < 1 ||
+        next.max_prefill_chunk > next.max_batched_tokens || next.gpu_memory_utilization != 0.0) {
+        throw std::invalid_argument("Invalid Qwen4 batch size, KV capacity or prefill chunk");
+    }
+    auto candidate = to_engine_config(next);
+    // PLE placement was resolved at cold start and is part of the resident weights.
+    candidate.ple_table_on_gpu = engine_cfg_.ple_table_on_gpu;
+    candidate.enable_stage_profile = stage_profile_enabled();
+    const auto plan = plan_engine_memory(candidate);
+    if (!plan.fits_vram) {
+        throw std::invalid_argument("Qwen4 runtime exceeds the VRAM budget");
+    }
+    const size_t current_bytes = engine_->memory_plan().total_vram_bytes;
+    if (plan.total_vram_bytes > current_bytes) {
+        size_t free_bytes = 0, total_bytes = 0;
+        Q4_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (plan.total_vram_bytes - current_bytes > free_bytes) {
+            throw std::invalid_argument("Qwen4 runtime exceeds available GPU memory");
+        }
+    }
+    return candidate;
+}
+
+std::optional<BudgetSnapshot> Q4EngineBackend::resident_budget(const BackendConfig& next) const {
+    return backend_budget_from_engine_config(prepare_reconfiguration(next));
+}
+
+void Q4EngineBackend::reconfigure(const BackendConfig& next) {
+    auto candidate = prepare_reconfiguration(next);
+    const bool rebuild = next.max_kv_pages != cfg_.max_kv_pages ||
+                         next.max_batch_size != cfg_.max_batch_size ||
+                         next.enable_cuda_graphs != cfg_.enable_cuda_graphs ||
+                         ((cfg_.dflash_enabled() || cfg_.mtp_depth) &&
+                          next.speculation_enabled != cfg_.speculation_enabled);
+    {
+        std::unique_lock lock(mu_);
+        if (stop_ || !engine_ || !incoming_queue_.empty() || reset_waiters_ || pause_waiters_ ||
+            inflight_enqueues_.load() != 0) {
+            throw std::runtime_error("Qwen4 requires an idle backend for reconfiguration");
+        }
+        idle_cv_.wait(lock, [&] { return !worker_busy_ || stop_; });
+        if (stop_ || active_count_ != 0) {
+            throw std::runtime_error("Qwen4 worker is unavailable or still processing requests");
+        }
+    }
+    auto previous = cfg_;
+    auto previous_engine = engine_cfg_;
+    previous_engine.enable_stage_profile = candidate.enable_stage_profile;
+    auto resident = engine_->resident_;
+    auto resume = [&] {
+        if (rebuild) {
+            budget_ = backend_budget_from_engine_config(engine_cfg_);
+            start_runtime(resident);
+        } else {
+            start_worker(/*prewarm=*/false);
+        }
+        std::unique_lock lock(mu_);
+        idle_cv_.wait(lock, [&] { return !worker_busy_ || stop_; });
+        if (stop_) throw std::runtime_error("Qwen4 worker startup failed");
+        lock.unlock();
+        // Capture can fall back to eager execution, but pending CUDA errors must abort reload.
+        engine_->synchronize();
+    };
+
+    stop_worker();
+    if (rebuild) release_runtime();
+    try {
+        cfg_ = next;
+        engine_cfg_ = std::move(candidate);
+        resume();
+    } catch (...) {
+        stop_worker();
+        if (rebuild) release_runtime();
+        cfg_ = std::move(previous);
+        engine_cfg_ = std::move(previous_engine);
+        // A failed cudaMalloc can leave a pending error on this host thread.
+        (void)cudaGetLastError();
+        try {
+            resume();
+        } catch (...) {
+            stop_worker();
+            if (rebuild) release_runtime();
+            throw std::runtime_error("Qwen4 reload and rollback both failed");
+        }
+        throw;
+    }
 }
 
 void Q4EngineBackend::allocate_step_buffers() {
@@ -1950,7 +2086,6 @@ void Q4EngineBackend::reset_session_cache() {
         kv_tier_->flush_pending_writes();
         kv_tier_->clear();
     }
-    kv_tier_exported_full_pages_.clear();
     SessionPool& pool = engine_->sessions();
     std::vector<SessionId> to_destroy;
     to_destroy.reserve(ple_histories_.size() + 2);
@@ -1965,31 +2100,13 @@ void Q4EngineBackend::reset_session_cache() {
         pool.destroy_session(cached_sid);
     }
     destroy_pad_session_locked();
-    ple_histories_.clear();
-    dflash_slot_kv_meta_.clear();
-    std::fill(prompt_hidden_tags_.begin(), prompt_hidden_tags_.end(), PromptHiddenTag{});
-    session_parent_sid_.clear();
-    session_prompt_snap_sid_.clear();
-    captured_buckets_.clear();
-    bucket_capture_failed_.clear();
-    captured_logits_buckets_.clear();
-    logits_bucket_capture_failed_.clear();
-    captured_topk_buckets_.clear();
-    topk_bucket_capture_failed_.clear();
-    bucket_staged_lanes_.clear();
-    mtp_batch_verify_staged_lanes_.clear();
-    mtp_batch_verify_captured_topk_k_.clear();
-    mtp_b1_verify_bt_key_ = BlockTableLaneKey{};
-    mtp_b1_draft_bt_key_ = BlockTableLaneKey{};
-    dflash_b1_verify_bt_key_ = BlockTableLaneKey{};
-    dflash_batch_verify_bt_keys_.fill(BlockTableLaneKey{});
+    clear_runtime_metadata();
     engine_->destroy_cuda_graphs();
     allocate_pad_session_locked();
     metrics_ = BackendMetrics{};
     metrics_.budget = budget_;
     // Requests submitted while the worker drains a reset belong to the next epoch.
     metrics_.requests_active = metrics_.requests_total = incoming_queue_.size();
-    extra_graph_bucket_hits_.clear();
 }
 
 void Q4EngineBackend::configure_tool_spec(ToolMarkers markers,

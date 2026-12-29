@@ -44,14 +44,13 @@ RaggedBatchPlan Q4EngineBackend::worker_plan_ragged_dflash(
     int block_size,
     std::span<const DFlashAdaptiveController* const> lanes,
     bool stochastic) const {
-    if (ctx.gate_stoch_batch && stochastic && lanes.size() >= 4u &&
-        DFlashAdaptiveController::select_batch_block_size(
-            block_size, lanes, ctx.df_adaptive_cfg) == 0) {
+    const int max_m = stochastic ? std::min<int>(32, kLmHeadMaxBatchM) : 32;
+    if (DFlashAdaptiveController::should_trigger_stoch_batch_fallback(
+            block_size, lanes, ctx.gate_stoch_batch, stochastic, ctx.df_adaptive_cfg)) {
         RaggedBatchPlan bypass{};
         bypass.all_bypass = true;
         return bypass;
     }
-    const int max_m = stochastic ? std::min<int>(32, kLmHeadMaxBatchM) : 32;
     return DFlashAdaptiveController::select_ragged_lane_block_sizes(block_size, lanes, max_m);
 }
 
@@ -965,6 +964,15 @@ void Q4EngineBackend::worker_prepare_dflash_group(
     for (size_t i = 0; i < G; ++i) {
         ctrl_ptrs[i] = &cand_reqs[i]->dflash_adaptive;
     }
+    const size_t stoch_min_b =
+        DFlashAdaptiveController::effective_stoch_gate_min_batch(ctx.df_adaptive_cfg);
+    const bool stoch_gated_batch = ctx.gate_stoch_batch && is_stochastic && G >= stoch_min_b;
+    auto record_stoch_batch_fallback = [&]() noexcept {
+        if (stoch_gated_batch) {
+            ++ctx.dflash_batch_fallbacks_total;
+            dflash_batch_fallbacks_total_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    };
     int target_blk = 0;
     const int df_tree_mode =
         engine_->dflash_tree_b1_supported() ? dflash_tree_mode(is_stochastic) : 0;
@@ -982,6 +990,7 @@ void Q4EngineBackend::worker_prepare_dflash_group(
             }
         }
         if (plan.all_bypass) {
+            record_stoch_batch_fallback();
             worker_flush_pending_dflash_draft(ctx);
             for (size_t i = 0; i < G; ++i) {
                 cand_reqs[i]->dflash_adaptive.on_bypass_step();
@@ -1243,6 +1252,7 @@ void Q4EngineBackend::worker_prepare_dflash_group(
         }
 
         if (target_blk < 2) {
+            record_stoch_batch_fallback();
             worker_flush_pending_dflash_draft(ctx);
             for (size_t i = 0; i < G; ++i) {
                 cand_reqs[i]->dflash_adaptive.on_bypass_step();

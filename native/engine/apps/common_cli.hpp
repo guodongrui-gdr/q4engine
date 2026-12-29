@@ -185,7 +185,7 @@ bool parse_double_arg(const char* raw,
                       const char* flag,
                       bool allow_negative = true);
 
-// Parse --kv-cache-dtype value ("bf16" or "nvfp4").
+// Parse --kv-cache-dtype value ("bf16", "fp8", or "nvfp4").
 bool parse_kv_cache_dtype(std::string_view dt, bool& is_nvfp4, std::string& err);
 
 // RAII guard joining a std::thread on scope exit if joinable.

@@ -6102,6 +6102,817 @@ void test_qsa_lowb_identity_selected_blocks(cudaStream_t stream) {
         }
     }
 }
+
+// Verify bit-exact parity and measure qsa_prepare speedup when setting
+// max_groups_per_seq tightly from per-sequence append lengths instead of legacy (M + 3) / 4.
+void test_qsa_batched_prefill_tight_max_groups_parity_and_bench(cudaStream_t stream) {
+    std::mt19937 rng(20261228);
+    std::normal_distribution<float> dist(0.0f, 0.7f);
+
+    constexpr int kMaxCtx = 4224;
+    constexpr int kMaxPages = 2;
+    constexpr size_t kRingElems = kQsaCompressRatio * kQsaIndexDim;
+    constexpr size_t kPosRingElems = kQsaCompressRatio * 3u;
+
+    DevBuf<uint16_t> d_rope(static_cast<size_t>(kMaxCtx) * kQsaRopeDim);
+    qsa_build_rope_table(d_rope.ptr, kMaxCtx, stream);
+    CUDA_OK(cudaStreamSynchronize(stream));
+
+    std::vector<uint16_t> h_qn(kQsaHeadDim), h_kn(kQsaHeadDim),
+        h_iqn(kQsaIndexDim), h_ikn(kQsaIndexDim);
+    for (auto& v : h_qn) v = f32_to_bf16_bits(dist(rng) * 0.2f);
+    for (auto& v : h_kn) v = f32_to_bf16_bits(dist(rng) * 0.2f);
+    for (auto& v : h_iqn) v = f32_to_bf16_bits(dist(rng) * 0.2f);
+    for (auto& v : h_ikn) v = f32_to_bf16_bits(dist(rng) * 0.2f);
+    DevBuf<uint16_t> d_qn(kQsaHeadDim), d_kn(kQsaHeadDim),
+        d_iqn(kQsaIndexDim), d_ikn(kQsaIndexDim);
+    d_qn.upload(h_qn, stream);
+    d_kn.upload(h_kn, stream);
+    d_iqn.upload(h_iqn, stream);
+    d_ikn.upload(h_ikn, stream);
+
+    auto expect_memcmp_eq = [&](const void* a, const void* b, size_t bytes, const std::string& label) {
+        if (bytes == 0) return;
+        const int cmp = std::memcmp(a, b, bytes);
+        if (cmp != 0) {
+            const auto* pa = static_cast<const uint8_t*>(a);
+            const auto* pb = static_cast<const uint8_t*>(b);
+            size_t first = 0;
+            while (first < bytes && pa[first] == pb[first]) ++first;
+            std::cerr << "  [FAIL] " << label << ": first byte diff at offset " << first
+                      << " got=0x" << std::hex << int(pa[first])
+                      << " ref=0x" << int(pb[first]) << std::dec << "\n";
+        }
+        expect(cmp == 0, label + ": bit-exact memcmp");
+    };
+
+    auto time_us = [&](auto fn, int warmup, int iters) {
+        for (int i = 0; i < warmup; ++i) fn();
+        CUDA_OK(cudaStreamSynchronize(stream));
+        cudaEvent_t ev0, ev1;
+        CUDA_OK(cudaEventCreate(&ev0));
+        CUDA_OK(cudaEventCreate(&ev1));
+        CUDA_OK(cudaEventRecord(ev0, stream));
+        for (int i = 0; i < iters; ++i) fn();
+        CUDA_OK(cudaEventRecord(ev1, stream));
+        CUDA_OK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+        CUDA_OK(cudaEventDestroy(ev0));
+        CUDA_OK(cudaEventDestroy(ev1));
+        return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+    };
+
+    auto run_case = [&](const std::string& tag,
+                        const std::vector<int32_t>& q_lens,
+                        const std::vector<int32_t>& past_lens,
+                        bool is_2d,
+                        bool run_bench) {
+        const int B = static_cast<int>(q_lens.size());
+        std::vector<int32_t> h_cu(static_cast<size_t>(B) + 1u, 0);
+        std::vector<int32_t> h_seq_lens(static_cast<size_t>(B), 0);
+        std::vector<int32_t> h_state_idx(static_cast<size_t>(B), 0);
+        std::vector<uint8_t> h_has_init(static_cast<size_t>(B), 0);
+        for (int s = 0; s < B; ++s) {
+            h_cu[static_cast<size_t>(s) + 1u] = h_cu[static_cast<size_t>(s)] + q_lens[static_cast<size_t>(s)];
+            h_seq_lens[static_cast<size_t>(s)] = past_lens[static_cast<size_t>(s)] + q_lens[static_cast<size_t>(s)];
+            // Permute resident slots to exercise state_indices indirection as well.
+            h_state_idx[static_cast<size_t>(s)] = (s * 7 + 3) % (B + 4);
+            h_has_init[static_cast<size_t>(s)] = (past_lens[static_cast<size_t>(s)] > 0) ? 1u : 0u;
+        }
+        const int M = h_cu[static_cast<size_t>(B)];
+        const int total_slots = B + 4;
+        const int num_pages = B * kMaxPages;
+        const int tight_groups = qsa_compute_prefill_max_groups_per_seq(M, B, 0, h_cu);
+        const int legacy_groups = std::max(1, (M + 3) / 4);
+        expect(tight_groups <= legacy_groups, tag + ": tight_groups <= legacy_groups");
+
+        std::vector<int32_t> h_seq_ids(static_cast<size_t>(M));
+        std::vector<int32_t> h_pos_i32(static_cast<size_t>(M));
+        std::vector<int32_t> h_vis(static_cast<size_t>(M));
+        std::vector<int64_t> h_pos(static_cast<size_t>(is_2d ? 3 : 1) * static_cast<size_t>(M), 0);
+        int max_vis = 1;
+        for (int s = 0; s < B; ++s) {
+            for (int j = 0; j < q_lens[static_cast<size_t>(s)]; ++j) {
+                const int tok = h_cu[static_cast<size_t>(s)] + j;
+                const int p = past_lens[static_cast<size_t>(s)] + j;
+                h_seq_ids[static_cast<size_t>(tok)] = s;
+                h_pos_i32[static_cast<size_t>(tok)] = p;
+                const int vis = (p + 1) / kQsaCompressRatio;
+                h_vis[static_cast<size_t>(tok)] = vis;
+                max_vis = std::max(max_vis, vis);
+                h_pos[static_cast<size_t>(tok)] = p;
+                if (is_2d) {
+                    h_pos[static_cast<size_t>(M + tok)] = (p * 3 + s * 5 + 7) % (kMaxCtx - 1);
+                    h_pos[static_cast<size_t>(2 * M + tok)] = (p * 7 + s * 11 + 13) % (kMaxCtx - 1);
+                }
+            }
+        }
+
+        std::vector<int32_t> h_bt(static_cast<size_t>(B) * kMaxPages);
+        for (int s = 0; s < B; ++s) {
+            h_bt[static_cast<size_t>(s * kMaxPages + 0)] = s * 2 + 1;
+            h_bt[static_cast<size_t>(s * kMaxPages + 1)] = s * 2 + 0;
+        }
+
+        std::vector<uint16_t> h_qkv(static_cast<size_t>(M) * kQsaQkvWidth);
+        std::vector<uint16_t> h_idx(static_cast<size_t>(M) * kQsaIndexQkvWidth);
+        for (auto& v : h_qkv) v = f32_to_bf16_bits(dist(rng));
+        for (auto& v : h_idx) v = f32_to_bf16_bits(dist(rng));
+
+        // Seed resident caches and tail rings with valid finite values so historical KV blocks
+        // and pre-existing 1..3 token tails contribute non-trivially to compression and Top-512.
+        const size_t mkv_bytes = static_cast<size_t>(num_pages) * kQsaMainKvPageBytes;
+        const size_t ikv_bytes = static_cast<size_t>(num_pages) * kQsaIndexKvPageBytes;
+        std::vector<uint8_t> h_init_mkv(mkv_bytes, 0x38u);
+        for (size_t i = 0; i < mkv_bytes; i += 288u) {
+            const uint8_t pat = static_cast<uint8_t>(0x21u + ((i / 288u) % 23u));
+            h_init_mkv[i] = pat;
+            h_init_mkv[i + 144u] = static_cast<uint8_t>(pat ^ 0x15u);
+        }
+        std::vector<uint8_t> h_init_ikv(ikv_bytes);
+        for (size_t i = 0; i < ikv_bytes; ++i) {
+            h_init_ikv[i] = f32_to_e4m3fn(dist(rng) * 0.5f);
+        }
+        std::vector<uint16_t> h_init_tk(static_cast<size_t>(total_slots) * kRingElems);
+        std::vector<int64_t> h_init_tp(static_cast<size_t>(total_slots) * kPosRingElems);
+        for (auto& v : h_init_tk) v = f32_to_bf16_bits(dist(rng) + 0.25f);
+        for (size_t i = 0; i < h_init_tp.size(); ++i) {
+            h_init_tp[i] = static_cast<int64_t>((i * 23 + 11) % (kMaxCtx - 1));
+        }
+
+        const size_t q_elems = static_cast<size_t>(M) * kQsaOProjWidth;
+        const size_t iq_elems = static_cast<size_t>(M) * kQsaIndexHeads * kQsaIndexDim;
+        const int logits_stride = ((max_vis + 63) / 64) * 64;
+
+        DevBuf<uint16_t> d_qkv(h_qkv.size()), d_idx(h_idx.size());
+        DevBuf<int64_t> d_pos(h_pos.size()), d_tp(h_init_tp.size());
+        DevBuf<int32_t> d_seq(M), d_pos_i32(M), d_vis(M), d_cu(B + 1), d_sl(B), d_bt(h_bt.size()), d_si(B);
+        DevBuf<uint8_t> d_hi(B), d_iq(iq_elems), d_mkv(mkv_bytes), d_ikv(ikv_bytes);
+        DevBuf<uint16_t> d_q(q_elems), d_g(q_elems), d_attn(q_elems), d_tk(h_init_tk.size());
+        DevBuf<float> d_logits(static_cast<size_t>(M) * static_cast<size_t>(logits_stride));
+        DevBuf<int32_t> d_sel(static_cast<size_t>(M) * kQsaTopKBlocks);
+
+        d_qkv.upload(h_qkv, stream);
+        d_idx.upload(h_idx, stream);
+        d_pos.upload(h_pos, stream);
+        d_seq.upload(h_seq_ids, stream);
+        d_pos_i32.upload(h_pos_i32, stream);
+        d_vis.upload(h_vis, stream);
+        d_cu.upload(h_cu, stream);
+        d_sl.upload(h_seq_lens, stream);
+        d_bt.upload(h_bt, stream);
+        d_si.upload(h_state_idx, stream);
+        d_hi.upload(h_has_init, stream);
+
+        auto reset_mutable = [&]() {
+            d_mkv.upload(h_init_mkv, stream);
+            d_ikv.upload(h_init_ikv, stream);
+            d_tk.upload(h_init_tk, stream);
+            d_tp.upload(h_init_tp, stream);
+            CUDA_OK(cudaMemsetAsync(d_q.ptr, 0xAA, q_elems * sizeof(uint16_t), stream));
+            CUDA_OK(cudaMemsetAsync(d_g.ptr, 0xBB, q_elems * sizeof(uint16_t), stream));
+            CUDA_OK(cudaMemsetAsync(d_iq.ptr, 0xCC, iq_elems, stream));
+            CUDA_OK(cudaMemsetAsync(d_sel.ptr, 0x77, d_sel.count * sizeof(int32_t), stream));
+            CUDA_OK(cudaMemsetAsync(d_attn.ptr, 0xDD, q_elems * sizeof(uint16_t), stream));
+        };
+
+        auto make_pp = [&](int max_groups) {
+            QsaPrepareParams pp{};
+            pp.qkv = d_qkv.ptr;
+            pp.index_qk = d_idx.ptr;
+            pp.positions = d_pos.ptr;
+            pp.seq_ids = d_seq.ptr;
+            pp.cu_seqlens_q = d_cu.ptr;
+            pp.seq_lens = d_sl.ptr;
+            pp.block_table = d_bt.ptr;
+            pp.rope_table = d_rope.ptr;
+            pp.q_norm_w = d_qn.ptr;
+            pp.k_norm_w = d_kn.ptr;
+            pp.iq_norm_w = d_iqn.ptr;
+            pp.ik_norm_w = d_ikn.ptr;
+            pp.q_out = d_q.ptr;
+            pp.gate_out = d_g.ptr;
+            pp.iq_out = d_iq.ptr;
+            pp.main_kv_cache = d_mkv.ptr;
+            pp.index_k_cache = d_ikv.ptr;
+            pp.raw_tail_k = d_tk.ptr;
+            pp.raw_tail_pos = is_2d ? d_tp.ptr : nullptr;
+            pp.num_tokens = M;
+            pp.num_seqs = B;
+            pp.num_pages = num_pages;
+            pp.max_pages = kMaxPages;
+            pp.max_context = kMaxCtx;
+            pp.max_groups_per_seq = max_groups;
+            pp.eps = kQsaRmsEps;
+            pp.is_2d_mrope = is_2d;
+            pp.state_indices = d_si.ptr;
+            pp.has_initial_states = d_hi.ptr;
+            return pp;
+        };
+
+        auto run_pipeline = [&](int max_groups) {
+            reset_mutable();
+            qsa_prepare(make_pp(max_groups), stream);
+            QsaIndexParams ip{};
+            ip.iq = d_iq.ptr;
+            ip.index_k_cache = d_ikv.ptr;
+            ip.block_table = d_bt.ptr;
+            ip.seq_ids = d_seq.ptr;
+            ip.visible_blocks = d_vis.ptr;
+            ip.logits_workspace = d_logits.ptr;
+            ip.selected_blocks = d_sel.ptr;
+            ip.num_queries = M;
+            ip.num_seqs = B;
+            ip.num_pages = num_pages;
+            ip.max_pages = kMaxPages;
+            ip.max_visible_blocks = max_vis;
+            ip.logits_stride = logits_stride;
+            qsa_index_select(ip, stream);
+
+            QsaAttnParams ap{};
+            ap.q = d_q.ptr;
+            ap.gate = d_g.ptr;
+            ap.main_kv_cache = d_mkv.ptr;
+            ap.selected_blocks = d_sel.ptr;
+            ap.block_table = d_bt.ptr;
+            ap.seq_ids = d_seq.ptr;
+            ap.positions = d_pos_i32.ptr;
+            ap.out = d_attn.ptr;
+            ap.num_queries = M;
+            ap.num_seqs = B;
+            ap.num_pages = num_pages;
+            ap.max_pages = kMaxPages;
+            ap.split_k = 1;
+            ap.sm_scale = kQsaAttnScale;
+            qsa_sparse_attn_prefill(ap, stream);
+        };
+
+        run_pipeline(legacy_groups);
+        const auto ref_q = d_q.download(stream);
+        const auto ref_g = d_g.download(stream);
+        const auto ref_iq = d_iq.download(stream);
+        const auto ref_mkv = d_mkv.download(stream);
+        const auto ref_ikv = d_ikv.download(stream);
+        const auto ref_tk = d_tk.download(stream);
+        const auto ref_tp = d_tp.download(stream);
+        const auto ref_sel = d_sel.download(stream);
+        const auto ref_attn = d_attn.download(stream);
+
+        run_pipeline(tight_groups);
+        const auto got_q = d_q.download(stream);
+        const auto got_g = d_g.download(stream);
+        const auto got_iq = d_iq.download(stream);
+        const auto got_mkv = d_mkv.download(stream);
+        const auto got_ikv = d_ikv.download(stream);
+        const auto got_tk = d_tk.download(stream);
+        const auto got_tp = d_tp.download(stream);
+        const auto got_sel = d_sel.download(stream);
+        const auto got_attn = d_attn.download(stream);
+
+        expect_memcmp_eq(got_q.data(), ref_q.data(), got_q.size() * sizeof(uint16_t), tag + " q_out");
+        expect_memcmp_eq(got_g.data(), ref_g.data(), got_g.size() * sizeof(uint16_t), tag + " gate_out");
+        expect_memcmp_eq(got_iq.data(), ref_iq.data(), got_iq.size(), tag + " iq_out");
+        expect_memcmp_eq(got_mkv.data(), ref_mkv.data(), got_mkv.size(), tag + " main_kv_cache");
+        expect_memcmp_eq(got_ikv.data(), ref_ikv.data(), got_ikv.size(), tag + " index_k_cache");
+        expect_memcmp_eq(got_tk.data(), ref_tk.data(), got_tk.size() * sizeof(uint16_t), tag + " raw_tail_k");
+        if (is_2d) {
+            expect_memcmp_eq(got_tp.data(), ref_tp.data(), got_tp.size() * sizeof(int64_t), tag + " raw_tail_pos");
+        }
+        expect_memcmp_eq(got_sel.data(), ref_sel.data(), got_sel.size() * sizeof(int32_t), tag + " top512_indices");
+        expect_memcmp_eq(got_attn.data(), ref_attn.data(), got_attn.size() * sizeof(uint16_t), tag + " attn_out");
+
+        if (run_bench) {
+            const QsaPrepareParams pp_leg = make_pp(legacy_groups);
+            const QsaPrepareParams pp_tight = make_pp(tight_groups);
+            const double us_leg = time_us([&]() { qsa_prepare(pp_leg, stream); }, 10, 50);
+            const double us_tight = time_us([&]() { qsa_prepare(pp_tight, stream); }, 10, 50);
+            std::printf("[BENCH] %s (B=%d M=%d groups %d->%d): legacy=%7.2f us  tight=%7.2f us  speedup=%.2fx\n",
+                        tag.c_str(), B, M, legacy_groups, tight_groups,
+                        us_leg, us_tight, us_leg / std::max(0.01, us_tight));
+        }
+    };
+
+    // 1. 32 streams x 128 tokens (M = 4096): tight max_groups=32 vs legacy 1024, 1D & 2D M-RoPE,
+    //    with past_len % 4 in {0, 1, 2, 3}, visible_blocks > 512, and page-boundary crossings.
+    {
+        std::vector<int32_t> q32(32, 128);
+        std::vector<int32_t> past32(32);
+        for (int s = 0; s < 32; ++s) {
+            past32[static_cast<size_t>(s)] = 2048 + (s % 4) + ((s & 1) ? 63 : 0);
+        }
+        run_case("tight_groups_32x128_1D", q32, past32, false, true);
+        run_case("tight_groups_32x128_2D", q32, past32, true, false);
+    }
+
+    // 2. Total lengths 2047, 2048, 2049 crossing the fused (<= 2048) vs 2-kernel (> 2048) threshold.
+    {
+        std::vector<int32_t> past16(16);
+        for (int s = 0; s < 16; ++s) {
+            past16[static_cast<size_t>(s)] = (s < 4) ? s : (2049 + (s % 4) + ((s & 1) ? 61 : 0));
+        }
+        std::vector<int32_t> q2047(16, 128);
+        q2047[0] = 127;
+        run_case("tight_groups_M2047_fused_1D", q2047, past16, false, false);
+
+        std::vector<int32_t> q2048(16, 128);
+        run_case("tight_groups_M2048_fused_1D", q2048, past16, false, true);
+
+        std::vector<int32_t> q2048_ragged = {100, 156, 127, 129, 128, 128, 128, 128,
+                                             128, 128, 128, 128, 128, 128, 128, 128};
+        run_case("tight_groups_M2048_fused_2D", q2048_ragged, past16, true, false);
+
+        std::vector<int32_t> q2049(16, 128);
+        q2049[0] = 129;
+        run_case("tight_groups_M2049_split_1D", q2049, past16, false, false);
+        run_case("tight_groups_M2049_split_2D", q2049, past16, true, false);
+    }
+
+    // 3. Ragged sequence lengths crossing 4-token boundaries with existing non-zero tail states
+    //    (past_len % 4 in {1, 2, 3}) across both small positions and page boundaries.
+    {
+        const std::vector<int32_t> q_rag = {1, 2, 3, 4, 5, 7, 8, 9, 13, 64, 129, 1, 2, 3, 4, 5};
+        const std::vector<int32_t> past_rag = {
+            1, 2, 3, 2049, 2050, 2051, 2109, 2110, 2111, 2113, 2114, 2115, 5, 6, 7, 2053};
+        run_case("tight_groups_ragged_tails_1D", q_rag, past_rag, false, false);
+        run_case("tight_groups_ragged_tails_2D", q_rag, past_rag, true, false);
+    }
+
+    std::cout << "[PASS] gpu_qsa_batched_prefill_tight_max_groups_parity_and_bench\n";
+}
+
+struct ScopedEnvOverride {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnvOverride(const char* key, const char* value) : name(key) {
+        if (const char* old = std::getenv(key)) {
+            had_prev = true;
+            prev = old;
+        }
+        if (value != nullptr) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~ScopedEnvOverride() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+    ScopedEnvOverride(const ScopedEnvOverride&) = delete;
+    ScopedEnvOverride& operator=(const ScopedEnvOverride&) = delete;
+};
+
+template <typename Fn>
+double qsa_bench_time_us(cudaStream_t stream, Fn&& fn, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) fn();
+    CUDA_OK(cudaStreamSynchronize(stream));
+    cudaEvent_t ev0, ev1;
+    CUDA_OK(cudaEventCreate(&ev0));
+    CUDA_OK(cudaEventCreate(&ev1));
+    CUDA_OK(cudaEventRecord(ev0, stream));
+    for (int i = 0; i < iters; ++i) fn();
+    CUDA_OK(cudaEventRecord(ev1, stream));
+    CUDA_OK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+    CUDA_OK(cudaEventDestroy(ev0));
+    CUDA_OK(cudaEventDestroy(ev1));
+    return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+}
+
+// Verify bit-exact canonical ascending Top-512 parity and benchmark qsa_topk512_large_kernel
+// across vis={65536, 131072, 262144} for B=1 and B=4 (including ties, dense plateaus, and NaN/zero).
+void test_qsa_topk512_large_128k_1m_parity_and_bench(cudaStream_t stream) {
+    std::mt19937 rng(20261231);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    for (int vis : {65536, 131072, 262144}) {
+        const int stride = vis;
+        for (int B : {1, 4}) {
+            std::vector<float> h_scores(static_cast<size_t>(B) * stride, 0.0f);
+            std::vector<int32_t> h_vis(B, vis);
+            auto row = [&](int q) -> float* {
+                return h_scores.data() + static_cast<size_t>(q) * stride;
+            };
+
+            // q=0: realistic sparse positive ReLU-like scores (common Case 1).
+            for (int i = 0; i < vis; ++i) {
+                const float x = dist(rng);
+                row(0)[i] = (x > 0.0f) ? x : 0.0f;
+            }
+            if (B >= 4) {
+                // q=1: exact cutoff ties (300 strictly above + 900 tied at 12.5f -> smallest-index tie-breaking).
+                for (int i = 0; i < vis; ++i) row(1)[i] = std::max(0.0f, dist(rng));
+                for (int i = 0; i < 300; ++i) row(1)[(i * 197 + 13) % vis] = 20.0f + static_cast<float>(i) * 0.01f;
+                for (int i = 0; i < 900; ++i) {
+                    const int pos = (i * 71 + 5) % vis;
+                    if (row(1)[pos] < 15.0f) row(1)[pos] = 12.5f;
+                }
+                // q=2: dense plateau (> 4096 elements tied at 9.25f, 200 strictly above -> dense Case 2).
+                for (int i = 0; i < vis; ++i) {
+                    row(2)[i] = ((i & 7) == 3) ? 9.25f : ((i & 1) ? 0.0f : -1.0f);
+                }
+                for (int i = 0; i < 200; ++i) row(2)[vis - 1 - i * 19] = 15.0f + static_cast<float>(i);
+                // q=3: NaN + -0.0f/+0.0f + negative scores + sparse late spikes (verifies NaN-exact fmaxf tree).
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                for (int i = 0; i < vis; ++i) {
+                    if ((i % 13) == 0) row(3)[i] = qnan;
+                    else if ((i % 7) == 0) row(3)[i] = -0.0f;
+                    else row(3)[i] = dist(rng) - 2.0f;
+                }
+                for (int i = 0; i < 600; ++i) {
+                    row(3)[vis - 600 + i] = 5.0f + static_cast<float>(i & 63) * 0.125f;
+                }
+            }
+
+            DevBuf<float> d_scores(h_scores.size());
+            DevBuf<int32_t> d_vis(B);
+            DevBuf<int32_t> d_sel_512(static_cast<size_t>(B) * kQsaTopKBlocks);
+            DevBuf<int32_t> d_sel_1024(static_cast<size_t>(B) * kQsaTopKBlocks);
+            DevBuf<int32_t> d_sel_split(static_cast<size_t>(B) * kQsaTopKBlocks);
+            d_scores.upload(h_scores, stream);
+            d_vis.upload(h_vis, stream);
+
+            QsaIndexParams ip{};
+            ip.visible_blocks = d_vis.ptr;
+            ip.logits_workspace = d_scores.ptr;
+            ip.num_queries = B;
+            ip.max_visible_blocks = vis;
+            ip.logits_stride = stride;
+
+            std::vector<int32_t> out_512, out_1024, out_split;
+            {
+                ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+                ScopedEnvOverride env_512("Q4_QSA_TOPK_LARGE_1024", "0");
+                ip.selected_blocks = d_sel_512.ptr;
+                qsa_topk512(ip, stream);
+                out_512 = d_sel_512.download(stream);
+            }
+            {
+                ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+                ScopedEnvOverride env_1024("Q4_QSA_TOPK_LARGE_1024", "1");
+                ip.selected_blocks = d_sel_1024.ptr;
+                qsa_topk512(ip, stream);
+                out_1024 = d_sel_1024.download(stream);
+            }
+            {
+                ScopedEnvOverride env_split("Q4_QSA_TOPK_SPLIT_CTA", "1");
+                ip.selected_blocks = d_sel_split.ptr;
+                qsa_topk512(ip, stream);
+                out_split = d_sel_split.download(stream);
+            }
+
+            expect(out_1024 == out_512,
+                   "topk512_large 1024t vs 512t bit-exact vis=" + std::to_string(vis) +
+                       " B=" + std::to_string(B));
+            expect(out_split == out_1024,
+                   "topk512_split_cta vs 1024t bit-exact vis=" + std::to_string(vis) +
+                       " B=" + std::to_string(B));
+
+            for (int q = 0; q < B; ++q) {
+                std::vector<int32_t> cpu_ref(kQsaTopKBlocks);
+                topk512_select_cpu(vis, row(q), cpu_ref.data());
+                std::sort(cpu_ref.begin(), cpu_ref.end());
+                const int32_t* g = out_split.data() + static_cast<size_t>(q) * kQsaTopKBlocks;
+                bool asc = true;
+                for (int i = 1; i < kQsaTopKBlocks; ++i) {
+                    if (g[i] <= g[i - 1]) asc = false;
+                }
+                expect(asc, "topk512_large canonical ascending vis=" + std::to_string(vis) +
+                                " B=" + std::to_string(B) + " q=" + std::to_string(q));
+                expect(std::memcmp(g, cpu_ref.data(), kQsaTopKBlocks * sizeof(int32_t)) == 0,
+                       "topk512_large vs cpu vis=" + std::to_string(vis) +
+                           " B=" + std::to_string(B) + " q=" + std::to_string(q));
+            }
+
+            // Benchmark on clean realistic ReLU scores across all B queries.
+            if (B > 1) {
+                for (int q = 1; q < B; ++q) {
+                    std::copy_n(row(0), vis, row(q));
+                }
+                d_scores.upload(h_scores, stream);
+            }
+            ip.selected_blocks = d_sel_split.ptr;
+            double us_512 = 0.0, us_1024 = 0.0, us_split = 0.0;
+            {
+                ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+                ScopedEnvOverride env_512("Q4_QSA_TOPK_LARGE_1024", "0");
+                us_512 = qsa_bench_time_us(stream, [&]() { qsa_topk512(ip, stream); }, 10, 60);
+            }
+            {
+                ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+                ScopedEnvOverride env_1024("Q4_QSA_TOPK_LARGE_1024", "1");
+                us_1024 = qsa_bench_time_us(stream, [&]() { qsa_topk512(ip, stream); }, 10, 60);
+            }
+            {
+                ScopedEnvOverride env_split("Q4_QSA_TOPK_SPLIT_CTA", "1");
+                us_split = qsa_bench_time_us(stream, [&]() { qsa_topk512(ip, stream); }, 10, 60);
+            }
+            std::printf(
+                "[BENCH] qsa_topk512_large vis=%6d B=%d: 512t=%6.2f us  1024t=%6.2f us  split_cta=%6.2f us  (vs 1024t=%.2fx, vs 512t=%.2fx)\n",
+                vis, B, us_512, us_1024, us_split,
+                us_1024 / std::max(0.01, us_split), us_512 / std::max(0.01, us_split));
+        }
+    }
+
+    // Odd / unaligned tail visibility check (vis = 65539, 131077).
+    for (int vis : {65539, 131077}) {
+        std::vector<float> h_scores(vis);
+        for (int i = 0; i < vis; ++i) h_scores[i] = std::max(0.0f, dist(rng));
+        DevBuf<float> d_scores(vis);
+        DevBuf<int32_t> d_vis(1), d_sel(kQsaTopKBlocks);
+        d_scores.upload(h_scores, stream);
+        d_vis.upload({vis}, stream);
+        QsaIndexParams ip{};
+        ip.visible_blocks = d_vis.ptr;
+        ip.logits_workspace = d_scores.ptr;
+        ip.selected_blocks = d_sel.ptr;
+        ip.num_queries = 1;
+        ip.max_visible_blocks = vis;
+        ip.logits_stride = vis;
+        qsa_topk512(ip, stream);
+        const auto got = d_sel.download(stream);
+        std::vector<int32_t> cpu_ref(kQsaTopKBlocks);
+        topk512_select_cpu(vis, h_scores.data(), cpu_ref.data());
+        std::sort(cpu_ref.begin(), cpu_ref.end());
+        expect(got == cpu_ref, "topk512_large odd tail vs cpu vis=" + std::to_string(vis));
+    }
+
+    std::cout << "[PASS] gpu_qsa_topk512_large_128k_1m_parity_and_bench (vis={65536,131072,262144}, B={1,4}, ties+NaN+odd)\n";
+}
+
+// Comprehensive parity, adversarial edge-case, and 20x alternating CUDA Graph coherence test
+// for the 3-stage PDL-chained Split-CTA Top-512 kernel across vis={65536,131072,262144,262147}
+// and B={1,4,8}.
+void test_qsa_topk512_split_cta_parity_and_graph(cudaStream_t stream) {
+    qsa_ensure_topk_split_workspace();
+
+    std::mt19937 rng(20261228);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pos_sub = std::ldexp(1.0f, -140);
+    const float neg_sub = -std::ldexp(1.0f, -140);
+    const float pos_inf = std::numeric_limits<float>::infinity();
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    auto mark_sampled_slots = [](int vis, std::vector<uint8_t>& sampled) {
+        sampled.assign(static_cast<size_t>(vis), 0u);
+        const int n8 = vis >> 3;
+        for (int tid = 0; tid < 1024; ++tid) {
+            const int b_lo = static_cast<int>((static_cast<int64_t>(tid) * n8) >> 10);
+            const int b_hi = static_cast<int>((static_cast<int64_t>(tid + 1) * n8) >> 10);
+            const int span = b_hi - b_lo;
+            const uint32_t hash = static_cast<uint32_t>(tid) * 2654435761u;
+            const int off = (span > 1)
+                ? static_cast<int>((static_cast<uint64_t>(hash) * static_cast<uint64_t>(span)) >> 32)
+                : 0;
+            const int base = (b_lo + off) * 8;
+            for (int i = 0; i < 8 && base + i < vis; ++i) {
+                sampled[static_cast<size_t>(base + i)] = 1u;
+            }
+        }
+    };
+
+    auto verify_batch = [&](int vis, int stride, int B,
+                            const std::vector<int32_t>& h_vis,
+                            const std::vector<float>& h_scores,
+                            const std::string& tag) {
+        DevBuf<float> d_scores(h_scores.size());
+        DevBuf<int32_t> d_vis(B);
+        DevBuf<int32_t> d_sel_1024(static_cast<size_t>(B) * kQsaTopKBlocks);
+        DevBuf<int32_t> d_sel_split(static_cast<size_t>(B) * kQsaTopKBlocks);
+        d_scores.upload(h_scores, stream);
+        d_vis.upload(h_vis, stream);
+
+        QsaIndexParams ip{};
+        ip.visible_blocks = d_vis.ptr;
+        ip.logits_workspace = d_scores.ptr;
+        ip.num_queries = B;
+        ip.max_visible_blocks = vis;
+        ip.logits_stride = stride;
+
+        std::vector<int32_t> out_1024, out_split;
+        {
+            ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+            ScopedEnvOverride env_1024("Q4_QSA_TOPK_LARGE_1024", "1");
+            ip.selected_blocks = d_sel_1024.ptr;
+            qsa_topk512(ip, stream);
+            out_1024 = d_sel_1024.download(stream);
+        }
+        {
+            ScopedEnvOverride env_split("Q4_QSA_TOPK_SPLIT_CTA", "1");
+            ip.selected_blocks = d_sel_split.ptr;
+            qsa_topk512(ip, stream);
+            out_split = d_sel_split.download(stream);
+        }
+
+        expect(out_split == out_1024, tag + ": split_cta vs 1024t bit-exact");
+        for (int q = 0; q < B; ++q) {
+            const int qvis = h_vis[q];
+            std::vector<int32_t> cpu_ref(kQsaTopKBlocks);
+            topk512_select_cpu(qvis, h_scores.data() + static_cast<size_t>(q) * stride, cpu_ref.data());
+            if (qvis > kQsaTopKBlocks) {
+                std::sort(cpu_ref.begin(), cpu_ref.end());
+            }
+            const int32_t* g = out_split.data() + static_cast<size_t>(q) * kQsaTopKBlocks;
+            if (qvis > kQsaTopKBlocks) {
+                bool asc = true;
+                for (int i = 1; i < kQsaTopKBlocks; ++i) {
+                    if (g[i] <= g[i - 1]) asc = false;
+                }
+                expect(asc, tag + " q=" + std::to_string(q) + ": canonical strictly ascending");
+            }
+            expect(std::memcmp(g, cpu_ref.data(), kQsaTopKBlocks * sizeof(int32_t)) == 0,
+                   tag + " q=" + std::to_string(q) + ": split_cta vs cpu");
+        }
+    };
+
+    // 1. Parity across vis={65536, 131072, 262144, 262147} and B={1, 4, 8}.
+    //    For B=8, populate all 8 adversarial regimes simultaneously in one batch.
+    for (int vis : {65536, 131072, 262144, 262147}) {
+        const int stride = vis;  // 262147 intentionally exercises odd unaligned strides for B > 1
+        std::vector<uint8_t> sampled;
+        mark_sampled_slots(vis, sampled);
+
+        for (int B : {1, 4, 8}) {
+            std::vector<int32_t> h_vis(B, vis);
+            std::vector<float> h_scores(static_cast<size_t>(B) * stride, 0.0f);
+            auto row = [&](int q) -> float* {
+                return h_scores.data() + static_cast<size_t>(q) * stride;
+            };
+
+            // q=0: realistic sparse ReLU distribution (common Case 1).
+            for (int i = 0; i < vis; ++i) row(0)[i] = std::max(0.0f, dist(rng));
+            if (B >= 4) {
+                // q=1: all-zeros (dense tie at +0.0f -> [0..511]).
+                std::fill_n(row(1), vis, 0.0f);
+                // q=2: massive tie plateau (>4096 tied at 7.5f + 220 strictly above -> dense Case 2b).
+                for (int i = 0; i < vis; ++i) {
+                    row(2)[i] = ((i % 11) == 4) ? 7.5f : ((i & 1) ? -0.0f : -2.0f);
+                }
+                for (int i = 0; i < 220; ++i) {
+                    row(2)[vis - 1 - i * 17] = 10.0f + static_cast<float>(i) * 0.25f;
+                }
+                // q=3: NaNs + subnormals + signed zeros + infinities + late spikes.
+                for (int i = 0; i < vis; ++i) {
+                    const int r = i % 17;
+                    if (r == 0 || r == 5) row(3)[i] = qnan;
+                    else if (r == 1) row(3)[i] = -0.0f;
+                    else if (r == 2) row(3)[i] = +0.0f;
+                    else if (r == 3) row(3)[i] = pos_sub;
+                    else if (r == 4) row(3)[i] = neg_sub;
+                    else if (r == 6) row(3)[i] = neg_inf;
+                    else row(3)[i] = dist(rng) - 3.0f;
+                }
+                for (int i = 0; i < 64; ++i) row(3)[vis - 64 + i] = pos_inf;
+                for (int i = 0; i < 600; ++i) {
+                    row(3)[vis - 700 + i] = pos_sub * static_cast<float>((i & 15) + 1);
+                }
+            }
+            if (B >= 8) {
+                // q=4: exact pivot ties captured across multiple CTAs (<=2048 tied -> Case 2a sort).
+                for (int i = 0; i < vis; ++i) row(4)[i] = -1.0f;
+                for (int i = 0; i < 310; ++i) {
+                    row(4)[(i * 193 + 17) % vis] = 25.0f + static_cast<float>(i) * 0.01f;
+                }
+                for (int i = 0; i < 1100; ++i) {
+                    const int pos = (i * 53 + 9) % vis;
+                    if (row(4)[pos] < 10.0f) row(4)[pos] = 12.25f;
+                }
+                // q=5: forced Stage 1 candidate overflow (>4096 unsampled elements > piv -> Case 3).
+                std::fill_n(row(5), vis, 0.0f);
+                int placed = 0;
+                for (int i = 0; i < vis && placed < 6000; ++i) {
+                    if (!sampled[static_cast<size_t>(i)]) {
+                        row(5)[i] = 10.0f + static_cast<float>(placed & 255) * 0.0625f;
+                        ++placed;
+                    }
+                }
+                // q=6: all-NaN input (piv == 0u -> Stage 0 fallback -> [0..511]).
+                std::fill_n(row(6), vis, qnan);
+                // q=7: subnormal-only positive/negative ordering near zero (no FTZ flushing).
+                for (int i = 0; i < vis; ++i) {
+                    row(7)[i] = ((i & 3) == 0) ? neg_sub : -0.0f;
+                }
+                for (int i = 0; i < 700; ++i) {
+                    const int pos = (i * 89 + 3) % vis;
+                    row(7)[pos] = std::ldexp(1.0f, -149 + (i % 16));
+                }
+            }
+
+            verify_batch(vis, stride, B, h_vis, h_scores,
+                         "split_cta vis=" + std::to_string(vis) + " B=" + std::to_string(B));
+        }
+    }
+
+    // 2. Mixed runtime visible_blocks inside a single 1M-bucket batch (vis={0, 300, 4000, 262144}).
+    {
+        constexpr int kMaxVis = 262144;
+        constexpr int kB = 4;
+        const std::vector<int32_t> h_vis = {0, 300, 4000, kMaxVis};
+        std::vector<float> h_scores(static_cast<size_t>(kB) * kMaxVis, 0.0f);
+        for (int q = 0; q < kB; ++q) {
+            float* r = h_scores.data() + static_cast<size_t>(q) * kMaxVis;
+            for (int i = 0; i < h_vis[q]; ++i) r[i] = std::max(0.0f, dist(rng));
+        }
+        verify_batch(kMaxVis, kMaxVis, kB, h_vis, h_scores, "split_cta mixed_vis_1m_bucket");
+    }
+
+    // 3. 20x alternating CUDA Graph replay coherence test (vis=262144, B=4):
+    //    Pattern A and Pattern B mix normal Case 1, Case 2 ties, NaN/subnormals, and overflow
+    //    to prove Stage 0 header init + Stage 2 header reset leave zero stale state across replays.
+    {
+        constexpr int kVis = 262144;
+        constexpr int kB = 4;
+        std::vector<uint8_t> sampled;
+        mark_sampled_slots(kVis, sampled);
+
+        std::vector<float> scores_a(static_cast<size_t>(kB) * kVis, 0.0f);
+        std::vector<float> scores_b(static_cast<size_t>(kB) * kVis, 0.0f);
+        auto fill_pattern = [&](std::vector<float>& buf, float bias, int seed_shift) {
+            auto r = [&](int q) { return buf.data() + static_cast<size_t>(q) * kVis; };
+            for (int i = 0; i < kVis; ++i) {
+                r(0)[i] = std::max(0.0f, dist(rng) + bias);
+                r(1)[i] = ((i + seed_shift) % 13 == 0) ? (8.0f + bias) : 0.0f;
+                r(2)[i] = ((i + seed_shift) % 7 == 0) ? qnan : (dist(rng) - 1.0f + bias);
+                r(3)[i] = 0.0f;
+            }
+            for (int i = 0; i < 300; ++i) {
+                r(1)[((i * 191 + seed_shift * 37) % kVis)] = 20.0f + static_cast<float>(i) * 0.1f;
+            }
+            int placed = 0;
+            for (int i = seed_shift; i < kVis && placed < 5500; ++i) {
+                if (!sampled[static_cast<size_t>(i)]) {
+                    r(3)[i] = 12.0f + bias + static_cast<float>((placed + seed_shift) & 127) * 0.125f;
+                    ++placed;
+                }
+            }
+        };
+        fill_pattern(scores_a, +0.5f, 1);
+        fill_pattern(scores_b, -0.25f, 5);
+
+        DevBuf<float> d_scores(static_cast<size_t>(kB) * kVis);
+        DevBuf<int32_t> d_vis(kB);
+        DevBuf<int32_t> d_sel(static_cast<size_t>(kB) * kQsaTopKBlocks);
+        d_vis.upload({kVis, kVis, kVis, kVis}, stream);
+
+        QsaIndexParams ip{};
+        ip.visible_blocks = d_vis.ptr;
+        ip.logits_workspace = d_scores.ptr;
+        ip.selected_blocks = d_sel.ptr;
+        ip.num_queries = kB;
+        ip.max_visible_blocks = kVis;
+        ip.logits_stride = kVis;
+
+        std::vector<int32_t> ref_a, ref_b;
+        {
+            ScopedEnvOverride env_no_split("Q4_QSA_TOPK_SPLIT_CTA", "0");
+            ScopedEnvOverride env_1024("Q4_QSA_TOPK_LARGE_1024", "1");
+            d_scores.upload(scores_a, stream);
+            qsa_topk512(ip, stream);
+            ref_a = d_sel.download(stream);
+            d_scores.upload(scores_b, stream);
+            qsa_topk512(ip, stream);
+            ref_b = d_sel.download(stream);
+        }
+        expect(ref_a != ref_b, "split_cta graph: patterns A and B must differ");
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        {
+            ScopedEnvOverride env_split("Q4_QSA_TOPK_SPLIT_CTA", "1");
+            CUDA_OK(cudaStreamSynchronize(stream));
+            CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            qsa_topk512(ip, stream);
+            CUDA_OK(cudaStreamEndCapture(stream, &graph));
+            CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        }
+
+        int bad = 0;
+        for (int iter = 0; iter < 20; ++iter) {
+            const bool is_a = (iter & 1) == 0;
+            d_scores.upload(is_a ? scores_a : scores_b, stream);
+            CUDA_OK(cudaGraphLaunch(exec, stream));
+            const auto got = d_sel.download(stream);
+            if (got != (is_a ? ref_a : ref_b)) {
+                ++bad;
+            }
+        }
+        expect(bad == 0,
+               "split_cta 20x alternating CUDA Graph replay bad=" + std::to_string(bad));
+
+        CUDA_OK(cudaGraphExecDestroy(exec));
+        CUDA_OK(cudaGraphDestroy(graph));
+    }
+
+    std::cout << "[PASS] gpu_qsa_topk512_split_cta_parity_and_graph "
+              << "(vis={65536,131072,262144,262147}, B={1,4,8}, zeros/ties/NaN/subnormals/overflow/mixed/20x graph)\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6141,6 +6952,9 @@ int main(int argc, char** argv) {
         test_qsa_strided_qkv_idx_prepare_bitexact(stream);
         test_qsa_lowb_prepare_state_indices_and_has_init(stream);
         test_qsa_lowb_identity_selected_blocks(stream);
+        test_qsa_batched_prefill_tight_max_groups_parity_and_bench(stream);
+        test_qsa_topk512_large_128k_1m_parity_and_bench(stream);
+        test_qsa_topk512_split_cta_parity_and_graph(stream);
     }
     if (run_bench) {
         bench_qsa_decode_and_mtp_128k(stream);

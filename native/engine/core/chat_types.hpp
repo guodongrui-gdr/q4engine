@@ -64,6 +64,8 @@ struct CompletionRequest {
     SamplingParams sampling;
     std::string request_id;
     std::function<bool()> is_cancelled;
+    // Populated by the tokenizer even when generation fails before returning usage.
+    mutable std::optional<size_t> log_prompt_tokens{};
 };
 
 struct ResponseFormat {
@@ -91,6 +93,8 @@ struct ChatCompletionRequest {
     SamplingParams sampling;
     std::string request_id;
     std::function<bool()> is_cancelled;
+    // Populated by the tokenizer even when generation fails before returning usage.
+    mutable std::optional<size_t> log_prompt_tokens{};
 };
 
 struct GenerationResult {
@@ -106,6 +110,11 @@ struct GenerationResult {
     double ttft_ms = 0.0;
     double tpot_ms = 0.0;
     std::optional<bool> response_format_valid;
+    std::optional<double> queue_wait_ms{};
+    std::optional<size_t> prefill_recompute_tokens{};
+    std::optional<double> tokenize_ms{};
+    std::optional<double> first_step_ms{};
+    std::optional<double> first_token_callback_ms{};
 };
 
 struct ChatStreamEvent {

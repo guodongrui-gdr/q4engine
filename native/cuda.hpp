@@ -1,4 +1,5 @@
 #pragma once
+#include "engine/core/cuda_error.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -13,7 +14,7 @@ inline void check(cudaError_t status, const char* expr) {
     if (status != cudaSuccess) {
         const char* name = cudaGetErrorName(status);
         const char* msg = cudaGetErrorString(status);
-        throw std::runtime_error(
+        throw CudaError(status,
             std::string(expr) + " failed (" + (name ? name : "cudaErrorUnknown") + "): " +
             (msg ? msg : "unknown CUDA error"));
     }

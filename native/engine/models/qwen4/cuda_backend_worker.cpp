@@ -713,10 +713,20 @@ void Q4EngineBackend::worker_maybe_snapshot_prompt_tail(
     mtp_b1_draft_bt_key_ = BlockTableLaneKey{};
     dflash_b1_verify_bt_key_ = BlockTableLaneKey{};
     dflash_batch_verify_bt_keys_.fill(BlockTableLaneKey{});
+    // Invalidate any cached AR decode graph block-table entry for this session
+    // because copy-on-write replaced physical page IDs while keeping sid and page count.
+    for (auto& [bucket_key, staged_lanes] : bucket_staged_lanes_) {
+        (void)bucket_key;
+        for (auto& lane_key : staged_lanes) {
+            if (lane_key.sid == rs->sid) {
+                lane_key = BlockTableLaneKey{};
+            }
+        }
+    }
 }
 
 size_t Q4EngineBackend::worker_target_end(const RequestState& rs) const noexcept {
-    const size_t lookahead = cfg_.dflash_enabled()
+    const size_t lookahead = engine_->dflash_enabled()
         ? std::min<size_t>(cfg_.dflash_block_size, kEngineDFlash2MaxBlockSize) : 0u;
     return std::clamp(rs.req.prompt_ids.size() + rs.req.max_tokens + lookahead,
                       size_t{1}, cfg_.max_seq_len);
@@ -1178,6 +1188,7 @@ void Q4EngineBackend::worker_admit_request(
 }
 
 bool Q4EngineBackend::worker_admit_pending_requests(WorkerContext& ctx) {
+    ctx.adm_cfg.kv_admission_watermark = cfg_.admission_watermark();
 auto compute_rs_prefix_fp = [&](const std::shared_ptr<RequestState>& rs) {
     if (rs->has_prefix_fingerprint) return;
     rs->has_prefix_fingerprint = true;
@@ -1508,7 +1519,531 @@ if (!ctx.prefill_items.empty() && !ctx.decode_items.empty() && cfg_.enable_mixed
         const size_t B_d = ctx.mix_dec_reqs.size();
         const size_t B_p = ctx.mix_pf_reqs.size();
         const size_t B_all = B_d + B_p;
-        try {
+
+        // Fast path: when every prefill lane is a 1-token warm prefix-hit tail
+        // recompute (num_tokens == 1 && has_valid_state), fold all B_d + B_p
+        // lanes into one batched autoregressive decode CUDA Graph replay.
+        bool ran_mixed_fold_n1 = false;
+        {
+            bool all_pf_warm_n1 = (B_p > 0u);
+            bool any_greedy = false;
+            bool any_stochastic = false;
+            bool any_pf_packed_hidden_needed = false;
+            size_t fold_max_vis_blocks = 0u;
+            for (size_t d = 0; d < B_d; ++d) {
+                const auto& rs = ctx.mix_dec_reqs[d];
+                if (rs->use_greedy || rs->base_sampling.temperature <= 0.0f) {
+                    any_greedy = true;
+                } else {
+                    any_stochastic = true;
+                }
+                fold_max_vis_blocks =
+                    std::max(fold_max_vis_blocks, (rs->next_decode_pos + 1u) / 4u);
+            }
+            for (size_t p = 0; p < B_p; ++p) {
+                const auto& item = ctx.mix_pf_items[p];
+                const auto& rs = ctx.mix_pf_reqs[p];
+                if (item.num_tokens != 1u || !rs->has_valid_state ||
+                    item.start_pos >= rs->req.prompt_ids.size()) {
+                    all_pf_warm_n1 = false;
+                }
+                if (item.is_last_prefill_chunk) {
+                    if (rs->use_greedy || rs->base_sampling.temperature <= 0.0f) {
+                        any_greedy = true;
+                    } else {
+                        any_stochastic = true;
+                        if (ctx.cache_packed_hidden && rs->req.commit_to_cache &&
+                            packed_prompt_topk_eligible(rs->base_sampling)) {
+                            any_pf_packed_hidden_needed = true;
+                        }
+                    }
+                }
+                fold_max_vis_blocks =
+                    std::max(fold_max_vis_blocks, (item.start_pos + 1u) / 4u);
+            }
+
+            size_t B_pad_fold =
+                select_decode_graph_bucket(B_all, engine_cfg_.cuda_graph_buckets);
+            MixedFoldN1PolicyInput fold_policy{};
+            fold_policy.enabled = ctx.mixed_fold_n1_env;
+            fold_policy.enable_cuda_graphs = cfg_.enable_cuda_graphs;
+            fold_policy.mtp_enabled = mtp_hw_enabled_mix;
+            fold_policy.cache_packed_hidden_needed = any_pf_packed_hidden_needed;
+            fold_policy.unify_mixed_temp = ctx.unify_mixed_temp_env;
+            fold_policy.any_greedy = any_greedy;
+            fold_policy.any_stochastic = any_stochastic;
+            fold_policy.num_decode_seqs = B_d;
+            fold_policy.num_prefill_seqs = B_p;
+            fold_policy.all_prefill_are_warm_n1 = all_pf_warm_n1;
+            fold_policy.graph_bucket = B_pad_fold;
+
+            if (can_fold_mixed_n1_to_decode_graph(fold_policy)) {
+                const auto visibility = ar_vis_tier_enabled()
+                    ? DecodeVisibility::select(fold_max_vis_blocks,
+                                               engine_cfg_.intermediate_decode_graphs)
+                    : DecodeVisibility{};
+                auto prepare_fold_graph = [&](size_t active, size_t& padded, auto ensure) {
+                    if (compact_ar_bucket(engine_cfg_, active) &&
+                        !engine_->stage_profile_enabled() &&
+                        ensure(active)) {
+                        padded = active;
+                        return true;
+                    }
+                    return padded > 0 && ensure(padded);
+                };
+
+                bool fold_use_topk = false;
+                bool fold_graph_ready = false;
+                if (!any_stochastic) {
+                    fold_graph_ready = prepare_fold_graph(
+                        B_all, B_pad_fold, [&](size_t rows) {
+                            return ensure_decode_graph_bucket_locked(rows, visibility);
+                        });
+                } else {
+                    bool all_fast_topk = (B_pad_fold > 0 && B_pad_fold <= 32u);
+                    int max_active_topk = 1;
+                    auto check_topk_lane = [&](const RequestState& rs) {
+                        if (!rs.use_greedy && rs.base_sampling.temperature > 0.0f) {
+                            if (rs.base_sampling.top_k <= 0 || rs.base_sampling.top_k > 64) {
+                                all_fast_topk = false;
+                            } else if (rs.base_sampling.top_k > max_active_topk) {
+                                max_active_topk = rs.base_sampling.top_k;
+                            }
+                        }
+                    };
+                    for (size_t d = 0; all_fast_topk && d < B_d; ++d) {
+                        check_topk_lane(*ctx.mix_dec_reqs[d]);
+                    }
+                    for (size_t p = 0; all_fast_topk && p < B_p; ++p) {
+                        if (ctx.mix_pf_items[p].is_last_prefill_chunk) {
+                            check_topk_lane(*ctx.mix_pf_reqs[p]);
+                        }
+                    }
+                    fold_use_topk = all_fast_topk && prepare_fold_graph(
+                        B_all, B_pad_fold, [&](size_t rows) {
+                            return ensure_decode_topk_graph_bucket_locked(
+                                rows, max_active_topk, visibility);
+                        });
+                    fold_graph_ready = fold_use_topk ||
+                        (B_pad_fold > 0 &&
+                         ensure_decode_logits_graph_bucket_locked(B_pad_fold, visibility));
+                }
+
+                if (fold_graph_ready) {
+                    ran_mixed_fold_n1 = true;
+                    try {
+                        worker_flush_all_pending_mtp_drafts(ctx);
+                        const auto* gb = engine_->bucket_buffers(B_pad_fold);
+                        if (gb == nullptr) {
+                            throw std::runtime_error(
+                                "Q4EngineBackend: missing CUDA Graph bucket buffers");
+                        }
+                        cudaStream_t s = engine_->primary_stream();
+                        const bool df_warm_fold =
+                            engine_->dflash_runtime_ready() && B_pad_fold <= 16u;
+                        if (df_warm_fold) {
+                            ctx.df_warm_slots.resize(B_all);
+                            ctx.df_warm_pos.resize(B_all);
+                            for (size_t d = 0; d < B_d; ++d) {
+                                ctx.df_warm_slots[d] =
+                                    static_cast<int32_t>(ctx.mix_dec_reqs[d]->state_slot);
+                                ctx.df_warm_pos[d] =
+                                    static_cast<int32_t>(ctx.mix_dec_reqs[d]->next_decode_pos);
+                            }
+                            for (size_t p = 0; p < B_p; ++p) {
+                                ctx.df_warm_slots[B_d + p] =
+                                    static_cast<int32_t>(ctx.mix_pf_reqs[p]->state_slot);
+                                ctx.df_warm_pos[B_d + p] =
+                                    static_cast<int32_t>(ctx.mix_pf_items[p].start_pos);
+                            }
+                        }
+
+                        if (any_stochastic) {
+                            ctx.stoch_temps.resize(B_all);
+                            ctx.stoch_top_ks.resize(B_all);
+                            ctx.stoch_top_ps.resize(B_all);
+                            ctx.stoch_u_sample.resize(B_all);
+                            for (size_t d = 0; d < B_d; ++d) {
+                                const auto& rs = ctx.mix_dec_reqs[d];
+                                if (rs->use_greedy || rs->base_sampling.temperature <= 0.0f) {
+                                    ctx.stoch_temps[d] = 0.0f;
+                                    ctx.stoch_top_ks[d] = 0;
+                                    ctx.stoch_top_ps[d] = 1.0f;
+                                    ctx.stoch_u_sample[d] = 0.0;
+                                } else {
+                                    ctx.stoch_temps[d] = rs->base_sampling.temperature;
+                                    ctx.stoch_top_ks[d] = rs->base_sampling.top_k;
+                                    ctx.stoch_top_ps[d] = rs->base_sampling.top_p;
+                                    ctx.stoch_u_sample[d] = rs->rng.next_uniform();
+                                }
+                            }
+                            for (size_t p = 0; p < B_p; ++p) {
+                                const size_t lane = B_d + p;
+                                const auto& rs = ctx.mix_pf_reqs[p];
+                                if (!ctx.mix_pf_items[p].is_last_prefill_chunk ||
+                                    rs->use_greedy || rs->base_sampling.temperature <= 0.0f) {
+                                    ctx.stoch_temps[lane] = 0.0f;
+                                    ctx.stoch_top_ks[lane] = 0;
+                                    ctx.stoch_top_ps[lane] = 1.0f;
+                                    ctx.stoch_u_sample[lane] = 0.0;
+                                } else {
+                                    ctx.stoch_temps[lane] = rs->base_sampling.temperature;
+                                    ctx.stoch_top_ks[lane] = rs->base_sampling.top_k;
+                                    ctx.stoch_top_ps[lane] = rs->base_sampling.top_p;
+                                    ctx.stoch_u_sample[lane] = rs->rng.next_uniform();
+                                }
+                            }
+                        }
+
+                        auto& staged = bucket_staged_lanes_[B_pad_fold];
+                        if (staged.size() != B_pad_fold) {
+                            staged.assign(B_pad_fold, BlockTableLaneKey{});
+                        }
+                        ctx.ple_priors.assign(B_pad_fold, q4::PleTable::initial);
+                        ctx.next_ple_priors.resize(B_pad_fold);
+
+                        size_t dirty_run_start = B_pad_fold;
+                        auto flush_dirty_bt = [&](size_t run_end) {
+                            if (dirty_run_start < run_end) {
+                                const size_t offset = dirty_run_start * ctx.max_pages_geom;
+                                const size_t elems = (run_end - dirty_run_start) * ctx.max_pages_geom;
+                                Q4_CHECK(cudaMemcpyAsync(gb->block_table + offset,
+                                                         host_buf_.block_table.get() + offset,
+                                                         elems * sizeof(int32_t),
+                                                         cudaMemcpyHostToDevice, s));
+                                dirty_run_start = B_pad_fold;
+                            }
+                        };
+
+                        for (size_t lane = 0; lane < B_pad_fold; ++lane) {
+                            host_buf_.seq_ids.get()[lane] = static_cast<int32_t>(lane);
+                            host_buf_.cu_seqlens_q.get()[lane] = static_cast<int32_t>(lane);
+                            if (lane < B_all) {
+                                const bool is_pf_lane = (lane >= B_d);
+                                const auto& rs = is_pf_lane
+                                    ? ctx.mix_pf_reqs[lane - B_d]
+                                    : ctx.mix_dec_reqs[lane];
+                                const int32_t in_tok = is_pf_lane
+                                    ? rs->req.prompt_ids[ctx.mix_pf_items[lane - B_d].start_pos]
+                                    : *rs->pending_tok;
+                                const size_t pos = is_pf_lane
+                                    ? ctx.mix_pf_items[lane - B_d].start_pos
+                                    : rs->next_decode_pos;
+                                host_buf_.token_ids.get()[lane] = static_cast<int64_t>(in_tok);
+                                host_buf_.positions.get()[lane] = static_cast<int64_t>(pos);
+                                host_buf_.positions_i32.get()[lane] = static_cast<int32_t>(pos);
+                                host_buf_.state_indices.get()[lane] =
+                                    static_cast<int32_t>(rs->state_slot);
+                                host_buf_.seq_lens.get()[lane] = static_cast<int32_t>(pos + 1u);
+                                host_buf_.visible_blocks.get()[lane] =
+                                    static_cast<int32_t>((pos + 1u) / 4u);
+                                host_buf_.has_initial_states.get()[lane] = 1u;
+                                ctx.ple_priors[lane] = rs->ple_prior;
+                                const BlockTableLaneKey key{rs->sid, rs->pages.size()};
+                                if (!(staged[lane] == key)) {
+                                    int32_t* row =
+                                        host_buf_.block_table.get() + lane * ctx.max_pages_geom;
+                                    std::fill_n(row, ctx.max_pages_geom, 0);
+                                    const size_t copy_pages =
+                                        std::min(rs->pages.size(), ctx.max_pages_geom);
+                                    if (copy_pages > 0) {
+                                        std::copy_n(rs->pages.data(), copy_pages, row);
+                                    }
+                                    staged[lane] = key;
+                                    if (dirty_run_start == B_pad_fold) dirty_run_start = lane;
+                                } else {
+                                    flush_dirty_bt(lane);
+                                }
+                            } else {
+                                host_buf_.token_ids.get()[lane] = 0;
+                                host_buf_.positions.get()[lane] = 0;
+                                host_buf_.positions_i32.get()[lane] = 0;
+                                host_buf_.state_indices.get()[lane] =
+                                    static_cast<int32_t>(pad_state_slot_);
+                                host_buf_.seq_lens.get()[lane] = 1;
+                                host_buf_.visible_blocks.get()[lane] = 0;
+                                host_buf_.has_initial_states.get()[lane] = 0u;
+                                const BlockTableLaneKey key{pad_session_id_, size_t{1}};
+                                if (!(staged[lane] == key)) {
+                                    int32_t* row =
+                                        host_buf_.block_table.get() + lane * ctx.max_pages_geom;
+                                    std::fill_n(row, ctx.max_pages_geom, 0);
+                                    row[0] = static_cast<int32_t>(pad_page_id_);
+                                    staged[lane] = key;
+                                    if (dirty_run_start == B_pad_fold) dirty_run_start = lane;
+                                } else {
+                                    flush_dirty_bt(lane);
+                                }
+                            }
+                        }
+                        flush_dirty_bt(B_pad_fold);
+                        host_buf_.cu_seqlens_q.get()[B_pad_fold] =
+                            static_cast<int32_t>(B_pad_fold);
+
+                        if (engine_->can_stage_decode_graph_meta_fast(B_pad_fold)) {
+                            std::array<Q4Engine::DecodeGraphLaneMeta,
+                                       Q4Engine::kDecodeGraphMetaMaxBatch>
+                                fast_lanes{};
+                            for (size_t lane = 0; lane < B_pad_fold; ++lane) {
+                                fast_lanes[lane].token_id = host_buf_.token_ids.get()[lane];
+                                fast_lanes[lane].position = host_buf_.positions.get()[lane];
+                                fast_lanes[lane].ple_prior_0 = ctx.ple_priors[lane][0];
+                                fast_lanes[lane].ple_prior_1 = ctx.ple_priors[lane][1];
+                                fast_lanes[lane].position_i32 = host_buf_.positions_i32.get()[lane];
+                                fast_lanes[lane].state_index = host_buf_.state_indices.get()[lane];
+                                fast_lanes[lane].seq_len = host_buf_.seq_lens.get()[lane];
+                                fast_lanes[lane].visible_blocks =
+                                    host_buf_.visible_blocks.get()[lane];
+                                fast_lanes[lane].has_initial_state =
+                                    host_buf_.has_initial_states.get()[lane];
+                                ctx.next_ple_priors[lane] = {ctx.ple_priors[lane][1],
+                                                             host_buf_.token_ids.get()[lane]};
+                            }
+                            engine_->stage_decode_graph_meta_and_ple_async(
+                                B_pad_fold, std::span<const Q4Engine::DecodeGraphLaneMeta>(
+                                                fast_lanes.data(), B_pad_fold));
+                        } else {
+                            Q4_CHECK(cudaMemcpyAsync(gb->token_ids, host_buf_.token_ids.get(),
+                                                     B_pad_fold * sizeof(int64_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->positions, host_buf_.positions.get(),
+                                                     B_pad_fold * sizeof(int64_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->positions_i32,
+                                                     host_buf_.positions_i32.get(),
+                                                     B_pad_fold * sizeof(int32_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->state_indices,
+                                                     host_buf_.state_indices.get(),
+                                                     B_pad_fold * sizeof(int32_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->seq_lens, host_buf_.seq_lens.get(),
+                                                     B_pad_fold * sizeof(int32_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->visible_blocks,
+                                                     host_buf_.visible_blocks.get(),
+                                                     B_pad_fold * sizeof(int32_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            Q4_CHECK(cudaMemcpyAsync(gb->has_initial_states,
+                                                     host_buf_.has_initial_states.get(),
+                                                     B_pad_fold * sizeof(uint8_t),
+                                                     cudaMemcpyHostToDevice, s));
+                            engine_->stage_ple_async(
+                                std::span<const int64_t>(host_buf_.token_ids.get(), B_pad_fold),
+                                {}, ctx.ple_priors, ctx.next_ple_priors);
+                        }
+
+                        if (!any_stochastic) {
+                            if (__builtin_expect(engine_->stage_profile_enabled(), 0)) {
+                                engine_->run_decode_bucket_eager_profiled(
+                                    B_pad_fold, /*greedy=*/true);
+                            } else {
+                                engine_->launch_decode_graph(B_pad_fold, visibility);
+                            }
+                        } else if (__builtin_expect(engine_->stage_profile_enabled(), 0)) {
+                            engine_->run_decode_bucket_eager_profiled(
+                                B_pad_fold, /*greedy=*/false, static_cast<int>(B_all),
+                                ctx.stoch_temps.data(), ctx.stoch_top_ks.data(),
+                                ctx.stoch_top_ps.data(), ctx.stoch_u_sample.data());
+                        } else if (fold_use_topk) {
+                            engine_->launch_decode_topk_graph_and_sample(
+                                B_pad_fold, static_cast<int>(B_all),
+                                ctx.stoch_temps.data(), ctx.stoch_top_ks.data(),
+                                ctx.stoch_top_ps.data(), ctx.stoch_u_sample.data(), visibility);
+                        } else {
+                            engine_->launch_decode_logits_graph_and_sample(
+                                B_pad_fold, static_cast<int>(B_all),
+                                ctx.stoch_temps.data(), ctx.stoch_top_ks.data(),
+                                ctx.stoch_top_ps.data(), ctx.stoch_u_sample.data(), visibility);
+                        }
+
+                        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), gb->out_token_ids,
+                                                 B_all * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, s));
+                        if (df_warm_fold) {
+                            engine_->dflash_commit_decode_fallback_kv(
+                                ctx.df_warm_slots, ctx.df_warm_pos);
+                        }
+                        worker_sync_stream_profiled(s);
+
+                        {
+                            std::lock_guard<std::mutex> lock(mu_);
+                            ++metrics_.mixed_batch_steps_total;
+                            metrics_.mixed_batch_decode_tokens_total += B_d;
+                            metrics_.mixed_batch_prefill_tokens_total += B_p;
+                            metrics_.decode_tokens_total += B_d;
+                            metrics_.prefill_tokens_total += B_p;
+                            record_graph_bucket_locked(B_pad_fold);
+                        }
+
+                        std::string pool_err;
+                        for (size_t d = 0; d < B_d; ++d) {
+                            const auto& rs = ctx.mix_dec_reqs[d];
+                            try {
+                                const int32_t in_tok = *rs->pending_tok;
+                                const int32_t next_tok = host_buf_.out_token_ids.get()[d];
+                                const size_t step_pos = rs->next_decode_pos;
+                                rs->ple_prior = ctx.next_ple_priors[d];
+                                ple_histories_[rs->sid] = rs->ple_prior;
+                                ++rs->next_decode_pos;
+                                ++rs->summary.scheduler_steps;
+                                rs->summary.last_cuda_graph_bucket = B_pad_fold;
+                                if (engine_->dflash_enabled()) {
+                                    rs->has_dflash_drafts = false;
+                                    rs->dflash_num_drafts = 0;
+                                    if (df_warm_fold) {
+                                        if (rs->dflash_kv_len != step_pos) {
+                                            rs->dflash_kv_valid_start = step_pos;
+                                        }
+                                        rs->dflash_kv_len = step_pos + 1u;
+                                    } else {
+                                        rs->dflash_kv_valid_start = step_pos + 1u;
+                                        rs->dflash_kv_len = step_pos + 1u;
+                                    }
+                                    dflash_slot_kv_meta_[rs->state_slot] = {
+                                        rs->dflash_kv_len, rs->dflash_kv_valid_start};
+                                }
+
+                                rs->pending_tok = next_tok;
+                                const std::span<const int32_t> computed_tok(&in_tok, 1);
+                                if (!pool.commit_tokens(rs->sid, computed_tok, rs->pending_tok,
+                                                        &pool_err)) {
+                                    throw std::runtime_error(
+                                        "Q4EngineBackend: commit folded mixed decode token failed: " +
+                                        pool_err);
+                                }
+
+                                const bool alive =
+                                    worker_push_token(rs, next_tok, rs->next_decode_pos, false);
+                                const bool is_eos = worker_is_stop_token(rs, next_tok);
+                                const bool finished =
+                                    !alive || rs->emitted >= rs->req.max_tokens || is_eos;
+                                if (rs->spec_drafter && !finished) {
+                                    rs->spec_drafter->append_token(next_tok);
+                                }
+                                rs->draft_from_ngram = false;
+                                rs->draft_source = DraftSource::None;
+                                rs->has_tree_drafts = false;
+                                rs->has_mtp_drafts = false;
+                                rs->num_drafts = 0;
+                                if (is_eos && alive) {
+                                    rs->summary.finish_reason = "stop";
+                                }
+                                ctx.sched.on_step_complete(rs->request_id, 1, 1, finished);
+                                if (finished) {
+                                    ctx.active_map.erase(rs->request_id);
+                                    worker_finalize_request(ctx, rs, !alive);
+                                }
+                            } catch (...) {
+                                ctx.active_map.erase(rs->request_id);
+                                ctx.sched.cancel(rs->request_id);
+                                worker_finalize_request(ctx, rs, false, std::current_exception());
+                            }
+                        }
+
+                        for (size_t p = 0; p < B_p; ++p) {
+                            const auto& item = ctx.mix_pf_items[p];
+                            const auto& rs = ctx.mix_pf_reqs[p];
+                            try {
+                                rs->ple_prior = ctx.next_ple_priors[B_d + p];
+                                ple_histories_[rs->sid] = rs->ple_prior;
+                                rs->has_valid_state = true;
+                                ++rs->summary.scheduler_steps;
+                                rs->summary.last_cuda_graph_bucket = B_pad_fold;
+                                if (engine_->dflash_enabled()) {
+                                    rs->has_dflash_drafts = false;
+                                    rs->dflash_num_drafts = 0;
+                                    if (df_warm_fold) {
+                                        if (rs->dflash_kv_len != item.start_pos) {
+                                            rs->dflash_kv_valid_start = item.start_pos;
+                                        }
+                                        rs->dflash_kv_len = item.start_pos + 1u;
+                                    } else {
+                                        rs->dflash_kv_valid_start = item.start_pos + 1u;
+                                        rs->dflash_kv_len = item.start_pos + 1u;
+                                    }
+                                    dflash_slot_kv_meta_[rs->state_slot] = {
+                                        rs->dflash_kv_len, rs->dflash_kv_valid_start};
+                                }
+
+                                const std::span<const int32_t> prompt_chunk(
+                                    rs->req.prompt_ids.data() + item.start_pos, 1u);
+                                if (item.is_last_prefill_chunk) {
+                                    rs->prefill_done = true;
+                                    const int32_t first_tok =
+                                        host_buf_.out_token_ids.get()[B_d + p];
+                                    rs->pending_tok = first_tok;
+                                    if (!pool.commit_tokens(rs->sid, prompt_chunk, rs->pending_tok,
+                                                            &pool_err)) {
+                                        throw std::runtime_error(
+                                            "Q4EngineBackend: commit folded mixed prompt failed: " +
+                                            pool_err);
+                                    }
+                                    bool alive = true;
+                                    if (rs->req.max_tokens > 0) {
+                                        alive = worker_push_token(
+                                            rs, first_tok, rs->req.prompt_ids.size(), false);
+                                    }
+                                    const bool is_eos =
+                                        (rs->req.max_tokens > 0 &&
+                                         worker_is_stop_token(rs, first_tok));
+                                    const bool finished =
+                                        !alive || rs->emitted >= rs->req.max_tokens || is_eos;
+                                    rs->draft_from_ngram = false;
+                                    rs->draft_source = DraftSource::None;
+                                    rs->has_tree_drafts = false;
+                                    rs->has_mtp_drafts = false;
+                                    rs->num_drafts = 0;
+                                    if (is_eos && alive) {
+                                        rs->summary.finish_reason = "stop";
+                                    }
+                                    worker_maybe_snapshot_prompt_tail(
+                                        pool, rs, finished, PromptCapture::None);
+                                    ctx.sched.on_step_complete(
+                                        rs->request_id, 1u,
+                                        rs->req.max_tokens > 0 ? 1u : 0u, finished);
+                                    if (finished) {
+                                        ctx.active_map.erase(rs->request_id);
+                                        worker_finalize_request(ctx, rs, !alive);
+                                    }
+                                } else {
+                                    if (!pool.commit_tokens(rs->sid, prompt_chunk, std::nullopt,
+                                                            &pool_err)) {
+                                        throw std::runtime_error(
+                                            "Q4EngineBackend: commit folded mixed prefill chunk failed: " +
+                                            pool_err);
+                                    }
+                                    rs->has_mtp_drafts = false;
+                                    rs->num_drafts = 0;
+                                    ctx.sched.on_step_complete(rs->request_id, 1u, 0u, false);
+                                }
+                            } catch (...) {
+                                ctx.active_map.erase(rs->request_id);
+                                ctx.sched.cancel(rs->request_id);
+                                worker_finalize_request(ctx, rs, false, std::current_exception());
+                            }
+                        }
+                    } catch (...) {
+                        bucket_staged_lanes_.erase(B_pad_fold);
+                        const auto err = std::current_exception();
+                        for (const auto& rs : ctx.mix_dec_reqs) {
+                            if (ctx.active_map.erase(rs->request_id) > 0) {
+                                ctx.sched.cancel(rs->request_id);
+                                worker_finalize_request(ctx, rs, false, err);
+                            }
+                        }
+                        for (const auto& rs : ctx.mix_pf_reqs) {
+                            if (ctx.active_map.erase(rs->request_id) > 0) {
+                                ctx.sched.cancel(rs->request_id);
+                                worker_finalize_request(ctx, rs, false, err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!ran_mixed_fold_n1) try {
             worker_flush_all_pending_mtp_drafts(ctx);
             ctx.mix_dec_descs.resize(B_d);
             ctx.mix_pf_descs.resize(B_p);
@@ -2280,6 +2815,11 @@ if (!ctx.prefill_items.empty()) {
             fin.next_ple_priors = ctx.next_ple_priors;
             fin.num_seqs = ctx.pf_pack.num_seqs;
             fin.total_tokens = ctx.pf_pack.total_tokens;
+            size_t max_pf_len = 0;
+            for (size_t s_idx = 0; s_idx < B_pf; ++s_idx) {
+                max_pf_len = std::max(max_pf_len, ctx.pf_batch_items[s_idx].num_tokens);
+            }
+            fin.max_prefill_seq_len = static_cast<int>(max_pf_len);
             fin.max_pages = ctx.pf_pack.max_pages_used;
             fin.max_visible_blocks = ctx.pf_pack.max_visible_blocks;
             EngineSamplingOptions batch_sampling{};
@@ -2716,6 +3256,7 @@ for (const auto& item : ctx.pf_single_items) {
         fin.ple_next_prior = &next_prior;
         fin.num_seqs = 1;
         fin.total_tokens = static_cast<int>(n);
+        fin.max_prefill_seq_len = static_cast<int>(n);
         fin.max_pages = static_cast<int>(std::max<size_t>(rs->pages.size(), 1u));
         fin.max_visible_blocks = max_vis;
         fin.sampling = step_sampling;
@@ -4176,11 +4717,27 @@ for (size_t i = 0; i < ctx.eager_reqs.size(); ++i) {
 }
 }
 
-void Q4EngineBackend::worker_loop() {
-    WorkerContext ctx(cfg_, engine_cfg_, step_buf_);
-
+void Q4EngineBackend::start_worker(bool prewarm) {
+    // Construct the scheduler synchronously so allocation errors reach the reload caller.
+    auto ctx = std::make_unique<WorkerContext>(cfg_, engine_cfg_, step_buf_);
+    std::lock_guard<std::mutex> lock(mu_);
+    delivery_ready_ = false;
+    worker_busy_ = true;
+    stop_ = false;
     try {
-    if (cfg_.prewarm_small_graphs && cfg_.enable_cuda_graphs) {
+        worker_ = std::thread([this, ctx = std::move(ctx), prewarm] {
+            worker_loop(*ctx, prewarm);
+        });
+    } catch (...) {
+        worker_busy_ = false;
+        stop_ = true;
+        throw;
+    }
+}
+
+void Q4EngineBackend::worker_loop(WorkerContext& ctx, bool prewarm) {
+    try {
+    if (prewarm && cfg_.prewarm_small_graphs && cfg_.enable_cuda_graphs) {
         for (size_t b : kPrewarmSmallGraphBuckets) {
             {
                 std::lock_guard<std::mutex> lock(mu_);

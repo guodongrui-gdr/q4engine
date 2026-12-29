@@ -15,6 +15,15 @@
 
 namespace q4::engine::bench {
 
+namespace {
+
+size_t required_kv_pages(size_t tokens, size_t page_tokens) noexcept {
+    if (tokens == 0 || page_tokens == 0) return 0;
+    return 1u + (tokens - 1u) / page_tokens;
+}
+
+} // namespace
+
 BenchReport run_dry_run_bench(const BenchOptions& opts) {
     size_t max_batch = 1;
     for (size_t b : opts.batches) {
@@ -31,8 +40,10 @@ BenchReport run_dry_run_bench(const BenchOptions& opts) {
     bcfg.mtp_depth = opts.mtp_depth;
     bcfg.dflash_model_dir = opts.dflash_model_dir;
     bcfg.dflash_block_size = opts.dflash_block_size;
-    // 512K + 512 requires at least 249 KV pages; default 512 handles full 1M+ easily.
-    bcfg.max_kv_pages = std::max<size_t>(opts.max_kv_pages, 256);
+    // Default 512 KV pages handles full 1M+ easily; explicit --max-kv-pages is respected as-is.
+    bcfg.max_kv_pages =
+        opts.max_kv_pages_explicit ? opts.max_kv_pages : std::max<size_t>(opts.max_kv_pages, 256);
+    bcfg.max_kv_pages_explicit = opts.max_kv_pages_explicit;
     bcfg.max_resident_states =
         std::max(opts.max_resident_states, std::max<size_t>(16, min_resident_states));
     bcfg.max_batch_size = std::max<size_t>(32, max_batch);
@@ -40,14 +51,38 @@ BenchReport run_dry_run_bench(const BenchOptions& opts) {
 
     DryRunBackend backend(bcfg);
 
+    const size_t effective_kv_pages =
+        backend.budget().max_kv_pages > 0 ? backend.budget().max_kv_pages : bcfg.max_kv_pages;
+    const size_t usable_pages = effective_kv_pages > 2 ? (effective_kv_pages - 2) : 0;
+    const size_t page_tokens =
+        backend.model_spec().session_geometry.page_tokens > 0
+            ? backend.model_spec().session_geometry.page_tokens
+            : SessionGeometry::kPageTokens;
+    const size_t max_seq_len =
+        backend.model_spec().session_geometry.max_context_tokens > 0
+            ? std::min(bcfg.max_seq_len, backend.model_spec().session_geometry.max_context_tokens)
+            : bcfg.max_seq_len;
+    auto fits_kv_pages = [&](size_t tokens) -> bool {
+        if (usable_pages == 0) return false;
+        return required_kv_pages(tokens, page_tokens) <= usable_pages;
+    };
+
     BenchReport rep{};
     rep.mode = std::string(mode_name(opts.mode));
     rep.model_label = std::string(cli_common::format_model_budget_label(backend.model_spec()));
     rep.dry_run = true;
     rep.profile_stages = opts.profile_stages;
+    if (opts.mode == BenchMode::Incremental && opts.repeat.has_value()) {
+        rep.repeat = opts.repeat;
+    }
     rep.mtp_depth = opts.mtp_depth;
     rep.dflash_model = opts.dflash_model_dir;
     rep.dflash_block_size = opts.dflash_block_size;
+    rep.kv_cache_dtype = bcfg.kv_cache_dtype.empty() ? opts.kv_cache_dtype : bcfg.kv_cache_dtype;
+    rep.max_kv_pages = effective_kv_pages;
+    rep.usable_kv_pages = usable_pages;
+    rep.page_tokens = page_tokens;
+    rep.scratch_bytes = bcfg.scratch_arena_bytes;
     rep.budget = backend.budget();
 
     const bool do_cold = opts.mode == BenchMode::All || opts.mode == BenchMode::Cold;
@@ -56,12 +91,17 @@ BenchReport run_dry_run_bench(const BenchOptions& opts) {
     auto is_cancelled = []() noexcept { return cli_common::received_signal() != 0; };
 
     if (do_cold) {
-        for (size_t i = 0; i < kCoreColdCases.size(); ++i) {
+        const auto cold_cases = resolve_cold_cases(opts);
+        for (size_t i = 0; i < cold_cases.size(); ++i) {
             if (is_cancelled()) break;
+            if (cold_cases[i].prompt_tokens > max_seq_len ||
+                !fits_kv_pages(cold_cases[i].prompt_tokens)) {
+                continue;
+            }
             backend.reset_session_cache();
             GenerationRequest req{};
             req.prompt_ids =
-                make_synthetic_prompt(kCoreColdCases[i].second, static_cast<int32_t>(100 + i));
+                make_synthetic_prompt(cold_cases[i].prompt_tokens, static_cast<int32_t>(100 + i));
             req.max_tokens = 1;
             req.greedy = (opts.temperature <= 0.0);
             req.temperature = opts.temperature;
@@ -73,7 +113,7 @@ BenchReport run_dry_run_bench(const BenchOptions& opts) {
             const auto sum = backend.generate(req);
 
             ColdEntry e{};
-            e.name = kCoreColdCases[i].first;
+            e.name = cold_cases[i].name;
             e.prompt_tokens = sum.prompt_tokens;
             e.recompute_tokens = sum.prefill_recompute_tokens;
             e.ttft_ms = sum.simulated_ttft_ms;
@@ -89,57 +129,84 @@ BenchReport run_dry_run_bench(const BenchOptions& opts) {
     }
 
     if (do_inc && !is_cancelled()) {
-        constexpr size_t kAppendTokens = 512;
-        for (size_t i = 0; i < kCoreIncCases.size(); ++i) {
+        const auto inc_cases = resolve_incremental_cases(opts);
+        rep.inc_cases_configured = inc_cases.size();
+        const size_t inc_repeats = rep.repeat.value_or(1u);
+        for (size_t i = 0; i < inc_cases.size(); ++i) {
             if (is_cancelled()) break;
-            backend.reset_session_cache();
-            const int32_t seed = static_cast<int32_t>(500 + i * 17);
-            auto full_prompt = make_synthetic_prompt(kCoreIncCases[i].second + kAppendTokens, seed);
+            const auto& c = inc_cases[i];
+            const size_t total_tokens = c.base_tokens + c.append_tokens;
+            const size_t req_pages = required_kv_pages(total_tokens, page_tokens);
+            if (total_tokens > max_seq_len || !fits_kv_pages(total_tokens)) {
+                SkippedIncrementalEntry sk{};
+                sk.name = c.name;
+                sk.base_tokens = c.base_tokens;
+                sk.append_tokens = c.append_tokens;
+                sk.required_pages = req_pages;
+                sk.usable_pages = usable_pages;
+                sk.reason = total_tokens > max_seq_len ? "exceeds_max_seq_len"
+                                                       : "insufficient_kv_pages";
+                rep.skipped_incremental_prefill.push_back(std::move(sk));
+                continue;
+            }
+            for (size_t rep_idx = 0; rep_idx < inc_repeats; ++rep_idx) {
+                if (is_cancelled()) break;
+                backend.reset_session_cache();
+                const int32_t seed = static_cast<int32_t>(500 + i * 17);
+                auto full_prompt = make_synthetic_prompt(total_tokens, seed);
 
-            GenerationRequest warm{};
-            warm.prompt_ids.assign(
-                full_prompt.begin(),
-                full_prompt.begin() + static_cast<ptrdiff_t>(kCoreIncCases[i].second));
-            warm.max_tokens = 0;
-            warm.greedy = true;
-            warm.mtp_depth = 0;
-            warm.commit_to_cache = true;
-            warm.is_cancelled = is_cancelled;
-            const auto warm_sum = backend.generate(warm);
-            if (is_cancelled()) break;
+                GenerationRequest warm{};
+                warm.prompt_ids.assign(
+                    full_prompt.begin(),
+                    full_prompt.begin() + static_cast<ptrdiff_t>(c.base_tokens));
+                warm.max_tokens = 0;
+                warm.greedy = true;
+                warm.mtp_depth = 0;
+                warm.commit_to_cache = true;
+                warm.is_cancelled = is_cancelled;
+                const auto warm_sum = backend.generate(warm);
+                if (is_cancelled()) break;
 
-            GenerationRequest inc{};
-            inc.session_id = warm_sum.session_id;
-            inc.prompt_ids = std::move(full_prompt);
-            inc.max_tokens = 1;
-            inc.greedy = (opts.temperature <= 0.0);
-            inc.temperature = opts.temperature;
-            inc.top_p = opts.top_p;
-            inc.top_k = opts.top_k;
-            inc.mtp_depth = opts.mtp_depth;
-            inc.commit_to_cache = true;
-            inc.is_cancelled = is_cancelled;
-            const auto inc_sum = backend.generate(inc);
+                GenerationRequest inc{};
+                inc.session_id = warm_sum.session_id;
+                inc.prompt_ids = std::move(full_prompt);
+                inc.max_tokens = 1;
+                inc.greedy = true;
+                inc.temperature = 0.0;
+                inc.top_p = 1.0;
+                inc.top_k = -1;
+                inc.mtp_depth = opts.mtp_depth;
+                inc.commit_to_cache = true;
+                inc.is_cancelled = is_cancelled;
+                const auto inc_sum = backend.generate(inc);
 
-            IncrementalEntry e{};
-            e.name = kCoreIncCases[i].first;
-            e.base_tokens = kCoreIncCases[i].second;
-            e.append_tokens = kAppendTokens;
-            e.matched_tokens = inc_sum.prefix_matched_tokens;
-            e.recompute_tokens = inc_sum.prefill_recompute_tokens;
-            e.aligned_vllm_recompute_tokens = inc_sum.aligned_vllm_recompute_tokens;
-            e.resident_tail_saved_tokens = inc_sum.resident_tail_saved_tokens;
-            e.prefix_match_kind = std::string(prefix_match_kind_name(inc_sum.prefix_match_kind));
-            e.ttft_ms = inc_sum.simulated_ttft_ms;
-            e.tpot_ms = inc_sum.simulated_tpot_ms;
-            e.tokens_per_sec =
-                e.ttft_ms > 0.0 ? (static_cast<double>(e.recompute_tokens) / (e.ttft_ms / 1000.0))
-                                : 0.0;
-            e.simulated = true;
-            rep.total_resident_tail_saved_tokens += e.resident_tail_saved_tokens;
-            rep.total_aligned_vllm_recompute_tokens += e.aligned_vllm_recompute_tokens;
-            rep.total_recompute_tokens += e.recompute_tokens;
-            rep.incremental_prefill.push_back(std::move(e));
+                IncrementalEntry e{};
+                e.name = c.name;
+                e.base_tokens = c.base_tokens;
+                e.append_tokens = c.append_tokens;
+                e.matched_tokens = inc_sum.prefix_matched_tokens;
+                e.recompute_tokens = inc_sum.prefill_recompute_tokens;
+                e.aligned_vllm_recompute_tokens = inc_sum.aligned_vllm_recompute_tokens;
+                e.resident_tail_saved_tokens = inc_sum.resident_tail_saved_tokens;
+                e.prefix_match_kind = std::string(prefix_match_kind_name(inc_sum.prefix_match_kind));
+                e.ttft_ms = inc_sum.simulated_ttft_ms;
+                e.tpot_ms = inc_sum.simulated_tpot_ms;
+                e.warm_ms = warm_sum.simulated_ttft_ms;
+                e.output_tokens = inc_sum.output_ids.size();
+                e.output_hash = output_ids_fnv1a64(inc_sum.output_ids);
+                e.finish_reason = inc_sum.finish_reason;
+                e.indexpool_score_rounds = inc_sum.indexpool_score_rounds;
+                e.scratch_peak_bytes = inc_sum.scratch_peak_bytes;
+                e.repeat_index = rep_idx;
+                e.tokens_per_sec =
+                    e.ttft_ms > 0.0 ? (static_cast<double>(e.recompute_tokens) / (e.ttft_ms / 1000.0))
+                                    : 0.0;
+                e.simulated = true;
+                rep.total_resident_tail_saved_tokens += e.resident_tail_saved_tokens;
+                rep.total_aligned_vllm_recompute_tokens += e.aligned_vllm_recompute_tokens;
+                rep.total_recompute_tokens += e.recompute_tokens;
+                rep.incremental_prefill.push_back(std::move(e));
+            }
         }
     }
 
@@ -195,20 +262,34 @@ BenchReport run_live_bench(IEngineBackend& backend,
     rep.model_label = std::string(cli_common::format_model_budget_label(backend.model_spec()));
     rep.dry_run = false;
     rep.profile_stages = opts.profile_stages;
+    if (opts.mode == BenchMode::Incremental && opts.repeat.has_value()) {
+        rep.repeat = opts.repeat;
+    }
     rep.mtp_depth = opts.mtp_depth;
     rep.dflash_model = opts.dflash_model_dir;
     rep.dflash_block_size = opts.dflash_block_size;
+    rep.kv_cache_dtype = bcfg.kv_cache_dtype.empty() ? opts.kv_cache_dtype : bcfg.kv_cache_dtype;
     rep.budget = backend.budget();
 
-    const size_t usable_pages = bcfg.max_kv_pages > 2 ? (bcfg.max_kv_pages - 2) : 0;
+    const size_t effective_kv_pages =
+        rep.budget.max_kv_pages > 0 ? rep.budget.max_kv_pages : bcfg.max_kv_pages;
+    const size_t usable_pages = effective_kv_pages > 2 ? (effective_kv_pages - 2) : 0;
     const size_t page_tokens =
         backend.model_spec().session_geometry.page_tokens > 0
             ? backend.model_spec().session_geometry.page_tokens
             : SessionGeometry::kPageTokens;
+    const size_t max_seq_len =
+        backend.model_spec().session_geometry.max_context_tokens > 0
+            ? std::min(bcfg.max_seq_len, backend.model_spec().session_geometry.max_context_tokens)
+            : bcfg.max_seq_len;
+    rep.max_kv_pages = effective_kv_pages;
+    rep.usable_kv_pages = usable_pages;
+    rep.page_tokens = page_tokens;
+    rep.scratch_bytes = bcfg.scratch_arena_bytes;
+
     auto fits_kv_pages = [&](size_t tokens) -> bool {
         if (usable_pages == 0) return false;
-        const size_t needed = (tokens + page_tokens - 1) / page_tokens;
-        return needed <= usable_pages;
+        return required_kv_pages(tokens, page_tokens) <= usable_pages;
     };
     auto is_cancelled = []() noexcept { return cli_common::received_signal() != 0; };
 
@@ -231,15 +312,17 @@ BenchReport run_live_bench(IEngineBackend& backend,
     const bool do_dec = opts.mode == BenchMode::All || opts.mode == BenchMode::Decode;
 
     if (do_cold) {
-        for (size_t i = 0; i < kCoreColdCases.size(); ++i) {
+        const auto cold_cases = resolve_cold_cases(opts);
+        for (size_t i = 0; i < cold_cases.size(); ++i) {
             if (is_cancelled()) break;
-            if (!fits_kv_pages(kCoreColdCases[i].second)) {
+            if (cold_cases[i].prompt_tokens > max_seq_len ||
+                !fits_kv_pages(cold_cases[i].prompt_tokens)) {
                 continue;
             }
             backend.reset_session_cache();
             GenerationRequest req{};
             req.prompt_ids =
-                make_synthetic_prompt(kCoreColdCases[i].second, static_cast<int32_t>(100 + i));
+                make_synthetic_prompt(cold_cases[i].prompt_tokens, static_cast<int32_t>(100 + i));
             req.max_tokens = 1;
             req.greedy = (opts.temperature <= 0.0);
             req.temperature = opts.temperature;
@@ -251,12 +334,12 @@ BenchReport run_live_bench(IEngineBackend& backend,
 
             StageProfileScope prof_scope(backend, opts.profile_stages);
             const auto sum = backend.generate(req);
-            if (auto labeled = prof_scope.finish_labeled(std::string("cold_") + kCoreColdCases[i].first)) {
+            if (auto labeled = prof_scope.finish_labeled("cold_" + cold_cases[i].name)) {
                 rep.stage_profiles.push_back(std::move(*labeled));
             }
 
             ColdEntry e{};
-            e.name = kCoreColdCases[i].first;
+            e.name = cold_cases[i].name;
             e.prompt_tokens = sum.prompt_tokens;
             e.recompute_tokens = sum.prefill_recompute_tokens;
             e.ttft_ms = sum.simulated_ttft_ms;
@@ -272,61 +355,97 @@ BenchReport run_live_bench(IEngineBackend& backend,
     }
 
     if (do_inc && !is_cancelled()) {
-        constexpr size_t kAppendTokens = 512;
-        for (size_t i = 0; i < kCoreIncCases.size(); ++i) {
+        const auto inc_cases = resolve_incremental_cases(opts);
+        rep.inc_cases_configured = inc_cases.size();
+        const size_t inc_repeats = rep.repeat.value_or(1u);
+        for (size_t i = 0; i < inc_cases.size(); ++i) {
             if (is_cancelled()) break;
-            const size_t total_tokens = kCoreIncCases[i].second + kAppendTokens;
-            if (!fits_kv_pages(total_tokens)) {
+            const auto& c = inc_cases[i];
+            const size_t total_tokens = c.base_tokens + c.append_tokens;
+            const size_t req_pages = required_kv_pages(total_tokens, page_tokens);
+            if (total_tokens > max_seq_len || !fits_kv_pages(total_tokens)) {
+                SkippedIncrementalEntry sk{};
+                sk.name = c.name;
+                sk.base_tokens = c.base_tokens;
+                sk.append_tokens = c.append_tokens;
+                sk.required_pages = req_pages;
+                sk.usable_pages = usable_pages;
+                sk.reason = total_tokens > max_seq_len ? "exceeds_max_seq_len"
+                                                       : "insufficient_kv_pages";
+                rep.skipped_incremental_prefill.push_back(std::move(sk));
                 continue;
             }
-            backend.reset_session_cache();
-            const int32_t seed = static_cast<int32_t>(500 + i * 17);
-            auto full_prompt = make_synthetic_prompt(total_tokens, seed);
+            for (size_t rep_idx = 0; rep_idx < inc_repeats; ++rep_idx) {
+                if (is_cancelled()) break;
+                backend.reset_session_cache();
+                const int32_t seed = static_cast<int32_t>(500 + i * 17);
+                auto full_prompt = make_synthetic_prompt(total_tokens, seed);
 
-            GenerationRequest warm{};
-            warm.prompt_ids.assign(
-                full_prompt.begin(),
-                full_prompt.begin() + static_cast<ptrdiff_t>(kCoreIncCases[i].second));
-            warm.max_tokens = 0;
-            warm.greedy = true;
-            warm.mtp_depth = 0;
-            warm.commit_to_cache = true;
-            warm.is_cancelled = is_cancelled;
-            const auto warm_sum = backend.generate(warm);
-            if (is_cancelled()) break;
+                GenerationRequest warm{};
+                warm.prompt_ids.assign(
+                    full_prompt.begin(),
+                    full_prompt.begin() + static_cast<ptrdiff_t>(c.base_tokens));
+                warm.max_tokens = 0;
+                warm.greedy = true;
+                warm.mtp_depth = 0;
+                warm.commit_to_cache = true;
+                warm.is_cancelled = is_cancelled;
+                const auto warm_t0 = std::chrono::steady_clock::now();
+                const auto warm_sum = backend.generate(warm);
+                const double warm_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - warm_t0)
+                                           .count();
+                if (is_cancelled()) break;
 
-            GenerationRequest inc{};
-            inc.session_id = warm_sum.session_id;
-            inc.prompt_ids = std::move(full_prompt);
-            inc.max_tokens = 1;
-            inc.greedy = (opts.temperature <= 0.0);
-            inc.temperature = opts.temperature;
-            inc.top_p = opts.top_p;
-            inc.top_k = opts.top_k;
-            inc.mtp_depth = opts.mtp_depth;
-            inc.commit_to_cache = true;
-            inc.is_cancelled = is_cancelled;
-            const auto inc_sum = backend.generate(inc);
+                GenerationRequest inc{};
+                inc.session_id = warm_sum.session_id;
+                inc.prompt_ids = std::move(full_prompt);
+                inc.max_tokens = 1;
+                inc.greedy = true;
+                inc.temperature = 0.0;
+                inc.top_p = 1.0;
+                inc.top_k = -1;
+                inc.mtp_depth = opts.mtp_depth;
+                inc.commit_to_cache = true;
+                inc.is_cancelled = is_cancelled;
 
-            IncrementalEntry e{};
-            e.name = kCoreIncCases[i].first;
-            e.base_tokens = kCoreIncCases[i].second;
-            e.append_tokens = kAppendTokens;
-            e.matched_tokens = inc_sum.prefix_matched_tokens;
-            e.recompute_tokens = inc_sum.prefill_recompute_tokens;
-            e.aligned_vllm_recompute_tokens = inc_sum.aligned_vllm_recompute_tokens;
-            e.resident_tail_saved_tokens = inc_sum.resident_tail_saved_tokens;
-            e.prefix_match_kind = std::string(prefix_match_kind_name(inc_sum.prefix_match_kind));
-            e.ttft_ms = inc_sum.simulated_ttft_ms;
-            e.tpot_ms = inc_sum.simulated_tpot_ms;
-            e.tokens_per_sec =
-                e.ttft_ms > 0.0 ? (static_cast<double>(e.recompute_tokens) / (e.ttft_ms / 1000.0))
-                                : 0.0;
-            e.simulated = false;
-            rep.total_resident_tail_saved_tokens += e.resident_tail_saved_tokens;
-            rep.total_aligned_vllm_recompute_tokens += e.aligned_vllm_recompute_tokens;
-            rep.total_recompute_tokens += e.recompute_tokens;
-            rep.incremental_prefill.push_back(std::move(e));
+                StageProfileScope prof_scope(backend, opts.profile_stages);
+                const auto inc_sum = backend.generate(inc);
+                std::string prof_label = "inc_" + c.name;
+                if (inc_repeats > 1u) {
+                    prof_label += "_r" + std::to_string(rep_idx);
+                }
+                if (auto labeled = prof_scope.finish_labeled(std::move(prof_label))) {
+                    rep.stage_profiles.push_back(std::move(*labeled));
+                }
+
+                IncrementalEntry e{};
+                e.name = c.name;
+                e.base_tokens = c.base_tokens;
+                e.append_tokens = c.append_tokens;
+                e.matched_tokens = inc_sum.prefix_matched_tokens;
+                e.recompute_tokens = inc_sum.prefill_recompute_tokens;
+                e.aligned_vllm_recompute_tokens = inc_sum.aligned_vllm_recompute_tokens;
+                e.resident_tail_saved_tokens = inc_sum.resident_tail_saved_tokens;
+                e.prefix_match_kind = std::string(prefix_match_kind_name(inc_sum.prefix_match_kind));
+                e.ttft_ms = inc_sum.simulated_ttft_ms;
+                e.tpot_ms = inc_sum.simulated_tpot_ms;
+                e.warm_ms = warm_ms;
+                e.output_tokens = inc_sum.output_ids.size();
+                e.output_hash = output_ids_fnv1a64(inc_sum.output_ids);
+                e.finish_reason = inc_sum.finish_reason;
+                e.indexpool_score_rounds = inc_sum.indexpool_score_rounds;
+                e.scratch_peak_bytes = inc_sum.scratch_peak_bytes;
+                e.repeat_index = rep_idx;
+                e.tokens_per_sec =
+                    e.ttft_ms > 0.0 ? (static_cast<double>(e.recompute_tokens) / (e.ttft_ms / 1000.0))
+                                    : 0.0;
+                e.simulated = false;
+                rep.total_resident_tail_saved_tokens += e.resident_tail_saved_tokens;
+                rep.total_aligned_vllm_recompute_tokens += e.aligned_vllm_recompute_tokens;
+                rep.total_recompute_tokens += e.recompute_tokens;
+                rep.incremental_prefill.push_back(std::move(e));
+            }
         }
     }
 
@@ -594,6 +713,17 @@ std::string format_report_json(const BenchReport& r, const BenchOptions& opts) {
        << ",\"top_k\":" << opts.top_k
        << ",\"mtp_depth\":" << r.mtp_depth;
     append_run_config_json(os, r.dry_run ? 0 : opts.warmup_steps);
+    os << ",\"kv_cache_dtype\":\"" << json_escape(r.kv_cache_dtype) << "\""
+       << ",\"max_kv_pages\":" << r.max_kv_pages
+       << ",\"usable_kv_pages\":" << r.usable_kv_pages
+       << ",\"page_tokens\":" << r.page_tokens
+       << ",\"scratch_bytes\":" << r.scratch_bytes;
+    if (r.repeat.has_value()) {
+        os << ",\"repeat\":" << *r.repeat;
+    }
+    if (r.inc_cases_configured > 0) {
+        os << ",\"inc_cases_configured\":" << r.inc_cases_configured;
+    }
     if (!r.decode_sweep.empty()) {
         os << ",\"prompt_len\":" << opts.prompt_len
            << ",\"decode_steps\":" << opts.decode_steps;
@@ -631,9 +761,34 @@ std::string format_report_json(const BenchReport& r, const BenchOptions& opts) {
            << ",\"tokens_per_sec\":" << e.tokens_per_sec
            << ",\"ttft_ms\":" << e.ttft_ms
            << ",\"tpot_ms\":" << e.tpot_ms
-           << ",\"simulated\":" << (e.simulated ? "true" : "false") << "}";
+           << ",\"warm_ms\":" << e.warm_ms
+           << ",\"output_tokens\":" << e.output_tokens
+           << ",\"output_ids_fnv1a64\":\"" << std::hex << std::setw(16) << std::setfill('0')
+           << e.output_hash << std::dec << std::setfill(' ') << "\""
+           << ",\"finish_reason\":\"" << json_escape(e.finish_reason) << "\""
+           << ",\"indexpool_score_rounds\":" << e.indexpool_score_rounds
+           << ",\"scratch_peak_bytes\":" << e.scratch_peak_bytes;
+        if (r.repeat.has_value()) {
+            os << ",\"repeat_index\":" << e.repeat_index;
+        }
+        os << ",\"simulated\":" << (e.simulated ? "true" : "false") << "}";
     }
-    os << "],\"decode_sweep\":[";
+    os << "]";
+    if (!r.skipped_incremental_prefill.empty()) {
+        os << ",\"skipped_incremental_prefill\":[";
+        for (size_t i = 0; i < r.skipped_incremental_prefill.size(); ++i) {
+            const auto& sk = r.skipped_incremental_prefill[i];
+            if (i > 0) os << ",";
+            os << "{\"name\":\"" << json_escape(sk.name) << "\""
+               << ",\"base_tokens\":" << sk.base_tokens
+               << ",\"append_tokens\":" << sk.append_tokens
+               << ",\"required_pages\":" << sk.required_pages
+               << ",\"usable_pages\":" << sk.usable_pages
+               << ",\"reason\":\"" << json_escape(sk.reason) << "\"}";
+        }
+        os << "]";
+    }
+    os << ",\"decode_sweep\":[";
     for (size_t i = 0; i < r.decode_sweep.size(); ++i) {
         const auto& e = r.decode_sweep[i];
         if (i > 0) os << ",";
@@ -720,7 +875,22 @@ std::string format_report_text(const BenchReport& r) {
                << " recompute=" << e.recompute_tokens
                << " aligned_vllm_extra=" << e.aligned_vllm_recompute_tokens
                << " saved=" << e.resident_tail_saved_tokens
-               << " kind=" << e.prefix_match_kind << "\n";
+               << " kind=" << e.prefix_match_kind
+               << " warm_ms=" << e.warm_ms
+               << " ttft_ms=" << e.ttft_ms;
+            if (r.repeat.has_value()) {
+                os << " repeat_index=" << e.repeat_index;
+            }
+            os << "\n";
+        }
+    }
+    if (!r.skipped_incremental_prefill.empty()) {
+        os << "Skipped Incremental Prefill:\n";
+        for (const auto& sk : r.skipped_incremental_prefill) {
+            os << "  " << std::setw(10) << sk.name
+               << " required_pages=" << sk.required_pages
+               << " usable_pages=" << sk.usable_pages
+               << " reason=" << sk.reason << "\n";
         }
     }
     if (!r.decode_sweep.empty()) {

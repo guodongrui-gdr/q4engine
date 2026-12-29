@@ -1,14 +1,118 @@
 #include "engine/models/qwen4/engine_internal.cuh"
 #include "engine/models/qwen4/dflash2_verify_topk_kernel.cuh"
 
+#include <array>
 #include <bit>
 #include <chrono>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 #if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
 
 namespace q4::engine {
 
 namespace {
+
+// Pre-allocated 4-slot pinned host ring for async DFlash2 fallback KV metadata
+// uploads (16 slot IDs + 16 positions per slot) so cudaMemcpyAsync never syncs
+// on pageable host vectors.
+struct PinnedFallbackKvStaging {
+    static constexpr size_t kSlots = 4;
+    static constexpr size_t kMaxBatch = 16;
+    struct Slot {
+        int32_t* host_buf = nullptr; // [2 * kMaxBatch]: [0..15] slots, [16..31] positions
+        cudaEvent_t done_evt = nullptr;
+        bool in_flight = false;
+    };
+    std::array<Slot, kSlots> slots{};
+    size_t cursor = 0;
+
+    void preallocate() {
+        for (auto& slot : slots) {
+            if (slot.host_buf == nullptr) {
+                Q4_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&slot.host_buf),
+                                       2u * kMaxBatch * sizeof(int32_t),
+                                       cudaHostAllocDefault));
+                std::memset(slot.host_buf, 0, 2u * kMaxBatch * sizeof(int32_t));
+            }
+            if (slot.done_evt == nullptr) {
+                Q4_CHECK(cudaEventCreateWithFlags(&slot.done_evt, cudaEventDisableTiming));
+            }
+            slot.in_flight = false;
+        }
+        cursor = 0;
+    }
+
+    int32_t* acquire(bool in_graph_capture, cudaEvent_t*& out_evt, bool*& out_in_flight) {
+        Slot& slot = slots[cursor];
+        cursor = (cursor + 1u) % kSlots;
+        if (!in_graph_capture && slot.in_flight && slot.done_evt != nullptr) {
+            Q4_CHECK(cudaEventSynchronize(slot.done_evt));
+            slot.in_flight = false;
+        }
+        if (slot.host_buf == nullptr) {
+            Q4_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&slot.host_buf),
+                                   2u * kMaxBatch * sizeof(int32_t),
+                                   cudaHostAllocDefault));
+        }
+        if (!in_graph_capture && slot.done_evt == nullptr) {
+            Q4_CHECK(cudaEventCreateWithFlags(&slot.done_evt, cudaEventDisableTiming));
+        }
+        out_evt = &slot.done_evt;
+        out_in_flight = &slot.in_flight;
+        return slot.host_buf;
+    }
+
+    void release() noexcept {
+        for (auto& slot : slots) {
+            if (slot.done_evt != nullptr) {
+                cudaEventDestroy(slot.done_evt);
+                slot.done_evt = nullptr;
+            }
+            if (slot.host_buf != nullptr) {
+                cudaFreeHost(slot.host_buf);
+                slot.host_buf = nullptr;
+            }
+            slot.in_flight = false;
+        }
+        cursor = 0;
+    }
+
+    ~PinnedFallbackKvStaging() { release(); }
+};
+
+std::mutex& fallback_kv_staging_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const Q4Engine*, std::unique_ptr<PinnedFallbackKvStaging>>&
+fallback_kv_staging_registry() {
+    static std::unordered_map<const Q4Engine*, std::unique_ptr<PinnedFallbackKvStaging>> reg;
+    return reg;
+}
+
+PinnedFallbackKvStaging& fallback_kv_staging_for(const Q4Engine* engine) {
+    std::lock_guard<std::mutex> lock(fallback_kv_staging_mutex());
+    auto& entry = fallback_kv_staging_registry()[engine];
+    if (!entry) {
+        entry = std::make_unique<PinnedFallbackKvStaging>();
+    }
+    return *entry;
+}
+
+void preallocate_fallback_kv_staging(const Q4Engine* engine) {
+    fallback_kv_staging_for(engine).preallocate();
+}
+
+void release_fallback_kv_staging(const Q4Engine* engine) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(fallback_kv_staging_mutex());
+        fallback_kv_staging_registry().erase(engine);
+    } catch (...) {
+    }
+}
 
 // The previous draft can come from any lane, even if verification shrinks B.
 // Keep all confidence lanes ahead of the active outputs in a single D2H copy.
@@ -1628,7 +1732,7 @@ __global__ __launch_bounds__(256, 4) void dflash_verify_tree_2branch_stochastic_
 
 bool Q4Engine::dflash_runtime_ready() const noexcept {
 #ifdef Q4_ENGINE_HAS_DFLASH2
-    return cfg_.dflash_enabled() && (dflash_model_ != nullptr);
+    return dflash_enabled() && (dflash_model_ != nullptr);
 #else
     return false;
 #endif
@@ -1718,19 +1822,22 @@ void Q4Engine::allocate_dflash_pools() {
     const size_t df_max_m = df_max_b * kEngineDFlash2MaxBlockSize;
     const size_t df_max_drafts = df_max_b * kEngineDFlash2MaxDraftLen;
 
-    dflash_model_ = std::make_unique<DFlash2Model>(
-        cfg_.dflash_model_dir,
-        cfg_.max_resident_states,
-        df_max_b,
-        primary_stream_);
-    // 启动时一次性量化仅草稿使用的对称按行 W8A16 INT8 输出词表头
-    // （约 486 MiB，纯 FP32 按行缩放，零 E8M0；目标校验始终使用 100% BF16 输出词表头）。
-    dflash_model_->init_draft_lm_head_w8a16(weights_.lm_head(), primary_stream_);
+    if (dflash_model_) {
+        dflash_model_->allocate_runtime(cfg_.max_resident_states, df_max_b, primary_stream_);
+    } else {
+        dflash_model_ = std::make_unique<DFlash2Model>(
+            cfg_.dflash_model_dir, cfg_.max_resident_states, df_max_b, primary_stream_);
+        // Quantize the draft head once. Verification always uses the main BF16 head.
+        dflash_model_->init_draft_lm_head_w8a16(weights_.lm_head(), primary_stream_);
+    }
 
     Q4_CHECK(cudaMalloc(&dflash_prefill_aux_buf_,
                         kEngineDFlash2SlidingWindow * kEngineDFlash2TargetAuxDim * sizeof(q4::BF16)));
+    // Sized to 64 rows (matching the fused HC epilogue cap) so mixed batches with
+    // M <= 64 and B_d <= 16 can fuse aux capture directly without out-of-bounds writes.
     Q4_CHECK(cudaMalloc(&dflash_decode_fallback_aux_buf_,
-                        16u * kEngineDFlash2TargetAuxDim * sizeof(q4::BF16)));
+                        64u * kEngineDFlash2TargetAuxDim * sizeof(q4::BF16)));
+    preallocate_fallback_kv_staging(this);
     Q4_CHECK(cudaMalloc(&dflash_verify_aux_buf_,
                         df_max_m * kEngineDFlash2TargetAuxDim * sizeof(q4::BF16)));
     Q4_CHECK(cudaMalloc(&dflash_lane_aux_tmp_,
@@ -1966,7 +2073,7 @@ void Q4Engine::allocate_dflash_pools() {
 
 void Q4Engine::free_dflash_pools() noexcept {
 #ifdef Q4_ENGINE_HAS_DFLASH2
-    dflash_model_.reset();
+    if (dflash_model_) dflash_model_->release_runtime();
     dflash_page_rows_.fill(DFlashPageRow::Unknown);
 #endif
     if (dflash_prefill_aux_buf_) cudaFree(dflash_prefill_aux_buf_);
@@ -1993,6 +2100,7 @@ void Q4Engine::free_dflash_pools() noexcept {
     if (dflash_verify_start_pos_dev_) cudaFree(dflash_verify_start_pos_dev_);
     if (dflash_fallback_slots_dev_) cudaFree(dflash_fallback_slots_dev_);
     if (dflash_fallback_pos_dev_) cudaFree(dflash_fallback_pos_dev_);
+    release_fallback_kv_staging(this);
     if (dflash_temps_dev_) cudaFree(dflash_temps_dev_);
     if (dflash_top_ps_dev_) cudaFree(dflash_top_ps_dev_);
     if (dflash_expected_accept_dev_) cudaFree(dflash_expected_accept_dev_);
@@ -2336,10 +2444,22 @@ void Q4Engine::dflash_commit_decode_fallback_kv(std::span<const int32_t> kv_slot
     // Wait on primary_stream_ for any prior async precommit before overwriting
     // dflash_fallback_slots_dev_ / dflash_fallback_pos_dev_ or precomputed_kv_staging_.
     dflash_wait_precommit_if_needed();
-    Q4_CHECK(cudaMemcpyAsync(dflash_fallback_slots_dev_, kv_slots.data(),
+    cudaEvent_t* done_evt = nullptr;
+    bool* in_flight = nullptr;
+    int32_t* pinned_buf =
+        fallback_kv_staging_for(this).acquire(in_graph_capture_, done_evt, in_flight);
+    int32_t* pinned_slots = pinned_buf;
+    int32_t* pinned_pos = pinned_buf + PinnedFallbackKvStaging::kMaxBatch;
+    std::memcpy(pinned_slots, kv_slots.data(), B * sizeof(int32_t));
+    std::memcpy(pinned_pos, start_pos.data(), B * sizeof(int32_t));
+    Q4_CHECK(cudaMemcpyAsync(dflash_fallback_slots_dev_, pinned_slots,
                              B * sizeof(int32_t), cudaMemcpyHostToDevice, primary_stream_));
-    Q4_CHECK(cudaMemcpyAsync(dflash_fallback_pos_dev_, start_pos.data(),
+    Q4_CHECK(cudaMemcpyAsync(dflash_fallback_pos_dev_, pinned_pos,
                              B * sizeof(int32_t), cudaMemcpyHostToDevice, primary_stream_));
+    if (!in_graph_capture_ && done_evt != nullptr && *done_evt != nullptr) {
+        Q4_CHECK(cudaEventRecord(*done_evt, primary_stream_));
+        *in_flight = true;
+    }
     const size_t max_precommit_tokens = dflash_max_batch_size() * kEngineDFlash2MaxBlockSize;
     if (!in_graph_capture_ && dflash_async_fallback_commit_enabled_ &&
         B <= max_precommit_tokens) {
