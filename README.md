@@ -424,7 +424,7 @@ If you use Q4Engine in your research, benchmarks, or production systems, please 
   title  = {Q4Engine: Native C++20/CUDA Single-GPU Inference Engine for NVIDIA Blackwell (SM120)},
   author = {Q4Engine Contributors},
   year   = {2026},
-  version = {0.1.0},
+  version = {0.2.0},
   url = {https://github.com/guodongrui-gdr/q4engine},
   license = {MIT}
 }

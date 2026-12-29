@@ -1,4 +1,4 @@
-# Model setup for Q4Engine 0.1.0
+# Model setup for Q4Engine 0.2.0
 
 Start with Qwen4 in text mode. It can generate tokens without a separate draft model. The [build instructions](../README.md) cover Linux and CUDA setup. The reference GPU is the RTX PRO 6000 Blackwell 96 GiB (SM120). Download sizes below describe disk usage only.
 

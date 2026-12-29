@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "q4engine-client"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency Python client SDK for Q4Engine (q4_serve) OpenAI-compatible HTTP/SSE server"
 readme = "python/README.md"
 license = "MIT"
