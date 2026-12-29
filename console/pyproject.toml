@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "q4engine-console"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local monitoring and process management for Q4Engine"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 dependencies = [
-    "q4engine-client>=0.1.0",
+    "q4engine-client>=0.2.0",
     "fastapi>=0.115,<1",
     "pydantic>=2.10,<3",
     "uvicorn>=0.32,<1",

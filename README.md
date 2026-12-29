@@ -329,7 +329,7 @@ Compare median `elapsed_ms` and `gb_s`. Check `direct_bytes`, `buffered_bytes` a
 
 ### Container & Production Ops (`ops/`)
 
-- **Docker image**: [ops/Dockerfile](ops/Dockerfile) — build locally with `docker build -f ops/Dockerfile -t q4engine-local:0.1.0 .`. The Compose server uses this local image by default.
+- **Docker image**: [ops/Dockerfile](ops/Dockerfile) — build locally with `docker build -f ops/Dockerfile -t q4engine-local:0.2.0 .`. The Compose server uses this local image by default.
 - **Docker Compose monitoring stack**: [ops/docker-compose.prod.yml](ops/docker-compose.prod.yml).
 - **systemd unit**: [ops/q4-serve.service](ops/q4-serve.service).
 - **Observability**: [ops/prometheus_alerts.yml](ops/prometheus_alerts.yml) (37 alert rules) and [ops/grafana_q4engine_dashboard.json](ops/grafana_q4engine_dashboard.json) (49 panels: 37 chart/stat panels + 12 row headers).
@@ -424,7 +424,7 @@ If you use Q4Engine in your research, benchmarks, or production systems, please 
   title  = {Q4Engine: Native C++20/CUDA Single-GPU Inference Engine for NVIDIA Blackwell (SM120)},
   author = {Q4Engine Contributors},
   year   = {2026},
-  version = {0.1.0},
+  version = {0.2.0},
   url = {https://github.com/guodongrui-gdr/q4engine},
   license = {MIT}
 }

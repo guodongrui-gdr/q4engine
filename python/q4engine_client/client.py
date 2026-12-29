@@ -43,7 +43,7 @@ from .sse import (
     _shutdown_sockets,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["Q4EngineClient", "__version__"]
 
 _DEFAULT_BASE_URL = "http://127.0.0.1:31004"

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.x` | Yes |
-| `< 0.1.0` | No |
+| `0.2.x` | Yes |
+| `< 0.2.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -60,5 +60,5 @@ Always pass bearer authentication tokens through the `Q4_API_KEY` environment va
 ### 5. Request Limits and Input Safety
 
 - Tune `--max-connections`, `--max-body-bytes`, `--read-timeout-ms`, `--write-timeout-ms`, and `--shutdown-timeout-ms` for your deployment envelope.
-- When accepting multimodal image inputs, enforce strict payload size limits at the reverse proxy and keep the server patched to the latest `0.1.x` release.
+- When accepting multimodal image inputs, enforce strict payload size limits at the reverse proxy and keep the server patched to the latest `0.2.x` release.
 - Treat model weights and tokenizer configs from untrusted sources as untrusted inputs; load only verified weights from read-only directories.

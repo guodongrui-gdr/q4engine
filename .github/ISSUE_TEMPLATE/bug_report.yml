@@ -28,7 +28,7 @@ body:
         - CUDA Toolkit: e.g. 12.8 / 13.0 (or N/A)
         - Compiler / CMake: e.g. g++ 13.x / CMake 3.28
         - Python (if applicable): e.g. 3.12
-        - Q4Engine commit / version: e.g. 0.1.0 (<commit>)
+        - Q4Engine commit / version: e.g. 0.2.0 (<commit>)
     validations:
       required: true
 

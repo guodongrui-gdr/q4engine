@@ -1,6 +1,6 @@
 # Multi-stage production Dockerfile for Q4Engine (SM120 / Blackwell).
 # Build the local image from the repository root.
-#   docker build -f ops/Dockerfile -t q4engine-local:0.1.0 .
+#   docker build -f ops/Dockerfile -t q4engine-local:0.2.0 .
 # Override base images if needed:
 #   --build-arg CUDA_DEVEL_IMAGE=... --build-arg CUDA_RUNTIME_IMAGE=...
 # Production security setup: pin both base images to immutable @sha256 digests, e.g.:
