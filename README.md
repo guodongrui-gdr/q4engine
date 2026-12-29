@@ -273,6 +273,16 @@ Common configuration variables (see [docs/README.md](docs/README.md) for the ful
 | `Q4_L2_KV_CACHE_GB` | `q4_serve` | Host RAM capacity in GiB for L2 tiered KV/State caching (`--l2-kv-cache-gb`). |
 | `Q4_BUILD_LOCK` / `Q4_GPU_LOCK` / `Q4_LOCK_DIR` | Shell scripts and concurrency benchmark | Override build and GPU lock file paths (defaults: `/tmp/q4_build.lock`, `/tmp/q4_gpu.lock`). |
 
+### Local management console
+
+[Q4Engine Console](console/README.md) monitors one local server, displays live and completed requests without their content, and stores performance history in SQLite. It can also query Prometheus. Install the separate package for the browser UI. The engine and Python SDK do not depend on it.
+
+Run `./scripts/build_console.sh` to build wheels with the web assets included. After installation, run `q4_console --engine-url http://127.0.0.1:31004` and open [the local Console](http://127.0.0.1:31005). With an interactive terminal and no configured password, Console prints a single-use sign-in password. Pass `--server-bin ./build/q4_serve --model-root /var/models` to manage launches on an unused engine port. Only managed processes support stop and switch operations.
+
+Console listens on localhost by default. On a trusted network, add `--host 0.0.0.0` to listen on all IPv4 interfaces. Open `http://<server-ipv4>:31005` using the server's actual IPv4 address and the Console port. Browser writes require a same-origin `Host` and `Origin`. HTTP traffic is unencrypted. Keep the connection from Console to `q4_serve` on loopback and never forward the engine's `/admin/` routes.
+
+Enable `Q4_ADMIN_KEY` for per-request metrics and configuration changes. The authenticated engine endpoint `GET /admin/requests?after=0&limit=256` returns active requests and a cursor over the last 4096 completions. See [request history and configuration version checks](console/README.md#request-history-api).
+
 ### Runtime configuration and cold starts
 
 Qwen4, Muse-Glimmer and Hy4.1 share the same management API. It is disabled by default. Set a separate secret in `Q4_ADMIN_KEY` at startup and send it as a Bearer token over loopback. Keep `/admin/` off reverse proxies and tunnels. A local proxy appears as a loopback client. The server ignores forwarding headers for authorization.
@@ -287,9 +297,9 @@ curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type:
 
 | Mode | Settings | Effect |
 |---|---|---|
-| `online` | `temperature`, `top_p`, `top_k`, `log_format`, `kv_admission_watermark` | New requests use the new sampling defaults. Admission reads the watermark on the next decision. Zero disables it. |
-| `drain` | `enable_mixed_batch`, `max_prefill_chunk`, `max_prefill_chunk_with_decode`, `decode_steps_per_prefill_chunk`, `short_prefill_first` | Finish active requests and replace scheduling policy. Backend safety limits still apply, including the Hy4.1 Prefill limit of 1536 tokens. |
-| `rebuild` | `max_batch_size`, `max_kv_pages`, `kv_cache_dtype`, `enable_cuda_graphs`, `speculation_enabled` | Drain and reconfigure the affected resources. Weights remain loaded. Cached prefixes and graphs may be discarded. |
+| `online` | `temperature`, `top_p`, `top_k`, `log_format`, `kv_admission_watermark`, `cors_origin`, `max_body_bytes`, `read_timeout_ms`, `write_timeout_ms`, `shutdown_timeout_ms` | Applies immediately to new requests, responses, timeouts, and admission checks without draining active work. `max_body_bytes` enforces at least 16 KiB so admin updates remain reachable. |
+| `drain` | `enable_mixed_batch`, `max_prefill_chunk`, `max_prefill_chunk_with_decode`, `decode_steps_per_prefill_chunk`, `decode_recent_grace_steps`, `short_prefill_fast_tokens`, `short_prefill_first`, `prewarm_small_graphs`; Qwen4 also supports `enable_lpm_admission`, `prefix_coalesce_min_tokens`, `enable_tree_mtp`, `enable_mixed_mtp`, `enable_tool_spec` | Finish active requests and replace scheduling or runtime policy while preserving resident weights and KV cache. Backend safety limits still apply, including the Hy4.1 Prefill limit of 1536 tokens. |
+| `rebuild` | `max_batch_size`, `max_kv_pages`, `kv_cache_dtype`, `scratch_bytes`, `dflash_block_size`, `enable_cuda_graphs`, `speculation_enabled`; Qwen4 also supports `max_resident_states` | Drain and reconfigure the affected resources. Weights remain loaded. Cached prefixes and graphs may be discarded. Setting `scratch_bytes` to `0` auto-sizes the scratch arena; smaller explicit values clamp up to the model minimum. |
 
 Qwen4 keeps NVFP4 QSA with FP8 indices. Muse accepts `bf16` or `nvfp4`, Hy4.1 accepts `bf16` or `fp8`. A positive Muse watermark reserves prompt and output pages per request, which can reduce concurrency. Speculation requires a draft loaded at startup. Disabling it keeps the draft resident. A change to the model, draft weights, loader, listener or executable requires a restart.
 

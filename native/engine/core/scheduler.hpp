@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace q4::engine {
+
+class RequestProgress;
 
 inline constexpr size_t kMaxMtpDepth = 5;
 inline constexpr std::array<size_t, 10> kDefaultCudaGraphBuckets = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
@@ -200,6 +203,7 @@ struct SchedulerRequest {
     // Optional per-request anti-starvation deadline (consecutive unscheduled steps);
     // 0 inherits SchedulerConfig::max_aging_deadline_steps (or derived default).
     size_t deadline_steps = 0;
+    std::shared_ptr<RequestProgress> progress{};
 
     explicit SchedulerRequest(size_t mtp_depth = 0,
                               size_t max_seq_len = SessionGeometry::kMaxContextTokens)
@@ -316,7 +320,8 @@ public:
                            size_t precomputed_prefix_tokens = 0,
                            std::optional<size_t> mtp_depth_override = std::nullopt,
                            RequestPriority priority = RequestPriority::Normal,
-                           size_t deadline_steps = 0);
+                           size_t deadline_steps = 0,
+                           std::shared_ptr<RequestProgress> progress = {});
 
     size_t queued_requests() const { return requests_.size(); }
     bool is_queue_full() const {

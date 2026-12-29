@@ -1416,15 +1416,19 @@ EngineConfig Q4EngineBackend::prepare_reconfiguration(const BackendConfig& next)
         next.model_id != cfg_.model_id || next.architecture != cfg_.architecture ||
         next.kv_cache_dtype != cfg_.kv_cache_dtype || next.config_hash != cfg_.config_hash ||
         next.max_batched_tokens != cfg_.max_batched_tokens ||
-        next.max_resident_states != cfg_.max_resident_states ||
         next.force_ple_on_cpu != cfg_.force_ple_on_cpu || next.mtp_depth != cfg_.mtp_depth ||
-        next.dflash_model_dir != cfg_.dflash_model_dir || next.dflash_block_size != cfg_.dflash_block_size ||
-        next.scratch_arena_bytes != cfg_.scratch_arena_bytes || next.dry_run) {
+        next.dflash_model_dir != cfg_.dflash_model_dir || next.dry_run) {
         throw std::invalid_argument("Qwen4 model and weight layout changes require a restart");
+    }
+    if ((next.dflash_enabled() &&
+         (next.dflash_block_size < 2u || next.dflash_block_size > 8u)) ||
+        (!next.dflash_enabled() && next.dflash_block_size != cfg_.dflash_block_size)) {
+        throw std::invalid_argument("Invalid Qwen4 dflash_block_size");
     }
     if (next.max_batch_size < 1 || next.max_batch_size > 64 ||
         next.max_batch_size > next.max_resident_states || next.max_kv_pages < 2 ||
-        next.max_kv_pages > 65536 || next.max_resident_states < 2 || next.max_prefill_chunk < 1 ||
+        next.max_kv_pages > 65536 || next.max_resident_states < 2 ||
+        next.max_resident_states > 1024 || next.max_prefill_chunk < 1 ||
         next.max_prefill_chunk > next.max_batched_tokens || next.gpu_memory_utilization != 0.0) {
         throw std::invalid_argument("Invalid Qwen4 batch size, KV capacity or prefill chunk");
     }
@@ -1455,6 +1459,9 @@ void Q4EngineBackend::reconfigure(const BackendConfig& next) {
     auto candidate = prepare_reconfiguration(next);
     const bool rebuild = next.max_kv_pages != cfg_.max_kv_pages ||
                          next.max_batch_size != cfg_.max_batch_size ||
+                         next.max_resident_states != cfg_.max_resident_states ||
+                         next.scratch_arena_bytes != cfg_.scratch_arena_bytes ||
+                         next.dflash_block_size != cfg_.dflash_block_size ||
                          next.enable_cuda_graphs != cfg_.enable_cuda_graphs ||
                          ((cfg_.dflash_enabled() || cfg_.mtp_depth) &&
                           next.speculation_enabled != cfg_.speculation_enabled);
@@ -1473,12 +1480,13 @@ void Q4EngineBackend::reconfigure(const BackendConfig& next) {
     auto previous_engine = engine_cfg_;
     previous_engine.enable_stage_profile = candidate.enable_stage_profile;
     auto resident = engine_->resident_;
-    auto resume = [&] {
+    const bool prewarm_on_drain = !rebuild && next.prewarm_small_graphs && !previous.prewarm_small_graphs;
+    auto resume = [&](bool allow_prewarm) {
         if (rebuild) {
             budget_ = backend_budget_from_engine_config(engine_cfg_);
             start_runtime(resident);
         } else {
-            start_worker(/*prewarm=*/false);
+            start_worker(/*prewarm=*/allow_prewarm && prewarm_on_drain);
         }
         std::unique_lock lock(mu_);
         idle_cv_.wait(lock, [&] { return !worker_busy_ || stop_; });
@@ -1493,7 +1501,7 @@ void Q4EngineBackend::reconfigure(const BackendConfig& next) {
     try {
         cfg_ = next;
         engine_cfg_ = std::move(candidate);
-        resume();
+        resume(/*allow_prewarm=*/true);
     } catch (...) {
         stop_worker();
         if (rebuild) release_runtime();
@@ -1502,7 +1510,7 @@ void Q4EngineBackend::reconfigure(const BackendConfig& next) {
         // A failed cudaMalloc can leave a pending error on this host thread.
         (void)cudaGetLastError();
         try {
-            resume();
+            resume(/*allow_prewarm=*/false);
         } catch (...) {
             stop_worker();
             if (rebuild) release_runtime();

@@ -136,33 +136,71 @@ def test_runtime_reload_and_restart(
             {"enable_cuda_graphs": "false"},
             {"temperature": 0.75, "unknown_setting": 1},
             {"kv_admission_watermark": 1.5},
+            {"max_body_bytes": 1024},
+            {"cors_origin": "https://bad.test\r\nX-Injected: 1"},
+            {"scratch_bytes": 33 << 30},
+            {"dflash_block_size": 1},
         ):
             request(port, CONFIG + "/validate", patch, status=400)
             request(port, CONFIG + "/reload", patch, status=400)
+        if arch != "qwen4_moe":
+            for qwen_only in (
+                {"max_resident_states": 16},
+                {"enable_lpm_admission": False},
+                {"prefix_coalesce_min_tokens": 2048},
+                {"enable_tree_mtp": False},
+                {"enable_mixed_mtp": False},
+                {"enable_tool_spec": False},
+            ):
+                request(port, CONFIG + "/validate", qwen_only, status=400)
+        if arch != "hy_v4_flash":
+            request(port, CONFIG + "/validate", {"dflash_block_size": 4}, status=400)
         assert request(port)["revision"] == active["revision"]
         assert request(port)["settings"] == active["settings"]
 
-        online = {
+        online: dict[str, Any] = {
             "temperature": 0.5,
             "top_p": 0.75,
             "top_k": 16,
             "log_format": "json",
             "kv_admission_watermark": 0.625,
+            "cors_origin": "https://app.example",
+            "max_body_bytes": 1048576,
+            "read_timeout_ms": 15000,
+            "write_timeout_ms": 20000,
+            "shutdown_timeout_ms": 10000,
         }
-        scheduling = {
+        scheduling: dict[str, Any] = {
             "max_prefill_chunk": 512,
             "max_prefill_chunk_with_decode": 256,
             "decode_steps_per_prefill_chunk": 2,
+            "decode_recent_grace_steps": 3,
+            "short_prefill_fast_tokens": 256,
             "short_prefill_first": False,
             "enable_mixed_batch": False,
+            "prewarm_small_graphs": False,
         }
-        capacity = {
+        capacity: dict[str, Any] = {
             "max_batch_size": 2,
             "max_kv_pages": 128,
             "kv_cache_dtype": new_dtype,
+            "scratch_bytes": 0,
             "enable_cuda_graphs": False,
             "speculation_enabled": False,
         }
+        if arch == "qwen4_moe":
+            scheduling.update(
+                {
+                    "enable_lpm_admission": False,
+                    "prefix_coalesce_min_tokens": 2048,
+                    "enable_tree_mtp": False,
+                    "enable_mixed_mtp": False,
+                    "enable_tool_spec": False,
+                }
+            )
+            capacity["max_resident_states"] = 16
+        if arch == "hy_v4_flash":
+            capacity["dflash_block_size"] = 4
         for mode, patch in (("online", online), ("drain", scheduling), ("rebuild", capacity)):
             preview = request(port, CONFIG + "/validate", patch)
             assert preview["mode"] == mode

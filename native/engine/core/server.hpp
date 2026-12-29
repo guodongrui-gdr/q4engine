@@ -23,6 +23,9 @@
 
 namespace q4::engine {
 
+class RequestHistory;
+class RequestScope;
+
 struct TransparentStringHash {
     using is_transparent = void;
     size_t operator()(std::string_view sv) const noexcept {
@@ -194,6 +197,14 @@ struct HttpServerConfig {
     size_t max_model_len = 1048576;
 };
 
+struct HttpRuntimeOptions {
+    std::string cors_origin = "*";
+    size_t max_body_bytes = 16ULL * 1024ULL * 1024ULL;
+    uint32_t read_timeout_ms = 30000;
+    uint32_t write_timeout_ms = 30000;
+    uint32_t shutdown_timeout_ms = 5000;
+};
+
 // Load default SamplingParams from <model_dir>/generation_config.json.
 // Returns true on success; returns false (leaving `out` untouched) if missing or invalid.
 bool load_generation_config_sampling(const std::string& model_dir,
@@ -254,9 +265,14 @@ public:
     // Register before start. Administration requires a separate key and a loopback peer.
     using AdminHandler = std::function<HttpResponse(const HttpRequest&)>;
     void set_admin_handler(std::string key, AdminHandler handler);
+    std::string_view run_id() const noexcept;
+    std::string shutdown_request_snapshot() const;
     void block_backend() noexcept { blocked_.store(true); }
     void with_drained_backend(const std::function<void()>& apply);
-    void publish_defaults(const SamplingParams& sampling, LogFormat format, size_t model_limit);
+    void publish_defaults(const SamplingParams& sampling,
+                          LogFormat format,
+                          size_t model_limit,
+                          const HttpRuntimeOptions* http = nullptr);
     void set_metrics_provider(MetricsProvider provider);
     void set_health_provider(HealthProvider provider);
     void set_ready_provider(HealthProvider provider);
@@ -302,19 +318,23 @@ private:
     HttpResponse handle_options(const HttpRequest& req) const;
     HttpResponse handle_metrics() const;
     HttpResponse handle_completions_sync(const HttpRequest& req,
+                                         RequestScope& trace,
                                          void* pre_parsed_json = nullptr,
                                          int client_fd = -1,
                                          std::string_view request_id = {});
     HttpResponse handle_chat_completions_sync(const HttpRequest& req,
+                                              RequestScope& trace,
                                               void* pre_parsed_json = nullptr,
                                               int client_fd = -1,
                                               std::string_view request_id = {});
     void handle_completions_stream(const HttpRequest& req,
+                                   RequestScope& trace,
                                    SseWriter& sse,
                                    void* pre_parsed_json = nullptr,
                                    int client_fd = -1,
                                    std::string_view request_id = {});
     void handle_chat_completions_stream(const HttpRequest& req,
+                                        RequestScope& trace,
                                         SseWriter& sse,
                                         void* pre_parsed_json = nullptr,
                                         int client_fd = -1,
@@ -346,20 +366,26 @@ private:
     void worker_loop(WorkerSlot* slot);
     void serve_connection_impl(int fd, int wake_fd);
     bool dispatch_connection_request(ConnState& conn);
+    void record_aborted_read(const ConnState& conn);
     void send_early_response(int fd,
                              HttpResponse resp,
-                             std::chrono::steady_clock::time_point read_start,
+                             const ConnState& conn,
                              bool non_blocking_best_effort);
-    void reject_connection_503(int fd, std::string_view reason);
-    bool send_all(int fd, std::string_view data) const;
+    void reject_connection_503(int fd, std::string_view reason, const ConnState* conn = nullptr);
+    bool send_all(int fd, std::string_view data, RequestScope* trace = nullptr) const;
     bool is_fd_broken(int fd) const noexcept;
 
     SamplingParams sampling_defaults() const;
     HttpServerConfig cfg_;
     std::atomic<LogFormat> log_format_;
     std::atomic<size_t> model_limit_;
+    std::atomic<size_t> max_body_bytes_;
+    std::atomic<uint32_t> read_timeout_ms_;
+    std::atomic<uint32_t> write_timeout_ms_;
+    std::atomic<uint32_t> shutdown_drain_timeout_ms_;
     std::string admin_key_;
     AdminHandler admin_handler_;
+    std::unique_ptr<RequestHistory> history_;
     std::shared_timed_mutex backend_access_;
     std::atomic<bool> blocked_{false};
     std::atomic<bool> draining_{false};

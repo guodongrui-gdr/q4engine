@@ -431,7 +431,9 @@ EngineMemoryPlan plan_engine_memory(const EngineConfig& cfg) {
 
     // 临时显存池（运行时零 cudaMalloc）。
     plan.min_scratch_bytes = estimate_min_scratch_bytes(cfg);
-    plan.scratch_arena_bytes = cfg.scratch_bytes > 0 ? cfg.scratch_bytes : plan.min_scratch_bytes;
+    plan.scratch_arena_bytes =
+        cfg.scratch_bytes > 0 ? std::max(cfg.scratch_bytes, plan.min_scratch_bytes)
+                              : plan.min_scratch_bytes;
 
     // Optional MTP (1-layer looped draft + draft-only INT4 lm_head + dynamic snapshot slots) VRAM accounting.
     if (cfg.mtp_depth > 0) {

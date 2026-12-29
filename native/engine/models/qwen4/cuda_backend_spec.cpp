@@ -642,6 +642,7 @@ bool Q4EngineBackend::worker_run_mixed_mtp_step(
             rs->summary.mtp_accepted_tokens += n_accepted;
             rs->summary.mtp_rejected_tokens +=
                 static_cast<size_t>(std::max(0, res.rejected));
+            trace_verification(rs->req, rs->summary);
             rs->summary.last_cuda_graph_bucket = 0;
             dec_drafted_sum += static_cast<size_t>(std::max(0, res.drafted));
             dec_accepted_sum += n_accepted;
@@ -1608,6 +1609,7 @@ bool Q4EngineBackend::worker_commit_dflash_lane_result(
     rs->summary.mtp_drafted_tokens += static_cast<size_t>(res.drafted);
     rs->summary.mtp_accepted_tokens += n_acc;
     rs->summary.mtp_rejected_tokens += static_cast<size_t>(res.rejected);
+    trace_verification(rs->req, rs->summary);
     {
         std::lock_guard<std::mutex> lock(mu_);
         metrics_.dflash_drafted_tokens_total += static_cast<uint64_t>(res.drafted);
@@ -3672,6 +3674,7 @@ void Q4EngineBackend::worker_run_mtp_verify_group(
             rs->summary.mtp_accepted_tokens += n_accepted;
             rs->summary.mtp_rejected_tokens +=
                 static_cast<size_t>(std::max(0, res.rejected));
+            trace_verification(rs->req, rs->summary);
             rs->summary.last_cuda_graph_bucket = 0;
 
             bool alive = true;
@@ -4328,6 +4331,7 @@ void Q4EngineBackend::worker_run_mtp_verify_group(
             rs->summary.mtp_accepted_tokens += n_accepted;
             rs->summary.mtp_rejected_tokens +=
                 static_cast<size_t>(std::max(0, res.rejected));
+            trace_verification(rs->req, rs->summary);
             rs->summary.last_cuda_graph_bucket = used_graph_bucket;
             batch_drafted += static_cast<size_t>(std::max(0, res.drafted));
             batch_accepted += n_accepted;

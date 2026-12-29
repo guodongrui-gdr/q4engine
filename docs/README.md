@@ -31,6 +31,7 @@ Welcome to the Q4Engine documentation hub. The engine-level guides below cover a
 
 | Document | Description |
 |---|---|
+| [Q4Engine Console](../console/README.md) | Install the local dashboard, connect a server, manage model launches and inspect SQLite or Prometheus history. |
 | [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) | Production deployment and operations manual for `q4_serve`: hardware sizing, VRAM planning, Prometheus/Grafana monitoring, systemd/Docker Compose setup, graceful restarts, and troubleshooting. |
 | [Root README — Quick Start & API](../README.md) | CPU-only quick start, GPU build commands, `q4_cli`/`q4_serve`/`q4_bench` usage, OpenAI API examples, and container deployment pointers. |
 | [README_zh.md](../README_zh.md) | Full Simplified Chinese overview matching the root English README. |

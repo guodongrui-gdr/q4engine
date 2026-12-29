@@ -655,7 +655,8 @@ void Hy41EngineBackend::reconfigure(const BackendConfig& next) {
         throw std::invalid_argument("Hy41 batch size or KV page count exceeds supported limits");
     }
     if (next.enable_cuda_graphs != candidate.enable_cuda_graph ||
-        (next.speculation_enabled && (!candidate.enable_dfly2_spec || !engine_->has_dfly2()))) {
+        (next.speculation_enabled && (!candidate.enable_dfly2_spec || !engine_->has_dfly2())) ||
+        (next.dflash_block_size != cfg_.dflash_block_size && !engine_->has_dfly2())) {
         throw std::invalid_argument("Hy41 CUDA Graphs or DFly2 disabled by startup settings");
     }
     const auto previous = cfg_;
@@ -1332,8 +1333,10 @@ bool Hy41EngineBackend::admit_single_request(WorkerContext& ctx,
         }
     }
 
+    trace_admission(rs->req, rs->summary);
     if (ctx.sched.enqueue(rs->request_id, sid, rs->req.prompt_ids, rs->req.max_tokens,
-                          prefill_start, /*mtp_depth=*/0u) != ScheduleStatus::Ok) {
+                          prefill_start, /*mtp_depth=*/0u, RequestPriority::Normal, 0,
+                          rs->req.progress) != ScheduleStatus::Ok) {
         throw std::runtime_error("Hy41EngineBackend: scheduler rejected request");
     }
     ctx.active_map.emplace(rs->request_id, rs);
@@ -1821,6 +1824,7 @@ void Hy41EngineBackend::run_decode_item(WorkerContext& ctx,
         rs->summary.dflash_drafted_tokens += outcome.drafted;
         rs->summary.dflash_accepted_tokens += outcome.accepted;
         ++rs->summary.dflash_verify_steps;
+        trace_verification(rs->req, rs->summary);
         hy41_adaptive_dfly2_observe(rs->dfly2_adaptive, outcome.drafted, outcome.accepted);
 
         // 本步已合法写入 KV Cache 的 token 为 [anchor_tok, accepted drafts...] 共 accepted + 1 个。
@@ -2231,6 +2235,7 @@ void Hy41EngineBackend::run_decode_batch_dfly2(
             rs->summary.dflash_drafted_tokens += drafted;
             rs->summary.dflash_accepted_tokens += accepted;
             ++rs->summary.dflash_verify_steps;
+            trace_verification(rs->req, rs->summary);
             hy41_adaptive_dfly2_observe(rs->dfly2_adaptive, drafted, accepted);
 
             // 本步已合法写入 KV Cache 的 token 为 [anchor_tok, accepted drafts...] 共 accepted + 1 个。

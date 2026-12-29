@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -150,7 +151,8 @@ void append_usage_chunk_into(std::string& out,
                              int64_t created,
                              std::string_view model,
                              size_t prompt_tokens,
-                             size_t completion_tokens);
+                             size_t completion_tokens,
+                             std::optional<double> decode_ms = {});
 
 void append_chat_chunk_body(std::string& dst,
                             size_t prefix_len,
