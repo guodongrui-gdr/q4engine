@@ -1,4 +1,5 @@
 #include "engine/apps/common_cli.hpp"
+#include "engine/apps/runtime_config.hpp"
 #include "engine/core/app_backend.hpp"
 #include "engine/core/fast_loader.hpp"
 #include "engine/core/image_decode.hpp"
@@ -64,6 +65,7 @@ struct ServeOptions {
     bool enable_lpm_admission = true;
     size_t prefix_coalesce_min_tokens = 4096;
     double kv_admission_watermark = 0.90;
+    bool watermark_explicit = false;
     size_t max_resident_states = kDefaultMaxResidentStates;
     bool max_resident_states_explicit = false;
     size_t scratch_bytes = kDefaultScratchArenaBytes;
@@ -289,6 +291,7 @@ static bool parse_serve_args(int argc, char** argv, ServeOptions& opts, std::str
                                      "--kv-admission-watermark")) {
                 return false;
             }
+            opts.watermark_explicit = true;
             if (opts.kv_admission_watermark > 1.0) {
                 err = "--kv-admission-watermark must be in [0.0, 1.0]";
                 return false;
@@ -435,7 +438,7 @@ static void print_usage(std::ostream& os) {
        << "  --dflash-block-size <2..16>   DFlash2 speculative block size (default: " << def.dflash_block_size << "; 16 for Muse)\n"
        << "  --kv-cache-dtype <bf16|nvfp4|fp8> Global KV cache dtype (nvfp4 for Muse, fp8 for Hy4.1; default: " << def.kv_cache_dtype << ")\n"
        << "  --max-batch-size <N>          Max concurrent decode batch size (default: " << def.max_batch_size << ")\n"
-       << "  --max-kv-pages <N>            Max QSA KV pages (default: " << kDefaultMaxKvPages << ")\n"
+       << "  --max-kv-pages <N>            Max KV cache pages (default: " << kDefaultMaxKvPages << ")\n"
        << "  --gpu-memory-utilization <f>  Auto-size KV cache pages to fraction in [0.10, 0.98] (or Q4_GPU_MEMORY_UTILIZATION)\n"
        << "  --enable-mixed-batch          Enable unified mixed prefill+decode batching (default: on)\n"
        << "  --disable-mixed-batch         Disable unified mixed prefill+decode batching\n"
@@ -450,15 +453,15 @@ static void print_usage(std::ostream& os) {
        << "  --prewarm-graphs              Prewarm small CUDA Graph buckets at startup (default: on)\n"
        << "  --no-prewarm-graphs           Disable small CUDA Graph bucket prewarming at startup\n"
        << "  --max-prefill-chunk-with-decode <N>\n"
-       << "                                Cap co-scheduled prefill chunk while decode is active (default: " << def.max_prefill_chunk_with_decode << "; 0 disables)\n"
-       << "  --decode-steps-per-prefill <N> Run N decode-only steps between long prefill chunks (default: " << def.decode_steps_per_prefill << "; 0 disables)\n"
+       << "                                Cap co-scheduled prefill chunk while decode is active (default: " << def.max_prefill_chunk_with_decode << ", Hy4.1: 512; 0 disables)\n"
+       << "  --decode-steps-per-prefill <N> Run N decode-only steps between long prefill chunks (default: " << def.decode_steps_per_prefill << ", Hy4.1: 3; 0 disables)\n"
        << "  --short-prefill-fast-tokens <N> Short prefill fast-lane threshold in tokens (default: " << def.short_prefill_fast_tokens << ")\n"
        << "  --no-short-prefill-first      Disable SRPT ordering among equal-priority prefills\n"
        << "  --ple-on-cpu                  Keep 19 GiB PLE table in Host RAM to maximize GPU KV cache\n"
-       << "  --no-lpm-admission            Disable SGLang-style longest-prefix-match admission order\n"
+       << "  --no-lpm-admission            Disable longest-prefix-match admission order\n"
        << "  --prefix-coalesce-min-tokens <N>\n"
        << "                                Defer duplicate large cold prefills >= N tokens to coalesce KV (default: " << def.prefix_coalesce_min_tokens << "; 0 disables)\n"
-       << "  --kv-admission-watermark <f>  Defer large cold prefills above KV fraction in [0.0, 1.0] (default: 0.90; 0 disables)\n"
+       << "  --kv-admission-watermark <f>  Defer large cold prefills above KV fraction in [0.0, 1.0] (default: 0.90, Muse: 0, 0 disables)\n"
        << "  --max-resident-states <N>     Max resident GDN/Conv/PLE slots (default: " << kDefaultMaxResidentStates << ")\n"
        << "  --scratch-bytes <N>           Scratch arena bytes (default: " << kDefaultScratchArenaBytes << ")\n"
        << "  --l2-kv-cache-gb <float>      L2 Host RAM KV/State cache GiB in [0.0, 1024.0] (default: 0.0; or Q4_L2_KV_CACHE_GB)\n"
@@ -481,7 +484,15 @@ static void print_usage(std::ostream& os) {
        << "  --cors-origin <origin>        CORS Access-Control-Allow-Origin (default: " << def.cors_origin
        << "; empty disables; or Q4_CORS_ORIGIN env var)\n"
        << "  --log-format <text|json>      Request/lifecycle log format (default: text; or Q4_LOG_FORMAT env var)\n"
-       << "  -h, --help                    Show this help message\n";
+       << "  -h, --help                    Show this help message\n"
+       << "\nEnvironment variables:\n"
+       << "  Q4_LOAD_THREADS / Q4_LOAD_STREAMS         Optional weight reader and copy stream counts\n"
+       << "  Q4_LOAD_CHUNK_MIB / Q4_LOAD_READAHEAD_MIB Optional staging slot size and read-ahead distance\n"
+       << "  Q4_LOAD_DIRECT=1                         Try Linux direct I/O for large Hy4.1 and Muse weights\n"
+       << "  Q4_LOAD_PROFILE=1                        Log weight transfer timing\n"
+       << "  Q4_KV_MODEL_REVISION          Optional cache-isolation revision id for weight updates\n"
+       << "  Q4_ADMIN_KEY                  Separate bearer key for loopback /admin/ routes (off by default)\n"
+       << "  Q4_RUNTIME_CONFIG             Optional JSON override file outside model directories\n";
 }
 #endif // Q4_SERVE_NO_MAIN
 
@@ -540,7 +551,11 @@ static void log_request_summary(std::string_view id,
                                 double ttft_ms = 0.0,
                                 double tpot_ms = 0.0,
                                 std::string_view response_format_type = {},
-                                std::optional<bool> response_format_valid = std::nullopt) {
+                                std::optional<bool> response_format_valid = std::nullopt,
+                                std::optional<size_t> prefill_recompute_tokens = std::nullopt,
+                                std::optional<double> tokenize_ms = std::nullopt,
+                                std::optional<double> first_step_ms = std::nullopt,
+                                std::optional<double> first_token_callback_ms = std::nullopt) {
     char wall_buf[32];
     const int wall_n = std::snprintf(wall_buf, sizeof(wall_buf), "%.1f", wall_ms);
     char ttft_buf[32];
@@ -552,7 +567,7 @@ static void log_request_summary(std::string_view id,
     char top_p_buf[32];
     const int top_p_n = std::snprintf(top_p_buf, sizeof(top_p_buf), "%.2f", top_p);
     std::string line;
-    line.reserve(320);
+    line.reserve(384);
     line.append("[req] id=").append(id);
     line.append(" stream=").append(stream ? "1" : "0");
     line.append(" tools=").append(std::to_string(tools));
@@ -582,6 +597,9 @@ static void log_request_summary(std::string_view id,
     line.append(" last_ids=");
     last_ids.append_to(line);
     line.append(" prefix_hit=").append(std::to_string(prefix_hit));
+    if (prefill_recompute_tokens.has_value()) {
+        line.append(" recompute=").append(std::to_string(*prefill_recompute_tokens));
+    }
     line.append(" kind=").append(prefix_kind);
     line.append(" mtp_acc=").append(std::to_string(mtp_accepted))
         .append("/").append(std::to_string(mtp_drafted));
@@ -603,6 +621,20 @@ static void log_request_summary(std::string_view id,
     } else {
         line.append("0.00");
     }
+    auto append_opt_ms = [&](std::string_view key, const std::optional<double>& val, const char* fmt) {
+        if (!val.has_value() || !std::isfinite(*val)) return;
+        char buf[32];
+        const int n = std::snprintf(buf, sizeof(buf), fmt, *val < 0.0 ? 0.0 : *val);
+        line.append(" ").append(key).append("=");
+        if (n > 0) {
+            line.append(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        } else {
+            line.append("0.0");
+        }
+    };
+    append_opt_ms("tokenize_ms", tokenize_ms, "%.2f");
+    append_opt_ms("first_step_ms", first_step_ms, "%.1f");
+    append_opt_ms("first_token_callback_ms", first_token_callback_ms, "%.1f");
     if (!response_format_type.empty()) {
         line.append(" resp_fmt=").append(response_format_type);
         if (response_format_valid.has_value()) {
@@ -873,23 +905,26 @@ inline GenerationResult run_completion_shared(HttpServer& server,
                                               const EncodeFn& encode_prompt,
                                               const MakeStreamFn& make_decode_ops,
                                               const IsStopFn& is_stop_tok,
-                                              std::string id_prefix,
-                                              std::string_view prompt_text,
-                                              size_t max_tokens,
-                                              const SamplingParams& sampling,
-                                              bool is_stream,
-                                              const std::function<bool()>& is_cancelled,
+                                              const CompletionRequest& req,
                                               const HttpServer::StreamCallback& on_delta) {
     const auto req_t0 = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point first_tok_t{};
     bool saw_first_tok = false;
+    const auto& sampling = req.sampling;
+    const auto& is_cancelled = req.is_cancelled;
+    const auto tok_t0 = std::chrono::steady_clock::now();
+    auto prompt_ids = encode_prompt(req.prompt);
+    const double tokenize_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
+            .count();
+    check_serve_prompt(backend, req, prompt_ids.size());
     GenerationRequest greq = build_generation_request(
-        encode_prompt(prompt_text), default_stop_ids, max_tokens, sampling, backend, is_cancelled);
+        std::move(prompt_ids), default_stop_ids, req.max_tokens, sampling, backend, is_cancelled);
 
     auto decode_ops = make_decode_ops();
     StopStringFilter stop_filter(sampling.stop);
     std::string decoded_text;
-    decoded_text.reserve(std::min<size_t>(max_tokens * 4 + 32, 8192));
+    decoded_text.reserve(std::min<size_t>(req.max_tokens * 4 + 32, 8192));
     std::string tok_chunk;
     tok_chunk.reserve(64);
     bool stream_flushed = false;
@@ -957,9 +992,16 @@ inline GenerationResult run_completion_shared(HttpServer& server,
     record_backend_summary_metrics(server, sum);
     const RequestTimings timings =
         compute_request_timings(req_t0, saw_first_tok, first_tok_t, sum.completion_tokens);
+    std::optional<double> first_token_callback_ms;
+    if (saw_first_tok) {
+        first_token_callback_ms =
+            std::chrono::duration<double, std::milli>(first_tok_t - req_t0).count();
+    } else if (sum.first_token_callback_ms.has_value()) {
+        first_token_callback_ms = sum.first_token_callback_ms;
+    }
 
     GenerationResult out{};
-    out.id = std::move(id_prefix) + std::to_string(sum.request_id);
+    out.id = "cmpl-" + std::to_string(sum.request_id);
     out.text = std::move(decoded_text);
     out.finish_reason =
         client_abort ? "cancelled"
@@ -967,19 +1009,27 @@ inline GenerationResult run_completion_shared(HttpServer& server,
     out.prompt_tokens = sum.prompt_tokens;
     out.completion_tokens = sum.completion_tokens;
     out.prefix_matched_tokens = sum.prefix_matched_tokens;
+    out.queue_wait_ms = sum.queue_wait_ms;
+    out.prefill_recompute_tokens = sum.prefill_recompute_tokens;
+    out.tokenize_ms = tokenize_ms;
+    out.first_step_ms = sum.first_step_ms;
+    out.first_token_callback_ms = first_token_callback_ms;
     out.ttft_ms = timings.ttft_ms;
     out.tpot_ms = timings.tpot_ms;
 
     if (server.log_format() != LogFormat::Json) {
         log_request_summary(
-            out.id, is_stream, /*tools=*/0, /*effort=*/"none",
+            out.id, req.stream, /*tools=*/0, /*effort=*/"none",
             sampling.temperature, sampling.top_p, sampling.top_k,
-            sum.prompt_tokens, sum.completion_tokens, max_tokens, out.finish_reason,
+            sum.prompt_tokens, sum.completion_tokens, req.max_tokens, out.finish_reason,
             stop_filter.stopped(), /*tool_calls=*/0, /*tool_parse_fail=*/0,
             /*unclosed_tool=*/false, client_abort, last_ids,
             sum.prefix_matched_tokens, prefix_match_kind_name(sum.prefix_match_kind),
             sum.mtp_accepted_tokens, sum.mtp_drafted_tokens,
-            timings.wall_ms, timings.ttft_ms, timings.tpot_ms);
+            timings.wall_ms, timings.ttft_ms, timings.tpot_ms,
+            /*response_format_type=*/{}, /*response_format_valid=*/std::nullopt,
+            out.prefill_recompute_tokens, out.tokenize_ms,
+            out.first_step_ms, out.first_token_callback_ms);
     }
     return out;
 }
@@ -1000,10 +1050,18 @@ inline GenerationResult finalize_chat_generation_result(
     const LastTokenRing& last_ids,
     std::chrono::steady_clock::time_point req_t0,
     bool saw_first_tok,
-    std::chrono::steady_clock::time_point first_tok_t) {
+    std::chrono::steady_clock::time_point first_tok_t,
+    std::optional<double> tokenize_ms = std::nullopt) {
     record_backend_summary_metrics(server, sum);
     const RequestTimings timings =
         compute_request_timings(req_t0, saw_first_tok, first_tok_t, sum.completion_tokens);
+    std::optional<double> first_token_callback_ms;
+    if (saw_first_tok) {
+        first_token_callback_ms =
+            std::chrono::duration<double, std::milli>(first_tok_t - req_t0).count();
+    } else if (sum.first_token_callback_ms.has_value()) {
+        first_token_callback_ms = sum.first_token_callback_ms;
+    }
 
     GenerationResult out{};
     out.id = "chatcmpl-" + std::to_string(sum.request_id);
@@ -1019,6 +1077,11 @@ inline GenerationResult finalize_chat_generation_result(
     out.prompt_tokens = sum.prompt_tokens;
     out.completion_tokens = sum.completion_tokens;
     out.prefix_matched_tokens = sum.prefix_matched_tokens;
+    out.queue_wait_ms = sum.queue_wait_ms;
+    out.prefill_recompute_tokens = sum.prefill_recompute_tokens;
+    out.tokenize_ms = tokenize_ms;
+    out.first_step_ms = sum.first_step_ms;
+    out.first_token_callback_ms = first_token_callback_ms;
     out.ttft_ms = timings.ttft_ms;
     out.tpot_ms = timings.tpot_ms;
     if (req.response_format.type == "json_object") {
@@ -1035,7 +1098,9 @@ inline GenerationResult finalize_chat_generation_result(
             sum.prefix_matched_tokens, prefix_match_kind_name(sum.prefix_match_kind),
             sum.mtp_accepted_tokens, sum.mtp_drafted_tokens,
             timings.wall_ms, timings.ttft_ms, timings.tpot_ms,
-            req.response_format.type, out.response_format_valid);
+            req.response_format.type, out.response_format_valid,
+            out.prefill_recompute_tokens, out.tokenize_ms,
+            out.first_step_ms, out.first_token_callback_ms);
     }
     return out;
 }
@@ -1044,13 +1109,7 @@ template <typename RunCompletionFn, typename RunChatFn>
 inline void register_chat_and_completion_routes(HttpServer& server,
                                                 RunCompletionFn run_completion,
                                                 RunChatFn run_chat) {
-    server.set_completion_handler(
-        [run_completion = std::move(run_completion)](
-            const CompletionRequest& req,
-            const HttpServer::StreamCallback& on_delta) -> GenerationResult {
-            return run_completion("cmpl-", req.prompt, req.max_tokens, req.sampling,
-                                  req.stream, req.is_cancelled, on_delta);
-        });
+    server.set_completion_handler(std::move(run_completion));
 
     server.set_chat_full_stream_handler(run_chat);
     server.set_chat_reasoning_stream_handler(
@@ -1107,7 +1166,8 @@ inline void wire_production_observability(HttpServer& server, IEngineBackend& ba
         return server.format_metrics_prometheus() +
                format_backend_metrics_prometheus(backend.metrics(), backend.is_dry_run(),
                                                  extra_bucket_64_hits) +
-               compact_graph_metrics(cli_common::CompactGraphHits::read(backend));
+               compact_graph_metrics(cli_common::CompactGraphHits::read(backend)) +
+               backend.extra_prometheus_metrics();
     });
 }
 
@@ -1166,17 +1226,10 @@ inline void wire_tokenized_handlers(HttpServer& server,
 
     auto run_completion = [&server, &backend, default_stop_ids, encode_prompt,
                            make_decode_ops, is_stop_tok](
-                              std::string id_prefix,
-                              std::string_view prompt_text,
-                              size_t max_tokens,
-                              const SamplingParams& sampling,
-                              bool is_stream,
-                              const std::function<bool()>& is_cancelled,
+                              const CompletionRequest& req,
                               const HttpServer::StreamCallback& on_delta) -> GenerationResult {
         return run_completion_shared(server, backend, default_stop_ids, encode_prompt,
-                                     make_decode_ops, is_stop_tok, std::move(id_prefix),
-                                     prompt_text, max_tokens, sampling, is_stream,
-                                     is_cancelled, on_delta);
+                                     make_decode_ops, is_stop_tok, req, on_delta);
     };
 
     // Pre-tokenize static chat template scaffolding once per tokenizer instance
@@ -1265,6 +1318,7 @@ inline void wire_tokenized_handlers(HttpServer& server,
         // Segment-by-segment encoding matching encoding_qwen4.py:
         // scaffolding uses parse_special=true, data uses parse_special=false.
         // Static scaffolding segments are served straight from chat_tok_cache.
+        const auto tok_t0 = std::chrono::steady_clock::now();
         std::vector<int32_t> prompt_ids;
         prompt_ids.reserve(256 + req.messages.size() * 128);
         auto append_cached = [&](const std::vector<int32_t>& cached) {
@@ -1368,7 +1422,11 @@ inline void wire_tokenized_handlers(HttpServer& server,
         if (prompt_ids.empty()) {
             prompt_ids.push_back(1);
         }
+        const double tokenize_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
+                .count();
 
+        check_serve_prompt(backend, req, prompt_ids.size());
         GenerationRequest greq = build_generation_request(
             std::move(prompt_ids), default_stop_ids, req.max_tokens, req.sampling, backend,
             req.is_cancelled);
@@ -1716,7 +1774,7 @@ inline void wire_tokenized_handlers(HttpServer& server,
             server, req, active_tools.size(), effective_effort, sum,
             std::move(content_text), std::move(reasoning_text), std::move(tool_calls),
             content_filter.stopped(), tool_parse_fail, unclosed_tool, client_abort, last_ids,
-            req_t0, saw_first_tok, first_tok_t);
+            req_t0, saw_first_tok, first_tok_t, tokenize_ms);
     };
 
     register_chat_and_completion_routes(server, std::move(run_completion), std::move(run_chat));
@@ -1772,17 +1830,10 @@ inline void wire_adapter_handlers(HttpServer& server,
 
     auto run_completion = [&server, &backend, default_stop_ids, encode_prompt,
                            make_decode_ops, is_stop_tok](
-                              std::string id_prefix,
-                              std::string_view prompt_text,
-                              size_t max_tokens,
-                              const SamplingParams& sampling,
-                              bool is_stream,
-                              const std::function<bool()>& is_cancelled,
+                              const CompletionRequest& req,
                               const HttpServer::StreamCallback& on_delta) -> GenerationResult {
         return run_completion_shared(server, backend, default_stop_ids, encode_prompt,
-                                     make_decode_ops, is_stop_tok, std::move(id_prefix),
-                                     prompt_text, max_tokens, sampling, is_stream,
-                                     is_cancelled, on_delta);
+                                     make_decode_ops, is_stop_tok, req, on_delta);
     };
 
     auto run_chat = [&server, &backend, &adapter, default_stop_ids, is_stop_tok, vocab_size](
@@ -1864,12 +1915,17 @@ inline void wire_adapter_handlers(HttpServer& server,
             }
         }
 
+        const auto tok_t0 = std::chrono::steady_clock::now();
         std::vector<int32_t> prompt_ids;
         if (!image_token_counts.empty()) {
             adapter.encode_chat_request(req, image_token_counts, prompt_ids, vocab_size);
         } else {
             adapter.encode_chat_request(req, prompt_ids, vocab_size);
         }
+        const double tokenize_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
+                .count();
+        check_serve_prompt(backend, req, prompt_ids.size());
         GenerationRequest greq = build_generation_request(
             std::move(prompt_ids), default_stop_ids, req.max_tokens, req.sampling, backend,
             req.is_cancelled);
@@ -1961,7 +2017,7 @@ inline void wire_adapter_handlers(HttpServer& server,
             std::move(filtered_content), parser->reasoning_text(), parser->tool_calls(),
             content_filter.stopped(), parser->tool_parse_failures(),
             parser->has_unclosed_tool_call(), client_abort, last_ids,
-            req_t0, saw_first_tok, first_tok_t);
+            req_t0, saw_first_tok, first_tok_t, tokenize_ms);
     };
 
     register_chat_and_completion_routes(server, std::move(run_completion), std::move(run_chat));
@@ -2196,11 +2252,13 @@ int main(int argc, char** argv) {
             opts.index_path_explicit = true;
         }
     }
+    bool dflash_model_from_env = false;
     if (!opts.dflash_model_dir_explicit && opts.mtp_depth == 0) {
         if (const char* env_dflash = std::getenv("Q4_DFLASH_MODEL_DIR");
             env_dflash != nullptr && env_dflash[0] != '\0') {
             opts.dflash_model_dir = env_dflash;
             opts.dflash_model_dir_explicit = true;
+            dflash_model_from_env = true;
         }
     }
 
@@ -2222,6 +2280,13 @@ int main(int argc, char** argv) {
     std::string spec_warn;
     const ModelSpec spec = resolve_model_spec(opts.model_dir, opts.architecture, &spec_warn);
     startup_profile.config_ms = startup_timer.lap_ms();
+    if (dflash_model_from_env &&
+        (spec.arch == ModelArchitecture::Hy41Flash ||
+         spec.arch == ModelArchitecture::MuseGlimmer)) {
+        // Do not inherit Q4_DFLASH_MODEL_DIR into Hy4.1 or Muse unless explicitly passed.
+        opts.dflash_model_dir.clear();
+        opts.dflash_model_dir_explicit = false;
+    }
     if (!spec_warn.empty()) {
         emit_lifecycle(stderr, "warn", "config_warning",
                        "q4_serve warning: " + spec_warn);
@@ -2291,6 +2356,52 @@ int main(int argc, char** argv) {
     bcfg.scratch_arena_bytes = opts.scratch_bytes;
     cli_common::copy_kv_tier_cli_options(bcfg.kv_tier, opts.kv_tier);
     apply_kv_model_revision_from_env(bcfg.kv_tier);
+
+    SamplingParams defaults;
+    std::string gen_cfg_err;
+    if (!opts.model_dir.empty() &&
+        !load_generation_config_sampling(opts.model_dir, defaults, &gen_cfg_err) &&
+        !gen_cfg_err.empty()) {
+        emit_lifecycle(stderr, "warn", "config_warning",
+                       "q4_serve warning: " + gen_cfg_err + "; using fallback default sampling");
+    }
+    if (opts.default_temperature.has_value()) {
+        defaults.temperature = *opts.default_temperature;
+    }
+
+    const auto admin_key = serve::runtime_env("Q4_ADMIN_KEY");
+    std::optional<serve::RuntimeFile> runtime_file;
+    try {
+        if (!admin_key.empty() && (admin_key == opts.api_key ||
+                                   admin_key.find_first_of(" \t\r\n") != std::string::npos)) {
+            throw std::invalid_argument("Q4_ADMIN_KEY must be separate from the API key without whitespace");
+        }
+        runtime_file.emplace(serve::runtime_env("Q4_RUNTIME_CONFIG"), bcfg, spec);
+        if (spec.arch == ModelArchitecture::MuseGlimmer && !opts.watermark_explicit) {
+            // Preserve Muse's on-demand allocation until admission control is requested.
+            bcfg.kv_admission_watermark = 0;
+        }
+        serve::RuntimeConfig initial{bcfg, defaults, opts.log_format};
+        initial.patch(runtime_file->settings(), spec.arch);
+        bcfg = std::move(initial.backend);
+        defaults = std::move(initial.sampling);
+        opts.log_format = initial.format;
+        opts.max_batch_size = bcfg.max_batch_size;
+        opts.max_prefill_chunk = bcfg.max_prefill_chunk;
+        opts.max_prefill_chunk_with_decode = bcfg.max_prefill_chunk_with_decode;
+        opts.decode_steps_per_prefill = bcfg.decode_steps_per_prefill_chunk;
+        opts.short_prefill_first = bcfg.short_prefill_first;
+        opts.enable_mixed_batch = bcfg.enable_mixed_batch;
+        opts.kv_admission_watermark = bcfg.kv_admission_watermark;
+        opts.gpu_memory_utilization = bcfg.gpu_memory_utilization;
+        if (!admin_key.empty() || runtime_file->settings().contains("kv_admission_watermark") ||
+            (spec.arch == ModelArchitecture::MuseGlimmer && opts.watermark_explicit)) {
+            bcfg.live_watermark = std::make_shared<std::atomic<double>>(bcfg.kv_admission_watermark);
+        }
+    } catch (const std::exception& ex) {
+        emit_lifecycle(stderr, "error", "startup_error", ex.what(), "invalid_config");
+        return 2;
+    }
 
     const std::filesystem::path tok_path =
         opts.model_dir.empty() ? std::filesystem::path{} : resolve_tokenizer_json_path(opts.model_dir);
@@ -2415,18 +2526,19 @@ int main(int argc, char** argv) {
     scfg.read_timeout_ms = opts.read_timeout_ms;
     scfg.write_timeout_ms = opts.write_timeout_ms;
     scfg.shutdown_drain_timeout_ms = opts.shutdown_timeout_ms;
-    std::string gen_cfg_err;
-    if (!opts.model_dir.empty() &&
-        !load_generation_config_sampling(opts.model_dir, scfg.default_sampling, &gen_cfg_err) &&
-        !gen_cfg_err.empty()) {
-        emit_lifecycle(stderr, "warn", "config_warning",
-                       "q4_serve warning: " + gen_cfg_err + "; using fallback default sampling");
+    scfg.default_sampling = std::move(defaults);
+    if (backend->model_spec().arch == ModelArchitecture::Hy41Flash) {
+        scfg.max_model_len = hy41_serving_context_limit(*backend);
     }
-    if (opts.default_temperature.has_value()) {
-        scfg.default_sampling.temperature = *opts.default_temperature;
-    }
-
     HttpServer server(scfg);
+    if (!admin_key.empty()) {
+        auto controller = std::make_shared<serve::RuntimeController>(
+            server, *backend, spec, scfg, std::move(*runtime_file));
+        server.set_admin_handler(admin_key, [controller](const HttpRequest& req) {
+            return controller->handle(req);
+        });
+    }
+    const size_t startup_pages = backend->budget().max_kv_pages;
     wire_serve_handlers(server, *backend);
     if (tok_loaded) {
         if (use_qwen4_fast_path) {
@@ -2462,7 +2574,7 @@ int main(int argc, char** argv) {
         const std::string line = serve::format_server_listening_json(
             opts.host,
             server.bound_port(),
-            backend->is_dry_run(),
+            opts.dry_run,
             tok_loaded,
             opts.mtp_depth,
             opts.max_batch_size,
@@ -2485,7 +2597,7 @@ int main(int argc, char** argv) {
         write_log_line(stdout, line);
     } else {
         std::cout << "q4_serve listening on http://" << opts.host << ":" << server.bound_port()
-                  << " (mode=" << (backend->is_dry_run() ? "dry-run" : "cuda")
+                  << " (mode=" << (opts.dry_run ? "dry-run" : "cuda")
                   << ", arch=" << model_architecture_name(spec.arch)
                   << ", model_id=" << resolved_model_id
                   << ", tokenizer=" << active_tok_name
@@ -2497,7 +2609,7 @@ int main(int argc, char** argv) {
         }
         std::cout << ", max_batch_size=" << opts.max_batch_size
                   << ", gpu_mem_util=" << opts.gpu_memory_utilization
-                  << ", kv_pages=" << backend->budget().max_kv_pages
+                  << ", kv_pages=" << startup_pages
                   << ", mixed_batch=" << (opts.enable_mixed_batch ? 1 : 0)
                   << ", tree_mtp=" << (opts.enable_tree_mtp ? 1 : 0)
                   << ", mixed_mtp=" << (opts.enable_mixed_mtp ? 1 : 0)
@@ -2522,6 +2634,7 @@ int main(int argc, char** argv) {
 
     const int stop_sig = cli_common::wait_for_signal();
 
+    opts.log_format = server.log_format();
     emit_lifecycle(stdout, "info", "server_stopping",
                    "q4_serve received signal " + std::to_string(stop_sig) +
                        ", draining in-flight requests...");

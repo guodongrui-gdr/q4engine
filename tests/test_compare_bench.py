@@ -185,3 +185,207 @@ def test_muse_greedy_output_must_match_its_ar_baseline(tmp_path):
     assert compare(tmp_path, base, different_input)[0] == 2
     base["dflash_sweep"].clear()
     assert compare(tmp_path, base, base)[0] == 2
+
+
+def incremental(cases=None, *, skipped=None, repeat=None):
+    if cases is None:
+        cases = [
+            ("64K+1K", 65536, 1024, 65536, 1024, 12000.0, 85.0),
+            ("128K+4K", 131072, 4096, 131072, 4096, 15000.0, 273.0),
+        ]
+    rows = []
+    reps = repeat if repeat is not None else 1
+    for name, base_t, app_t, matched, recomp, tps, ttft in cases:
+        for r_idx in range(reps):
+            row = dict(
+                name=name,
+                base_tokens=base_t,
+                append_tokens=app_t,
+                matched_tokens=matched,
+                recompute_tokens=recomp,
+                aligned_vllm_recompute_tokens=recomp,
+                resident_tail_saved_tokens=0,
+                prefix_match_kind="exact_resident_tail",
+                tokens_per_sec=tps,
+                ttft_ms=ttft,
+                tpot_ms=ttft,
+                warm_ms=ttft * 2.0,
+                output_tokens=1,
+                output_ids_fnv1a64=HASH,
+                finish_reason="length",
+                indexpool_score_rounds=1,
+                scratch_peak_bytes=1024,
+                simulated=False,
+            )
+            if repeat is not None:
+                row["repeat_index"] = r_idx
+            rows.append(row)
+    report = dict(
+        mode="incremental",
+        dry_run=False,
+        model="qwen4",
+        temperature=0.0,
+        top_p=1.0,
+        top_k=-1,
+        mtp_depth=0,
+        kv_cache_dtype="bf16",
+        max_kv_pages=512,
+        usable_kv_pages=510,
+        page_tokens=2176,
+        scratch_bytes=268435456,
+        inc_cases_configured=len(cases) + len(skipped or []),
+        cold_prefill=[],
+        incremental_prefill=rows,
+        decode_sweep=[],
+    )
+    if repeat is not None:
+        report["repeat"] = repeat
+    if skipped is not None:
+        report["skipped_incremental_prefill"] = skipped
+    return report
+
+
+def test_configurable_incremental_cases_and_repeats(tmp_path):
+    base = incremental(repeat=3)
+    cand = deepcopy(base)
+    cand["incremental_prefill"].reverse()
+    # Adjust one repetition slightly; median stays identical.
+    for row in cand["incremental_prefill"]:
+        if row["name"] == "64K+1K" and row["repeat_index"] == 2:
+            row["tokens_per_sec"] = 12500.0
+            row["ttft_ms"] = 82.0
+    code, out = compare(tmp_path, base, cand)
+    assert code == 0 and out["status"] == "pass" and len(out["rows"]) == 2
+    assert all(r["samples"] == 3 for r in out["rows"])
+
+    # Throughput drop triggers regression (exit code 1).
+    regressed = deepcopy(base)
+    for row in regressed["incremental_prefill"]:
+        if row["name"] == "128K+4K":
+            row["tokens_per_sec"] = 12000.0
+    code, out = compare(tmp_path, base, regressed)
+    assert code == 1 and out["status"] == "regression"
+
+    # Greedy output hash mismatch on incremental case is invalid (exit code 2).
+    bad_hash = deepcopy(base)
+    bad_hash["incremental_prefill"][0]["output_ids_fnv1a64"] = OTHER
+    code, out = compare(tmp_path, base, bad_hash)
+    assert code == 2 and out["status"] == "invalid"
+
+
+def test_incremental_missing_scenarios_and_skipped_compatibility(tmp_path):
+    skip_512k = [
+        dict(
+            name="512K+16K",
+            base_tokens=524288,
+            append_tokens=16384,
+            required_pages=249,
+            usable_pages=120,
+            reason="insufficient_kv_pages",
+        )
+    ]
+    # Identical skipped cases on both sides are comparable and pass.
+    base = incremental(skipped=skip_512k)
+    cand = incremental(skipped=deepcopy(skip_512k))
+    code, out = compare(tmp_path, base, cand)
+    assert code == 0 and out["status"] == "pass"
+
+    # One side skipping a case the other ran must be rejected.
+    ran_all = incremental(
+        cases=[
+            ("64K+1K", 65536, 1024, 65536, 1024, 12000.0, 85.0),
+            ("128K+4K", 131072, 4096, 131072, 4096, 15000.0, 273.0),
+            ("512K+16K", 524288, 16384, 524288, 16384, 14000.0, 1170.0),
+        ]
+    )
+    code, out = compare(tmp_path, ran_all, base)
+    assert code == 2 and out["status"] == "invalid"
+
+    # Missing scenario on candidate without skip entry must be rejected.
+    missing = incremental(cases=[("64K+1K", 65536, 1024, 65536, 1024, 12000.0, 85.0)])
+    missing["inc_cases_configured"] = 2
+    code, out = compare(tmp_path, incremental(), missing)
+    assert code == 2 and out["status"] == "invalid"
+
+    # Overlapping case in both incremental_prefill and skipped_incremental_prefill is invalid.
+    overlap = incremental(
+        skipped=[
+            dict(
+                name="64K+1K",
+                base_tokens=65536,
+                append_tokens=1024,
+                required_pages=31,
+                usable_pages=10,
+                reason="insufficient_kv_pages",
+            )
+        ]
+    )
+    code, out = compare(tmp_path, overlap, overlap)
+    assert code == 2 and out["status"] == "invalid"
+
+
+def test_empty_incremental_report_rejected(tmp_path):
+    skip_only = [
+        dict(
+            name="512K+16K",
+            base_tokens=524288,
+            append_tokens=16384,
+            required_pages=249,
+            usable_pages=10,
+            reason="insufficient_kv_pages",
+        )
+    ]
+    empty_rep = incremental(cases=[], skipped=skip_only)
+    code, out = compare(tmp_path, empty_rep, empty_rep)
+    assert code == 2 and out["status"] == "invalid"
+
+
+def test_bench_qwen4_concurrency_server_env_allowlist(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from scripts import bench_qwen4_concurrency as conc
+
+    monkeypatch.chdir(tmp_path)
+    args = conc.parse_args(
+        [
+            "--server",
+            str(SCRIPT),
+            "--model",
+            "/mock/model",
+            "--dflash-model",
+            "/mock/dflash",
+            "--server-env",
+            "Q4_DFLASH_STOCH_BATCH_GATE=2",
+            "--server-env",
+            "Q4_DFLASH_B2_BLK8=1",
+        ]
+    )
+    assert args.server_env == {
+        "Q4_DFLASH_B2_BLK8": "1",
+        "Q4_DFLASH_STOCH_BATCH_GATE": "2",
+    }
+
+    with pytest.raises(ValueError, match="disallowed"):
+        conc.parse_args(["--model", "/mock/model", "--server-env", "Q4_MODEL_DIR=/evil"])
+
+    with pytest.raises(ValueError, match="expected KEY=VAL"):
+        conc.parse_args(["--model", "/mock/model", "--server-env", "Q4_DFLASH_B2_BLK8"])
+
+    # Verify effective allowlisted env vars reach the spawned server process.
+    args.output_dir.mkdir(parents=True)
+    monkeypatch.setattr(conc, "wait_for_idle_gpu", Mock(return_value={}))
+    monkeypatch.setattr(conc, "listeners", lambda _port: "")
+    launch = Mock(side_effect=OSError("mock launch"))
+    monkeypatch.setattr(conc.subprocess, "Popen", launch)
+    with pytest.raises(OSError, match="mock launch"):
+        conc.run("df", args)
+    spawned_env = launch.call_args.kwargs["env"]
+    assert spawned_env["Q4_DFLASH_STOCH_BATCH_GATE"] == "2"
+    assert spawned_env["Q4_DFLASH_B2_BLK8"] == "1"
+
+    # summarize() rejects mismatched server_env between AR and DF reports.
+    with pytest.raises(RuntimeError, match="server environment"):
+        conc.summarize(
+            {"server_sha256": "s", "model": "m", "server_env": {"Q4_DFLASH_B2_BLK8": "1"}, "bench": []},
+            {"server_sha256": "s", "model": "m", "server_env": {}, "bench": []},
+        )

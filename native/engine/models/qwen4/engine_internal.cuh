@@ -771,6 +771,42 @@ inline constexpr float kEngineGdnScale = 0.08838834764831845f; // 128^-0.5
 inline constexpr float kEngineNormEps = 1.0e-6f;
 inline constexpr float kEngineQsaScale = 0.0625f; // 256^-0.5
 
+// Mirrors qsa.hpp::qsa_compute_prefill_max_groups_per_seq.
+// Computes a tight upper bound on newly completed 4-token compression groups per
+// sequence for batched QSA prefill: even with a 1..3 token tail (past_len % 4),
+// appending q tokens completes at most floor((3 + q) / 4) = (q + 3) / 4 groups.
+inline int qsa_compute_prefill_max_groups_per_seq(
+    int total_tokens,
+    int num_seqs,
+    int max_prefill_seq_len_hint,
+    std::span<const int32_t> host_cu_seqlens_q) noexcept {
+    if (total_tokens <= 0) return 1;
+    if (num_seqs > 0 &&
+        host_cu_seqlens_q.size() >= static_cast<size_t>(num_seqs) + 1u &&
+        host_cu_seqlens_q[0] == 0 &&
+        host_cu_seqlens_q[static_cast<size_t>(num_seqs)] == total_tokens) {
+        int max_len = 0;
+        bool monotonic = true;
+        for (int i = 0; i < num_seqs; ++i) {
+            const int32_t start = host_cu_seqlens_q[static_cast<size_t>(i)];
+            const int32_t end = host_cu_seqlens_q[static_cast<size_t>(i) + 1u];
+            if (end < start) {
+                monotonic = false;
+                break;
+            }
+            const int len = static_cast<int>(end - start);
+            if (len > max_len) max_len = len;
+        }
+        if (monotonic) {
+            return std::max(1, (max_len + 3) / 4);
+        }
+    }
+    if (max_prefill_seq_len_hint > 0 && max_prefill_seq_len_hint <= total_tokens) {
+        return std::max(1, (max_prefill_seq_len_hint + 3) / 4);
+    }
+    return std::max(1, (total_tokens + 3) / 4);
+}
+
 // Mirrors qsa.hpp::qsa_default_split_k and qsa_effective_split_k (2 KV heads).
 // Dynamically queries device SM count (returns identical values on 188-SM SM120).
 inline int default_qsa_split_k(int num_queries) noexcept {

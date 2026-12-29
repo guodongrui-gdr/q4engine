@@ -1906,12 +1906,12 @@ void test_w8_stage1_reg_top16_merge_cpu() {
         MergeStats path_stats{};
         verify_case(scores, m, kMultiWaveN, kProdGridBlocks,
                     "multiwave_564_branches n=72255 m=1", &path_stats);
-        require(path_stats.s1_only0 > 0, "expected Stage-1 only0 (any0 && !any1) path to execute");
-        require(path_stats.s1_only1 > 0, "expected Stage-1 only1 (!any0 && any1) path to execute");
-        require(path_stats.s1_both_hit > 0, "expected Stage-1 both_hit path to execute");
+        require(path_stats.s1_only0 > 0, "expected first-pass only0 (any0 && !any1) path to execute");
+        require(path_stats.s1_only1 > 0, "expected first-pass only1 (!any0 && any1) path to execute");
+        require(path_stats.s1_both_hit > 0, "expected first-pass both_hit path to execute");
         require(path_stats.s1_recheck_skip > 0,
-                "expected Stage-1 v1 recheck_skip path to execute");
-        require(path_stats.s1_fast_reject > 0, "expected Stage-1 fast_reject path to execute");
+                "expected first-pass v1 recheck_skip path to execute");
+        require(path_stats.s1_fast_reject > 0, "expected first-pass fast_reject path to execute");
         agg_stats.s1_only0 += path_stats.s1_only0;
         agg_stats.s1_only1 += path_stats.s1_only1;
         agg_stats.s1_both_hit += path_stats.s1_both_hit;

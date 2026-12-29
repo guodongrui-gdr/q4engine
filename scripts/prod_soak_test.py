@@ -155,6 +155,33 @@ def metric_first(metrics: dict[str, float], *names: str) -> float | None:
     return None
 
 
+def active_kv_pages(metrics: dict[str, float]) -> tuple[float | None, float | None]:
+    """Return (active_kv, reclaimable_idle); falls back to raw kv_used when idle metric is absent."""
+    used = metric_first(metrics, "q4engine_kv_pages_used", "q4engine_session_used_pages")
+    idle = metrics.get("q4engine_kv_pages_reclaimable_idle")
+    if used is None:
+        return None, idle
+    return (used - idle) if idle is not None else used, idle
+
+
+def kv_active_delta(before_m: dict[str, float], after_m: dict[str, float]) -> float:
+    """Delta in active (non-reclaimable) KV pages between two scrapes, falling back to raw used."""
+    before_used = metric_first(before_m, "q4engine_kv_pages_used", "q4engine_session_used_pages")
+    after_used = metric_first(after_m, "q4engine_kv_pages_used", "q4engine_session_used_pages")
+    if before_used is None or after_used is None:
+        return 0.0
+    before_active, before_idle = active_kv_pages(before_m)
+    after_active, after_idle = active_kv_pages(after_m)
+    if (
+        before_idle is not None
+        and after_idle is not None
+        and before_active is not None
+        and after_active is not None
+    ):
+        return after_active - before_active
+    return after_used - before_used
+
+
 class HttpClient:
     """Minimal thread-safe stdlib HTTP/1.1 + SSE + raw-socket client."""
 
@@ -1952,7 +1979,6 @@ class ProdSoakHarness:
     def _chaos_mid_stream_sse_abort(self) -> None:
         t0 = time.perf_counter()
         _, pre_m, _ = self.client.scrape_metrics(timeout=10.0)
-        pre_kv = metric_first(pre_m, "q4engine_kv_pages_used", "q4engine_session_used_pages")
         pre_st = metric_first(
             pre_m, "q4engine_resident_states_used", "q4engine_session_used_state_slots"
         )
@@ -2042,13 +2068,14 @@ class ProdSoakHarness:
             timeout=15.0,
         )
 
-        post_kv = metric_first(post_m, "q4engine_kv_pages_used", "q4engine_session_used_pages")
         post_st = metric_first(
             post_m, "q4engine_resident_states_used", "q4engine_session_used_state_slots"
         )
         post_cancel = post_m.get("q4engine_requests_cancelled_total", 0.0)
 
-        abort_kv_delta = (post_kv - pre_kv) if (post_kv is not None and pre_kv is not None) else 0.0
+        pre_active_kv, pre_idle_kv = active_kv_pages(pre_m)
+        post_active_kv, post_idle_kv = active_kv_pages(post_m)
+        abort_kv_delta = kv_active_delta(pre_m, post_m)
         abort_st_delta = (post_st - pre_st) if (post_st is not None and pre_st is not None) else 0.0
 
         self.abort_leak_report = {
@@ -2058,6 +2085,10 @@ class ProdSoakHarness:
             "followup_ok": followup.ok,
             "cancelled_counter_delta": post_cancel - pre_cancel,
             "kv_pages_delta": abort_kv_delta,
+            "kv_active_before": pre_active_kv,
+            "kv_active_after": post_active_kv,
+            "kv_reclaimable_idle_before": pre_idle_kv,
+            "kv_reclaimable_idle_after": post_idle_kv,
             "resident_states_delta": abort_st_delta,
         }
 
@@ -2320,8 +2351,9 @@ class ProdSoakHarness:
 
         pre_kv = metric_first(soak_pre_metrics, "q4engine_kv_pages_used", "q4engine_session_used_pages")
         post_kv = metric_first(m_after_c2, "q4engine_kv_pages_used", "q4engine_session_used_pages")
-        c1_kv = metric_first(m_after_c1, "q4engine_kv_pages_used", "q4engine_session_used_pages")
         kv_total = metric_first(m_after_c2, "q4engine_kv_pages_total")
+        pre_active_kv, pre_idle_kv = active_kv_pages(soak_pre_metrics)
+        post_active_kv, post_idle_kv = active_kv_pages(m_after_c2)
 
         pre_st = metric_first(
             soak_pre_metrics, "q4engine_resident_states_used", "q4engine_session_used_state_slots"
@@ -2351,7 +2383,7 @@ class ProdSoakHarness:
             )
         )
 
-        canary_kv_delta = (post_kv - c1_kv) if (post_kv is not None and c1_kv is not None) else 0.0
+        canary_kv_delta = kv_active_delta(m_after_c1, m_after_c2)
         canary_st_delta = (post_st - c1_st) if (post_st is not None and c1_st is not None) else 0.0
         abort_kv_delta = float(self.abort_leak_report.get("kv_pages_delta", 0.0))
         abort_st_delta = float(self.abort_leak_report.get("resident_states_delta", 0.0))
@@ -2392,6 +2424,10 @@ class ProdSoakHarness:
             "kv_pages_before": pre_kv,
             "kv_pages_after": post_kv,
             "kv_pages_total": kv_total,
+            "active_kv_before": pre_active_kv,
+            "active_kv_after": post_active_kv,
+            "kv_reclaimable_idle_before": pre_idle_kv,
+            "kv_reclaimable_idle_after": post_idle_kv,
             "resident_states_before": pre_st,
             "resident_states_after": post_st,
             "resident_states_total": st_total,
@@ -2410,6 +2446,8 @@ class ProdSoakHarness:
                 duration_ms=elapsed,
                 detail=(
                     f"{verdict}: kv={pre_kv}->{post_kv}/{kv_total} "
+                    f"(active_kv={pre_active_kv}->{post_active_kv}, "
+                    f"reclaimable_idle={pre_idle_kv}->{post_idle_kv}) "
                     f"states={pre_st}->{post_st}/{st_total} "
                     f"canary_delta=({canary_kv_delta},{canary_st_delta}) stuck_active={stuck_active}"
                     if leak_clean

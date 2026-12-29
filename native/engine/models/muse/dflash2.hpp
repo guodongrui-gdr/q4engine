@@ -834,6 +834,9 @@ public:
                      cudaStream_t stream,
                      const MuseLoadOptions& load_opts = {});
     ~MuseDFlash2Model();
+
+    // Requires idle streams. Zero slots releases the cache before resizing the main model.
+    void resize_kv_slots(size_t slots, cudaStream_t stream);
     MuseDFlash2Model(const MuseDFlash2Model&) = delete;
     MuseDFlash2Model& operator=(const MuseDFlash2Model&) = delete;
 

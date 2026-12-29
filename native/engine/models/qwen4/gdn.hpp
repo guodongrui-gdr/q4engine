@@ -884,8 +884,8 @@ constexpr std::size_t gdn_verify_done_count_elems(int batch_size) noexcept {
 struct GdnCpWorkspace {
     float* G = nullptr;       // [total_chunks, 32, 128, 128] FP32 transition matrix
     float* dH = nullptr;      // [total_chunks, 32, 128, 128] FP32 chunk delta state
-    float* U_tmp = nullptr;   // [total_chunks, 32, 64, 128] FP32 temp local U
-    float* W_tmp = nullptr;   // [total_chunks, 32, 64, 128] FP32 temp W
+    float* U_tmp = nullptr;   // unused legacy scratch slot (may be nullptr)
+    float* W_tmp = nullptr;   // unused legacy scratch slot (may be nullptr)
     float* Q_eff = nullptr;   // [total_tokens, 32, 128] FP32 effective Q for fixup
     float* O_local = nullptr; // [total_tokens, 32, 128] FP32 local chunk output
 };
@@ -1841,12 +1841,10 @@ void launch_gdn_chunked_prefill_cp(
     cudaStream_t stream,
     float scale = kGdnScale);
 
-// Fused Context-Parallel (CP) 64-row chunked prefill + L2-resident RMSNorm * sigmoid(z) epilogue:
-// Eliminates the out_core GDDR7 DRAM read/write round trip (1.97 GB @ 4K / 63 GB @ 128K) and 30
-// out_rmsnorm_gate launches per chunk by running the last-split 64-token RMSNorm+sigmoid(z)
-// directly from L2-hot out_core_staging inside Pass 2 while G[0..63] cp.async is in flight!
-// Reuses unused cp_ws.W_tmp as self-initialized done_count (ZERO cudaMemsetAsync, CUDA-Graph safe,
-// 0-ULP bit-exact vs launch_gdn_chunked_prefill_cp + launch_gdn_out_rmsnorm_gate).
+// Context-parallel 64-row chunked prefill followed by variable-length RMSNorm * sigmoid(z)
+// chained with early launch on SM120 (CUDA-Graph safe, bit-exact vs calling
+// launch_gdn_chunked_prefill_cp + launch_gdn_out_rmsnorm_gate). Does not require
+// cp_ws.U_tmp or cp_ws.W_tmp.
 void launch_gdn_chunked_prefill_cp_fused_norm(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k,

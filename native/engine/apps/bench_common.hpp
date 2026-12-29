@@ -49,6 +49,17 @@ enum class BenchMode {
     Hy41,
 };
 
+struct ColdCase {
+    std::string name;
+    size_t prompt_tokens = 0;
+};
+
+struct IncrementalCase {
+    std::string name;
+    size_t base_tokens = 0;
+    size_t append_tokens = 0;
+};
+
 struct BenchOptions {
     std::optional<int64_t> seed;
     std::optional<size_t> repeat;
@@ -62,6 +73,7 @@ struct BenchOptions {
     bool model_dir_explicit = false;
     bool index_path_explicit = false;
     bool kv_cache_dtype_explicit = false;
+    bool max_kv_pages_explicit = false;
     std::string kv_cache_dtype = "bf16";
     size_t mtp_depth = 0;
     std::string dflash_model_dir;
@@ -71,6 +83,10 @@ struct BenchOptions {
     bool mixed_temperature = false;
     size_t decode_steps = 16;
     std::vector<size_t> batches = {1, 2, 4, 8, 16, 32};
+    std::vector<size_t> cold_lens;
+    std::vector<size_t> inc_history_lens;
+    std::vector<size_t> inc_append_lens;
+    std::vector<IncrementalCase> inc_cases;
     size_t prompt_len = 128;
     std::string prompt_preset = "synthetic"; // synthetic | real (for --mode muse)
     size_t warmup_steps = 4;
@@ -115,7 +131,23 @@ struct IncrementalEntry {
     double tokens_per_sec = 0.0;
     double ttft_ms = 0.0;
     double tpot_ms = 0.0;
+    double warm_ms = 0.0;
+    size_t output_tokens = 0;
+    uint64_t output_hash = 0;
+    std::string finish_reason;
+    size_t indexpool_score_rounds = 0;
+    size_t scratch_peak_bytes = 0;
+    size_t repeat_index = 0;
     bool simulated = true;
+};
+
+struct SkippedIncrementalEntry {
+    std::string name;
+    size_t base_tokens = 0;
+    size_t append_tokens = 0;
+    size_t required_pages = 0;
+    size_t usable_pages = 0;
+    std::string reason;
 };
 
 struct DecodeEntry {
@@ -194,12 +226,20 @@ struct BenchReport {
     std::string model_label = "Qwen4-35B-A3B-FP8";
     bool dry_run = true;
     bool profile_stages = false;
+    std::optional<size_t> repeat;
     size_t mtp_depth = 0;
     std::string dflash_model;
     size_t dflash_block_size = 8;
+    std::string kv_cache_dtype = "bf16";
+    size_t max_kv_pages = 0;
+    size_t usable_kv_pages = 0;
+    size_t page_tokens = 0;
+    size_t scratch_bytes = 0;
+    size_t inc_cases_configured = 0;
     BudgetSnapshot budget{};
     std::vector<ColdEntry> cold_prefill;
     std::vector<IncrementalEntry> incremental_prefill;
+    std::vector<SkippedIncrementalEntry> skipped_incremental_prefill;
     std::vector<DecodeEntry> decode_sweep;
     LatencyPercentiles decode_ttft_percentiles{};
     LatencyPercentiles decode_tpot_percentiles{};
@@ -229,6 +269,15 @@ static_assert(output_ids_fnv1a64(std::array<int32_t, 2>{1, 248319}) == 0x4fb375f
 
 void apply_common_backend_config(BackendConfig& bcfg, const BenchOptions& opts);
 std::string_view mode_name(BenchMode m) noexcept;
+std::string format_token_len(size_t tokens);
+bool parse_token_len_arg(std::string_view raw, size_t& out, std::string& err, const char* flag);
+bool parse_token_lens_csv(const char* raw,
+                          std::vector<size_t>& out,
+                          std::string& err,
+                          const char* flag);
+bool parse_inc_cases_csv(const char* raw, std::vector<IncrementalCase>& out, std::string& err);
+std::vector<ColdCase> resolve_cold_cases(const BenchOptions& opts);
+std::vector<IncrementalCase> resolve_incremental_cases(const BenchOptions& opts);
 bool parse_batches_arg(const char* raw, std::vector<size_t>& out, std::string& err);
 bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& err);
 void print_usage(std::ostream& os);

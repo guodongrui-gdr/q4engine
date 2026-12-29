@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,6 +30,8 @@
 #include "engine/core/cuda_raii.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+
+namespace q4::engine { class Hy41EngineBackend; }
 #endif
 
 namespace q4::engine::hy41 {
@@ -47,6 +50,7 @@ inline constexpr size_t kHy41SwaRingPages = 8;
 inline constexpr size_t kHy41SwaRingCapacity = kHy41SwaRingPages * kHy41PageTokens; // 2048
 inline constexpr size_t kHy41SafePrefillChunk = kHy41SwaRingCapacity - Hy41Config::kSwaWindowSize; // 1536
 inline constexpr size_t kHy41RecentTokenKeyRing = 16; // 每槽保留最近 16 个 token 键，支持投机回滚零重算
+inline constexpr size_t kHy41MaxDecodeBatch = 32;
 
 // 单 token 压缩 KV 字节数：
 // - BF16：576 * 2 = 1152 B（512 维压缩潜变量 + 64 维 RoPE 键）
@@ -121,6 +125,7 @@ struct Hy41EngineConfig {
     size_t max_kv_pages = 512;
     size_t max_swa_slots = 10; // max_batch_size + 2
     size_t scratch_bytes = 0;  // 0 表示自动按批大小规划临时显存池
+    size_t prefill_indexpool_score_cap_bytes = 0; // 0 uses Q4_HY41_INDEXPOOL_SCORE_CAP_MIB if set, otherwise adaptive sizing (32 MiB up to 128K context, 128 MiB above 128K)
     Hy41KvDtype kv_dtype = Hy41KvDtype::Bf16;
     bool load_vision = true;
     bool load_dfly2 = true;
@@ -145,16 +150,29 @@ enum class Hy41StageProfileId : size_t {
     Ihc,
     MlaAttn,
     IndexPool,
+    IndexPoolScore,
+    IndexPoolSelect,
     MlpMoe,
     LmHead,
     Dfly2Draft,
     Dfly2Verify,
+    EngramCpuWait,
     HostSync,
     Count
 };
 
 const char* hy41_stage_profile_name(Hy41StageProfileId id) noexcept;
 using Hy41StageProfileReport = BasicStageProfileReport<Hy41StageProfileId, &hy41_stage_profile_name>;
+
+// CPU wait stages overlap GPU execution and are reported separately from GPU event totals.
+inline constexpr uint64_t hy41_stage_profile_sub_stage_mask() noexcept {
+    return (uint64_t{1} << static_cast<size_t>(Hy41StageProfileId::EngramCpuWait)) |
+           (uint64_t{1} << static_cast<size_t>(Hy41StageProfileId::HostSync));
+}
+
+size_t compute_hy41_min_scratch_bytes(
+    size_t max_tokens,
+    size_t prefill_indexpool_score_cap_bytes = kHy41DefaultIndexPoolScoreCapBytes) noexcept;
 
 struct Hy41EngineMemoryPlan {
     Hy41WeightBudget weights{};
@@ -173,6 +191,7 @@ struct Hy41EngineMemoryPlan {
     size_t swa_ring_pool_bytes = 0;
     size_t slot_meta_vram_bytes = 0;
 
+    size_t prefill_indexpool_score_cap_bytes = kHy41DefaultIndexPoolScoreCapBytes;
     size_t min_scratch_bytes = 0;
     size_t scratch_arena_bytes = 0;
     size_t engram_staging_vram_bytes = 0;
@@ -241,6 +260,8 @@ struct Hy41SequenceForwardInput {
     // 是否对所有 T 个位置都投影 lm_head（DFly2.1 校验步为 true，普通预填充仅取最后一个 token）。
     bool emit_all_tokens = false;
     bool skip_lm_head = false;
+    // 仅单序列无惩罚预填充设为 true，以启用单序列预填充专用的 IndexPool 分数工作区上限。
+    bool is_prefill_call = false;
     SamplingConfig sampling{0.0f, 0, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     double uniform_u = 0.5;
     std::span<const int32_t> penalty_prompt_ids{};
@@ -322,6 +343,13 @@ public:
                           std::vector<int32_t>* out_token_ids,
                           cudaStream_t stream = nullptr);
 
+    // 多序列并行纯文本预填充（B = 1..32，无视觉特征、无采样惩罚）：
+    // 将多条序列的预填充 token 拼接为单个批量共享 42 层线性投影、MoE 与主 BF16 lm_head 权重读取，
+    // 同时严格隔离每条序列各自的 KV Cache、IndexPool 历史状态与 Engram N-gram 边界。
+    void forward_prefill_batch(std::span<const Hy41SequenceForwardInput> items,
+                               std::vector<std::optional<int32_t>>& out_next_tokens,
+                               cudaStream_t stream = nullptr);
+
     // 多序列并行逐词解码（B = 1..32）：所有层权重与主输出词表头仅读取一次，
     // 常见批量（1,2,3,4,6,8,12,16,24,32）自动启用 5 段式 CUDA Graph 消除核函数启动开销（可通过 Q4_HY41_DISABLE_GRAPH=1 关闭）。
     void forward_decode_batch(std::span<const Hy41DecodeBatchItem> items,
@@ -391,13 +419,21 @@ public:
                                    const void* host_src,
                                    size_t src_bytes);
 
-    // 阶段耗时统计接口。
+    // 阶段耗时统计与单步诊断指标接口。
     void set_stage_profile_enabled(bool enabled);
     void reset_stage_profile();
     Hy41StageProfileReport stage_profile_report() const;
+    size_t last_indexpool_score_rounds() const noexcept;
+    size_t last_scratch_peak_bytes() const noexcept;
 
 private:
+    friend class ::q4::engine::Hy41EngineBackend;
+    // The backend drains the worker and detaches the KV codec before rebuilding.
+    void rebuild_runtime(Hy41EngineConfig cfg);
+    void update_decode_options(const Hy41EngineConfig& cfg);
     struct Impl;
+    Hy41Weights weights_;
+    ColdStartProfile cold_start_{};
     std::unique_ptr<Impl> impl_;
 };
 

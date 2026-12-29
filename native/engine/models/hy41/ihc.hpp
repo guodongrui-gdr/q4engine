@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
@@ -40,7 +42,45 @@ inline void validate_positive_dims(const char* fn_name,
     }
 }
 
+inline std::string_view trim_ascii_ws(std::string_view sv) noexcept {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32u) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32u) : cb;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
 } // namespace detail
+
+// Controls whether adjacent iHC post_norm_add and next-branch pre_collapse_rmsnorm
+// are fused into a single operator across non-Engram boundaries. Enabled by default;
+// set Q4_HY41_FUSED_IHC=0 (or false/off) to run the unfused two-step path.
+inline bool hy41_fused_ihc_enabled_from_env() noexcept {
+    if (const char* env = std::getenv("Q4_HY41_FUSED_IHC");
+        env != nullptr && env[0] != '\0') {
+        const std::string_view sv = detail::trim_ascii_ws(env);
+        if (sv == "0" || detail::ascii_iequals(sv, "false") || detail::ascii_iequals(sv, "off")) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // ----------------------------------------------------------------------------
 // 1. iHC 前置合流（4 路隐藏流 -> 1 路分支输入 + 4 路后置残差权重）
@@ -314,6 +354,43 @@ inline void ihc_post_norm_add_cpu(
             }
         }
     }
+}
+
+// ----------------------------------------------------------------------------
+// 2c. 融合后置残差写回 + 下一分支前置合流与 T5 RMSNorm（CPU 参考实现）
+//
+// 数学语义严格等价于依次执行 ihc_post_norm_add_cpu 与 ihc_pre_collapse_rmsnorm_cpu。
+// 支持 out_streams 与 residual_streams 同址，也支持 next_post_weights_out 与 post_weights 同址。
+// ----------------------------------------------------------------------------
+inline void ihc_post_norm_add_and_next_pre_collapse_rmsnorm_cpu(
+    std::span<const uint16_t> residual_streams,
+    std::span<const uint16_t> branch_out,
+    std::span<const uint16_t> add_in,
+    std::span<const uint16_t> post_norm_weight,
+    std::span<const float> post_weights,
+    std::span<uint16_t> out_streams,
+    std::span<const float> next_hc_fn,
+    std::span<const float> next_hc_base,
+    std::span<const float> next_hc_scale,
+    std::span<const uint16_t> next_norm_weight,
+    std::span<uint16_t> next_normed_out,
+    std::span<float> next_post_weights_out,
+    int num_tokens,
+    int hidden_size = static_cast<int>(Hy41Config::kHiddenSize),
+    int hc_mult = static_cast<int>(Hy41Config::kHcMult),
+    float rms_eps = Hy41Config::kRmsNormEps,
+    float hc_eps = Hy41Config::kHcEps,
+    float hc_magnitude = Hy41Config::kHcMagnitude) {
+    detail::validate_positive_dims(
+        "ihc_post_norm_add_and_next_pre_collapse_rmsnorm_cpu",
+        num_tokens, hidden_size, hc_mult);
+    ihc_post_norm_add_cpu(
+        residual_streams, branch_out, add_in, post_norm_weight, post_weights, out_streams,
+        num_tokens, hidden_size, hc_mult, rms_eps);
+    ihc_pre_collapse_rmsnorm_cpu(
+        out_streams, next_hc_fn, next_hc_base, next_hc_scale, next_norm_weight,
+        next_normed_out, next_post_weights_out,
+        num_tokens, hidden_size, hc_mult, rms_eps, hc_eps, hc_magnitude);
 }
 
 // ----------------------------------------------------------------------------
@@ -685,6 +762,30 @@ void launch_ihc_post_norm_add(
     int hidden_size = static_cast<int>(Hy41Config::kHiddenSize),
     int hc_mult = static_cast<int>(Hy41Config::kHcMult),
     float rms_eps = Hy41Config::kRmsNormEps,
+    cudaStream_t stream = nullptr);
+
+// 融合当前分支后置归一化残差写回与下一分支 iHC 前置合流 + T5 RMSNorm，
+// 在更新 4 路隐藏流的同时直接消费寄存器/缓存中的新流值计算下一分支输入与后置权重。
+// 支持 out_streams == residual_streams 以及 next_post_weights_out == post_weights 原地覆盖。
+void launch_ihc_post_norm_add_and_next_pre_collapse_rmsnorm(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* branch_out,
+    const __nv_bfloat16* add_in,
+    const __nv_bfloat16* post_norm_weight,
+    const float* post_weights,
+    __nv_bfloat16* out_streams,
+    const float* next_hc_fn,
+    const float* next_hc_base,
+    const float* next_hc_scale,
+    const __nv_bfloat16* next_norm_weight,
+    __nv_bfloat16* next_normed_out,
+    float* next_post_weights_out,
+    int num_tokens,
+    int hidden_size = static_cast<int>(Hy41Config::kHiddenSize),
+    int hc_mult = static_cast<int>(Hy41Config::kHcMult),
+    float rms_eps = Hy41Config::kRmsNormEps,
+    float hc_eps = Hy41Config::kHcEps,
+    float hc_magnitude = Hy41Config::kHcMagnitude,
     cudaStream_t stream = nullptr);
 
 void launch_ihc_head_collapse(

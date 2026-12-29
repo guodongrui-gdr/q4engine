@@ -26,19 +26,83 @@
 #include <thread>
 #include <vector>
 
+namespace q4::engine::hy41 {
+
+// Adaptive IndexPool prefill score cap thresholds:
+// - <= 32768 groups (<= 128K context): 32 MiB to preserve L2 cache residency.
+// - >  32768 groups (>  128K context): 128 MiB to reduce score-pass rounds within the 640 MiB scratch pool.
+inline constexpr size_t kHy41AdaptiveIndexPoolGroupThreshold = 32768u;
+inline constexpr size_t kHy41AdaptiveIndexPoolLongCapBytes = size_t{128} << 20;
+
+// Returns the explicit score cap in bytes when Q4_HY41_INDEXPOOL_SCORE_CAP_MIB is set
+// to a valid integer in [32, 256]; returns std::nullopt otherwise (enabling adaptive sizing).
+std::optional<size_t> hy41_parse_explicit_indexpool_score_cap_bytes_from_env() noexcept;
+
+// Selects the IndexPool prefill score cap for a sequence with `total_complete_groups`
+// compressed 4-token groups. Honors `explicit_cap_bytes` unconditionally when present.
+size_t hy41_select_adaptive_indexpool_score_cap_bytes(
+    size_t total_complete_groups,
+    std::optional<size_t> explicit_cap_bytes = std::nullopt) noexcept;
+
+} // namespace q4::engine::hy41
+
 namespace q4::engine {
 
 // 纯 CPU 辅助函数（Q4_CUDA=ON 与 Q4_CUDA=OFF 均可用）。
 void set_hy41_default_kv_dtype(hy41::Hy41KvDtype dt) noexcept;
 hy41::Hy41KvDtype hy41_default_kv_dtype() noexcept;
 bool hy41_adaptive_dfly2_enabled_from_env() noexcept;
+bool hy41_batch_prefill_enabled_from_env() noexcept;
+bool hy41_mixed_batch_enabled_from_env() noexcept;
 
 hy41::Hy41EngineConfig to_hy41_engine_config(const BackendConfig& cfg);
+SchedulerConfig make_hy41_scheduler_config(const BackendConfig& cfg,
+                                           const hy41::Hy41EngineConfig& ec);
 BudgetSnapshot hy41_backend_budget_from_engine(const BackendConfig& cfg);
 
-// 单条请求的 DFly2.1 自适应草稿槽位控制器状态。
-// 初始按 0.65 乐观起步，让高接受率文本和代码在首步即用满全部草稿槽位；
-// 若持续接受率偏低则自动降槽位或进入 16 步普通解码冷却，冷却结束后用 3 槽探测恢复。
+inline size_t hy41_max_seq_len(const BackendConfig& cfg,
+                               const hy41::Hy41EngineConfig& ec) noexcept {
+    return std::min(cfg.max_seq_len,
+                    std::min(ec.max_kv_pages, hy41::kHy41MaxPagesPerSeq) * hy41::kHy41PageTokens);
+}
+
+inline bool hy41_requires_runtime_rebuild(const hy41::Hy41EngineConfig& current,
+                                          const hy41::Hy41EngineConfig& next) noexcept {
+    return next.max_kv_pages != current.max_kv_pages ||
+           next.max_batch_size != current.max_batch_size ||
+           next.max_batched_tokens != current.max_batched_tokens ||
+           next.kv_dtype != current.kv_dtype ||
+           next.scratch_bytes != current.scratch_bytes ||
+           next.prefill_indexpool_score_cap_bytes != current.prefill_indexpool_score_cap_bytes ||
+           next.config_hash != current.config_hash;
+}
+
+// A partial tail may require a private copy when a second request shares it.
+inline constexpr size_t hy41_kv_growth_pages(size_t committed_tokens,
+                                              size_t target_tokens) noexcept {
+    constexpr size_t page = hy41::kHy41PageTokens;
+    if (target_tokens <= committed_tokens) return 0;
+    return 1u + (target_tokens - 1u) / page - committed_tokens / page;
+}
+
+// The watermark leaves headroom for small continuations. The physical limit
+// also applies to the first request and when the watermark is disabled.
+inline bool hy41_can_admit_kv(const SessionCapacitySnapshot& cap, size_t reserved_growth,
+                              size_t needed_pages, double watermark, bool has_active) noexcept {
+    size_t limit = cap.max_pages;
+    if (has_active && needed_pages > 2u && watermark > 0.0 && watermark < 1.0) {
+        limit = static_cast<size_t>(static_cast<double>(limit) * watermark);
+    }
+    return cap.active_or_pinned_pages <= limit &&
+           reserved_growth <= limit - cap.active_or_pinned_pages &&
+           needed_pages <= limit - cap.active_or_pinned_pages - reserved_growth;
+}
+
+// Per-request state for the adaptive DFly2.1 draft slot controller (tuned for CUDA Graph paths).
+// Starts optimistically at 0.65 so high-acceptance text and code use full draft width immediately.
+// Keeps full slots during the first 4 steps to avoid downshifting on early noise; if acceptance
+// stays low, enters a 12-step regular-decode cooldown (current step counts as step 1, so
+// cooldown_ar_steps = 11), then probes recovery with up to 3 draft slots.
 struct Hy41AdaptiveDfly2State {
     double ema_accept = 0.65;
     int cooldown_ar_steps = 0;
@@ -62,37 +126,42 @@ inline size_t hy41_adaptive_dfly2_select_slots(Hy41AdaptiveDfly2State& st,
         st.probe_after_cooldown = false;
         return std::min<size_t>(3u, max_allowed_slots);
     }
-    if (st.steps_seen < 2) {
+    if (st.steps_seen < 4) {
         return max_allowed_slots;
     }
 
     const double ema = st.ema_accept;
     size_t target = 0u;
     if (active_decode_batch_size <= 1u) {
-        if (ema >= 0.35) {
+        if (ema >= 0.25) {
             target = 7u;
-        } else if (ema >= 0.22) {
+        } else if (ema >= 0.16) {
             target = 4u;
-        } else if (ema >= 0.12) {
+        } else if (ema >= 0.10) {
             target = 2u;
         }
     } else if (active_decode_batch_size <= 4u) {
-        if (ema >= 0.40) {
+        if (ema >= 0.28) {
             target = 7u;
-        } else if (ema >= 0.25) {
+        } else if (ema >= 0.18) {
             target = 4u;
+        } else if (ema >= 0.14) {
+            target = 2u;
         }
     } else {
-        if (ema >= 0.45) {
+        if (ema >= 0.30) {
             target = 7u;
-        } else if (ema >= 0.30) {
+        } else if (ema >= 0.20) {
             target = 4u;
+        } else if (ema >= 0.16) {
+            target = 2u;
         }
     }
 
     if (target == 0u) {
-        // 接受率持续偏低：进入 16 步普通解码冷却（本步计为第 1 步），结束后用 3 槽探测恢复。
-        st.cooldown_ar_steps = 15;
+        // Low sustained acceptance: enter 12-step regular-decode cooldown (this step is step 1),
+        // then probe recovery with up to 3 draft slots.
+        st.cooldown_ar_steps = 11;
         st.probe_after_cooldown = true;
         return 0u;
     }
@@ -107,6 +176,240 @@ inline void hy41_adaptive_dfly2_observe(Hy41AdaptiveDfly2State& st,
         static_cast<double>(std::min(accepted, drafted)) / static_cast<double>(drafted);
     st.ema_accept = 0.7 * st.ema_accept + 0.3 * alpha;
     ++st.steps_seen;
+}
+
+// Lightweight scheduler diagnostics for evaluating Hy4.1 batching opportunities.
+struct Hy41SchedulerDiagnostics {
+    uint64_t prefill_steps_total = 0;
+    uint64_t multi_prefill_steps_total = 0;
+    uint64_t prefill_items_total = 0;
+    uint64_t mixed_prefill_decode_steps_total = 0;
+    uint64_t dfly2_wanted_verify_rows_total = 0;
+    uint64_t dfly2_actual_verify_rows_total = 0;
+};
+
+struct Hy41PrefillPlanItem {
+    size_t index = 0;
+    size_t num_tokens = 0;
+    bool has_vision = false;
+    bool penalties_active = false;
+};
+
+struct Hy41PrefillBatchPlan {
+    std::vector<size_t> solo_indices;
+    std::vector<std::vector<size_t>> batches;
+};
+
+inline bool hy41_is_batch_prefill_eligible(size_t num_tokens,
+                                           bool has_vision,
+                                           bool penalties_active) noexcept {
+    return !has_vision && !penalties_active &&
+           num_tokens >= 1u && num_tokens <= hy41::kHy41SafePrefillChunk;
+}
+
+inline Hy41PrefillBatchPlan plan_hy41_prefill_batches(
+    std::span<const Hy41PrefillPlanItem> items,
+    bool batch_prefill_enabled,
+    size_t max_batch_size,
+    size_t max_batched_tokens) {
+    Hy41PrefillBatchPlan plan{};
+    if (items.empty()) return plan;
+
+    const size_t cap_b = std::clamp<size_t>(max_batch_size, 1u, hy41::kHy41MaxDecodeBatch);
+    const size_t cap_toks = std::max<size_t>(max_batched_tokens, 1u);
+
+    std::vector<Hy41PrefillPlanItem> eligible;
+    eligible.reserve(items.size());
+    for (const auto& it : items) {
+        if (batch_prefill_enabled &&
+            hy41_is_batch_prefill_eligible(it.num_tokens, it.has_vision, it.penalties_active) &&
+            it.num_tokens <= cap_toks) {
+            eligible.push_back(it);
+        } else {
+            plan.solo_indices.push_back(it.index);
+        }
+    }
+
+    if (eligible.size() <= 1u || cap_b <= 1u) {
+        for (const auto& it : eligible) {
+            plan.solo_indices.push_back(it.index);
+        }
+        return plan;
+    }
+
+    std::vector<size_t> cur_batch;
+    cur_batch.reserve(std::min(cap_b, eligible.size()));
+    size_t cur_tokens = 0u;
+    auto flush = [&]() {
+        if (cur_batch.size() >= 2u) {
+            plan.batches.push_back(std::move(cur_batch));
+        } else if (cur_batch.size() == 1u) {
+            plan.solo_indices.push_back(cur_batch[0]);
+        }
+        cur_batch.clear();
+        cur_tokens = 0u;
+    };
+
+    for (const auto& it : eligible) {
+        if (!cur_batch.empty() &&
+            (cur_batch.size() >= cap_b || cur_tokens + it.num_tokens > cap_toks)) {
+            flush();
+        }
+        cur_batch.push_back(it.index);
+        cur_tokens += it.num_tokens;
+    }
+    flush();
+    return plan;
+}
+
+struct Hy41MixedDecodePlanItem {
+    size_t index = 0;
+    bool penalties_active = false;
+};
+
+struct Hy41MixedBatchGroup {
+    std::vector<size_t> prefill_indices;
+    std::vector<size_t> decode_indices;
+};
+
+struct Hy41MixedBatchPlan {
+    std::vector<size_t> solo_prefill_indices;
+    std::vector<Hy41MixedBatchGroup> batches;
+    std::vector<size_t> remaining_decode_indices;
+};
+
+// Plans mixed prefill + autoregressive decode batches that share a single forward_prefill_batch
+// call. Eligible 1-token autoregressive decode items (no sampling penalties) are piggybacked onto
+// eligible pure-text prefill batches within max_batch_size (<= 32) and max_batched_tokens.
+// Ineligible or overflow decode items remain in remaining_decode_indices for the regular decode path.
+inline Hy41MixedBatchPlan plan_hy41_mixed_batches(
+    std::span<const Hy41PrefillPlanItem> prefill_items,
+    std::span<const Hy41MixedDecodePlanItem> decode_items,
+    bool batch_prefill_enabled,
+    bool mixed_batch_enabled,
+    size_t max_batch_size,
+    size_t max_batched_tokens) {
+    Hy41MixedBatchPlan plan{};
+
+    auto fallback_separate = [&]() {
+        Hy41PrefillBatchPlan pplan = plan_hy41_prefill_batches(
+            prefill_items, batch_prefill_enabled, max_batch_size, max_batched_tokens);
+        plan.solo_prefill_indices = std::move(pplan.solo_indices);
+        plan.batches.reserve(pplan.batches.size());
+        for (auto& b : pplan.batches) {
+            Hy41MixedBatchGroup grp{};
+            grp.prefill_indices = std::move(b);
+            plan.batches.push_back(std::move(grp));
+        }
+        plan.remaining_decode_indices.reserve(decode_items.size());
+        for (const auto& d : decode_items) {
+            plan.remaining_decode_indices.push_back(d.index);
+        }
+        return plan;
+    };
+
+    if (!batch_prefill_enabled || !mixed_batch_enabled ||
+        prefill_items.empty() || decode_items.empty()) {
+        return fallback_separate();
+    }
+
+    const size_t cap_b = std::clamp<size_t>(max_batch_size, 1u, hy41::kHy41MaxDecodeBatch);
+    const size_t cap_toks = std::max<size_t>(max_batched_tokens, 1u);
+    if (cap_b <= 1u) {
+        return fallback_separate();
+    }
+
+    std::vector<Hy41PrefillPlanItem> eligible_prefill;
+    eligible_prefill.reserve(prefill_items.size());
+    for (const auto& it : prefill_items) {
+        if (hy41_is_batch_prefill_eligible(it.num_tokens, it.has_vision, it.penalties_active) &&
+            it.num_tokens <= cap_toks) {
+            eligible_prefill.push_back(it);
+        } else {
+            plan.solo_prefill_indices.push_back(it.index);
+        }
+    }
+
+    struct EligibleDecodeRef {
+        size_t slot = 0;
+        size_t index = 0;
+    };
+    std::vector<EligibleDecodeRef> eligible_decode;
+    eligible_decode.reserve(decode_items.size());
+    for (size_t i = 0; i < decode_items.size(); ++i) {
+        if (!decode_items[i].penalties_active) {
+            eligible_decode.push_back(EligibleDecodeRef{i, decode_items[i].index});
+        }
+    }
+
+    if (eligible_prefill.empty() || eligible_decode.empty()) {
+        plan.solo_prefill_indices.clear();
+        return fallback_separate();
+    }
+
+    // Group eligible prefill items first, keeping single-item groups so decode items can attach.
+    struct CandidateGroup {
+        std::vector<size_t> prefill_indices;
+        size_t tokens = 0;
+    };
+    std::vector<CandidateGroup> groups;
+    CandidateGroup cur{};
+    cur.prefill_indices.reserve(std::min(cap_b, eligible_prefill.size()));
+    for (const auto& it : eligible_prefill) {
+        if (!cur.prefill_indices.empty() &&
+            (cur.prefill_indices.size() >= cap_b || cur.tokens + it.num_tokens > cap_toks)) {
+            groups.push_back(std::move(cur));
+            cur = CandidateGroup{};
+            cur.prefill_indices.reserve(std::min(cap_b, eligible_prefill.size()));
+        }
+        cur.prefill_indices.push_back(it.index);
+        cur.tokens += it.num_tokens;
+    }
+    if (!cur.prefill_indices.empty()) {
+        groups.push_back(std::move(cur));
+    }
+
+    std::vector<uint8_t> decode_used(decode_items.size(), 0u);
+    size_t dec_cursor = 0u;
+    for (auto& g : groups) {
+        Hy41MixedBatchGroup mg{};
+        mg.prefill_indices = std::move(g.prefill_indices);
+        size_t cur_tokens = g.tokens;
+        while (dec_cursor < eligible_decode.size() &&
+               (mg.prefill_indices.size() + mg.decode_indices.size()) < cap_b &&
+               (cur_tokens + 1u) <= cap_toks) {
+            mg.decode_indices.push_back(eligible_decode[dec_cursor].index);
+            decode_used[eligible_decode[dec_cursor].slot] = 1u;
+            ++cur_tokens;
+            ++dec_cursor;
+        }
+        if (mg.prefill_indices.size() + mg.decode_indices.size() >= 2u) {
+            plan.batches.push_back(std::move(mg));
+        } else if (mg.prefill_indices.size() == 1u) {
+            plan.solo_prefill_indices.push_back(mg.prefill_indices[0]);
+        }
+    }
+
+    plan.remaining_decode_indices.reserve(decode_items.size() - dec_cursor);
+    for (size_t i = 0; i < decode_items.size(); ++i) {
+        if (!decode_used[i]) {
+            plan.remaining_decode_indices.push_back(decode_items[i].index);
+        }
+    }
+    return plan;
+}
+
+// Group DFly2.1 candidates by requested draft count descending when the batch exceeds
+// one chunk, so high-draft and low-draft streams fall into separate chunks with less padding.
+template <typename Candidate, typename DraftsFn>
+inline void hy41_group_dfly2_candidates_for_chunking(std::vector<Candidate>& candidates,
+                                                     size_t max_batch,
+                                                     DraftsFn&& get_want_drafts) {
+    if (candidates.size() <= max_batch) return;
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [&](const Candidate& a, const Candidate& b) {
+                         return get_want_drafts(a) > get_want_drafts(b);
+                     });
 }
 
 // 检测当前环境是否存在可用的 Blackwell/SM120 CUDA 设备。
@@ -363,14 +666,18 @@ public:
     bool is_dry_run() const noexcept override { return false; }
     bool is_ready() const noexcept override {
         std::lock_guard<std::mutex> lock(mu_);
-        return engine_ != nullptr && !stop_;
+        return engine_ != nullptr && !stop_ && !context_error_;
     }
     BudgetSnapshot budget() const override { return budget_; }
     BackendMetrics metrics() const override;
+    Hy41SchedulerDiagnostics scheduler_diagnostics() const;
+    std::string prometheus_metrics() const;
+    std::string extra_prometheus_metrics() const override { return prometheus_metrics(); }
 
     GenerationSummary generate(const GenerationRequest& req,
                                const TokenCallback& on_token = {}) override;
     void reset_session_cache() override;
+    void reconfigure(const BackendConfig& next) override;
 
     hy41::Hy41Engine& engine() { return *engine_; }
     const hy41::Hy41Engine& engine() const { return *engine_; }
@@ -382,6 +689,7 @@ public:
 
 private:
     struct RequestState;
+    struct PrefillBatchCandidate;
     struct Dfly2BatchCandidate;
     struct WorkerContext;
 
@@ -410,6 +718,10 @@ private:
     void run_prefill_item(WorkerContext& ctx,
                           const std::shared_ptr<RequestState>& rs,
                           const ScheduledItem& item);
+    void run_prefill_batch(WorkerContext& ctx,
+                           std::span<const PrefillBatchCandidate> batch,
+                           std::span<const std::shared_ptr<RequestState>> decode_batch = {},
+                           bool* executed_mixed = nullptr);
     void run_decode_item(WorkerContext& ctx,
                          const std::shared_ptr<RequestState>& rs,
                          const ScheduledItem& item,
@@ -418,13 +730,18 @@ private:
                              std::span<const std::shared_ptr<RequestState>> batch);
     void run_decode_batch_dfly2(WorkerContext& ctx,
                                 std::span<const Dfly2BatchCandidate> batch);
-    void worker_loop();
+    void initialize_runtime();
+    void start_worker();
+    void worker_loop(WorkerContext& ctx);
 
     BackendConfig cfg_;
     ModelSpec spec_;
     hy41::Hy41EngineConfig engine_cfg_;
     std::vector<int32_t> default_stop_tokens_{hy41::Hy41Config::kEosTokenId};
     bool adaptive_dfly2_enabled_ = true;
+    bool batch_prefill_enabled_ = true;
+    bool enable_mixed_batch_ = true;
+    std::atomic<uint64_t> mixed_prefill_decode_steps_{0};
     SessionPoolConfig pool_cfg_{};
     BudgetSnapshot budget_{};
     ColdStartProfile cold_start_{};
@@ -437,14 +754,15 @@ private:
     mutable std::condition_variable cv_;
     mutable std::condition_variable idle_cv_;
     std::deque<std::shared_ptr<RequestState>> incoming_queue_;
-    std::atomic<size_t> inflight_enqueues_{0};
     bool delivery_ready_ = false;
     bool stop_ = false;
+    std::exception_ptr context_error_{};
     bool worker_busy_ = true;
     size_t active_count_ = 0;
     size_t reset_waiters_ = 0;
 
     BackendMetrics metrics_{};
+    Hy41SchedulerDiagnostics diag_{};
     uint64_t next_req_id_ = 1;
     SessionId last_session_id_ = kInvalidSession;
 

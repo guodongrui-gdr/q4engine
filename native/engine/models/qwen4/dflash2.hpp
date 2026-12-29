@@ -1688,6 +1688,10 @@ public:
     size_t max_batch_size() const noexcept { return max_batch_size_; }
 
 private:
+    friend class Q4Engine;
+    void release_runtime() noexcept;
+    void allocate_runtime(size_t max_kv_slots, size_t max_batch_size, cudaStream_t stream);
+
     ValidationReport validation_{};
     DFlash2WeightPoolLayout layout_{};
     DFlash2Budget budget_{};

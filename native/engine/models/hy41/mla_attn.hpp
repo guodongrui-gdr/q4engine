@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -99,12 +101,131 @@ inline uint8_t hy41_f32_to_fp8_e4m3fn_bits(float v) noexcept {
 }
 
 // Workspace size helpers (256-byte aligned).
+inline constexpr size_t kHy41DefaultIndexPoolScoreCapBytes = size_t{32} << 20;
+inline constexpr size_t kHy41LongCtxIndexPoolScoreCapBytes = size_t{128} << 20;
+inline constexpr size_t kHy41MaxIndexPoolScoreCapBytes = size_t{256} << 20;
+inline constexpr size_t kHy41MinIndexPoolScoreCapMiB = 32;
+inline constexpr size_t kHy41MaxIndexPoolScoreCapMiB = 256;
+// Up to 32768 groups (128K context), a 32 MiB score buffer stays hot in the 96 MiB SM120 L2 cache.
+// Above 32768 groups (170K..1M context), a 128 MiB score buffer cuts IndexPool scoring rounds by 4x
+// while staying within the default scratch arena.
+inline constexpr size_t kHy41AdaptiveScoreCapGroupThreshold = 32768u;
+
 inline size_t hy41_indexpool_scores_workspace_bytes(int num_queries, int num_groups) noexcept {
     if (num_queries <= 0 || num_groups <= 0) {
         return 0;
     }
     const size_t raw = static_cast<size_t>(num_queries) * static_cast<size_t>(num_groups) * sizeof(float);
     return align_up_bytes(raw, kGemvWorkspaceAlign);
+}
+
+inline std::optional<size_t> hy41_parse_env_indexpool_score_cap_mib() noexcept {
+    const char* env = std::getenv("Q4_HY41_INDEXPOOL_SCORE_CAP_MIB");
+    if (env == nullptr || env[0] == '\0') {
+        return std::nullopt;
+    }
+    const char* p = env;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    if (*p < '0' || *p > '9') {
+        return std::nullopt;
+    }
+    size_t mib = 0u;
+    while (*p >= '0' && *p <= '9') {
+        const size_t digit = static_cast<size_t>(*p - '0');
+        if (mib > (std::numeric_limits<size_t>::max() - digit) / 10u) {
+            return std::nullopt;
+        }
+        mib = mib * 10u + digit;
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    if (*p != '\0') {
+        return std::nullopt;
+    }
+    if (mib < kHy41MinIndexPoolScoreCapMiB || mib > kHy41MaxIndexPoolScoreCapMiB) {
+        return std::nullopt;
+    }
+    return mib;
+}
+
+inline bool hy41_indexpool_score_cap_is_explicit() noexcept {
+    return hy41_parse_env_indexpool_score_cap_mib().has_value();
+}
+
+inline size_t hy41_resolve_prefill_indexpool_score_cap_bytes(
+    std::optional<size_t> override_mib = std::nullopt) noexcept {
+    auto clamp_or_default = [](size_t mib) noexcept -> size_t {
+        if (mib < kHy41MinIndexPoolScoreCapMiB || mib > kHy41MaxIndexPoolScoreCapMiB) {
+            return kHy41DefaultIndexPoolScoreCapBytes;
+        }
+        return mib << 20;
+    };
+    if (override_mib.has_value()) {
+        return clamp_or_default(*override_mib);
+    }
+    const auto parsed = hy41_parse_env_indexpool_score_cap_mib();
+    if (!parsed.has_value()) {
+        return kHy41DefaultIndexPoolScoreCapBytes;
+    }
+    return *parsed << 20;
+}
+
+// Selects the effective score buffer cap for a given group count:
+// - Explicit overrides are honored unchanged.
+// - At <= 32768 groups (<= 128K context), caps at 32 MiB so scores stay L2-resident.
+// - Above 32768 groups (> 128K context), allows up to at least 128 MiB (within configured_cap_bytes
+//   or the long-context cap) to reduce multi-round scoring overhead.
+inline size_t hy41_effective_prefill_score_cap_bytes(
+    size_t num_groups,
+    size_t configured_cap_bytes,
+    bool explicit_override = hy41_indexpool_score_cap_is_explicit()) noexcept {
+    if (explicit_override) {
+        return configured_cap_bytes;
+    }
+    if (num_groups <= kHy41AdaptiveScoreCapGroupThreshold) {
+        return std::min(configured_cap_bytes, kHy41DefaultIndexPoolScoreCapBytes);
+    }
+    return std::max(configured_cap_bytes, kHy41LongCtxIndexPoolScoreCapBytes);
+}
+
+struct Hy41IndexPoolWorkspacePlan {
+    size_t row_bytes = 0;
+    size_t cap_bytes = 0;
+    size_t workspace_bytes = 0;
+    size_t max_q_chunk = 0;
+    size_t num_rounds = 0;
+};
+
+inline Hy41IndexPoolWorkspacePlan hy41_plan_indexpool_scores_workspace(
+    size_t num_queries,
+    size_t num_groups,
+    size_t cap_bytes = kHy41DefaultIndexPoolScoreCapBytes) noexcept {
+    Hy41IndexPoolWorkspacePlan plan{};
+    plan.cap_bytes = cap_bytes;
+    if (num_queries == 0u || num_groups == 0u) {
+        return plan;
+    }
+    const size_t row_bytes = num_groups * sizeof(float);
+    const size_t min_row_ws = align_up_bytes(row_bytes, kGemvWorkspaceAlign);
+    const size_t full_ws = align_up_bytes(num_queries * row_bytes, kGemvWorkspaceAlign);
+    const size_t effective_cap = std::max(cap_bytes, min_row_ws);
+    const size_t workspace_bytes = std::min(effective_cap, std::max(min_row_ws, full_ws));
+    const size_t max_q_chunk =
+        (row_bytes > 0u)
+            ? std::max<size_t>(1u, std::min<size_t>(num_queries, workspace_bytes / row_bytes))
+            : num_queries;
+    const size_t num_rounds = (num_queries + max_q_chunk - 1u) / max_q_chunk;
+
+    plan.row_bytes = row_bytes;
+    plan.cap_bytes = effective_cap;
+    plan.workspace_bytes = workspace_bytes;
+    plan.max_q_chunk = max_q_chunk;
+    plan.num_rounds = num_rounds;
+    return plan;
 }
 
 inline size_t hy41_mla_expand_gather_bytes(int kv_len) noexcept {
@@ -1217,6 +1338,16 @@ void launch_hy41_indexpool_head_weights(
     int head_dim,
     cudaStream_t stream);
 
+// Optional per-chunk timing callbacks for IndexPool score vs top-k selection kernels.
+// Passing nullptr adds zero overhead and preserves CUDA Graph capture compatibility.
+struct Hy41IndexPoolTimingHooks {
+    void* user_data = nullptr;
+    void (*on_score_begin)(void* user_data, cudaStream_t stream) = nullptr;
+    void (*on_score_end)(void* user_data, cudaStream_t stream) = nullptr;
+    void (*on_select_begin)(void* user_data, cudaStream_t stream) = nullptr;
+    void (*on_select_end)(void* user_data, cudaStream_t stream) = nullptr;
+};
+
 // IndexPool 16-head ReLU group scoring + causal masking (g >= floor(pos/4)) + exact Top-511
 // group expansion (2044 tokens) + unconditional own-group causal append -> fixed width 2048.
 // `scores_workspace` must hold at least `num_groups * sizeof(float)` bytes (if smaller than
@@ -1234,7 +1365,9 @@ void launch_hy41_indexpool_select(
     int num_groups,
     int group_size,
     int topk_tokens,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const Hy41IndexPoolTimingHooks* timing_hooks = nullptr,
+    size_t* out_rounds = nullptr);
 
 // Absorbs W_UK into q_nope: q [Tq, H, 256] -> q_absorbed [Tq, H, 512] BF16.
 void launch_hy41_mla_absorb_q(
@@ -1346,6 +1479,27 @@ void launch_hy41_mla_chunked_sparse_prefill(
     float softmax_scale,
     cudaStream_t stream);
 
+// Same as launch_hy41_mla_chunked_sparse_prefill, writing BF16 o_latent directly after strict
+// FP32 accumulation and sink scaling (avoids FP32 o_latent storage and separate FP32->BF16 cast).
+void launch_hy41_mla_chunked_sparse_prefill_bf16(
+    const __nv_bfloat16* q_absorbed,      // [Tq, H, 512] BF16
+    const __nv_bfloat16* q_rope_buf,      // [Tq, H, q_rope_stride] BF16
+    int q_rope_stride,                    // 256 or 64
+    int q_rope_offset,                    // 192 or 0
+    const Hy41KvCacheDeviceView& kv_cache,
+    const int32_t* query_positions,       // [Tq] nullable (defaults to hist - Tq + t)
+    int swa_window_size,                  // 512 for SWA, 0 for full causal / sparse
+    const int32_t* sparse_indices,        // [Tq, num_sparse] or [num_sparse] if broadcast, nullable
+    int num_sparse_indices,
+    bool broadcast_sparse_indices,
+    const float* sinks_f32,               // [H] FP32, nullable
+    const __nv_bfloat16* sinks_bf16,      // [H] BF16, nullable
+    __nv_bfloat16* o_latent_bf16,         // [Tq, H, 512] BF16
+    int num_queries,
+    int num_heads,
+    float softmax_scale,
+    cudaStream_t stream);
+
 // -----------------------------------------------------------------------------
 // Batched / CUDA-Graph-safe MLA & Zero-Gather IndexPool launchers
 // -----------------------------------------------------------------------------
@@ -1410,7 +1564,9 @@ void launch_hy41_indexpool_batched(
     int num_queries,
     int group_size,
     int topk_tokens,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const Hy41IndexPoolTimingHooks* timing_hooks = nullptr,
+    size_t* out_rounds = nullptr);
 
 // SM120 Tensor Core (num_queries <= 64) or strided-batched cuBLAS (num_queries > 64) `absorb_q`
 // with strict FP32 accumulation (zero TF32).
@@ -1434,6 +1590,19 @@ void launch_hy41_mla_unabsorb_v_gated_gemm(
     __nv_bfloat16* out,                   // [Tq, H, 256] BF16
     void* bf16_workspace,                 // nullable
     size_t bf16_workspace_bytes,
+    int num_queries,
+    int num_heads,
+    cudaStream_t stream);
+
+// Direct BF16-input variant of `launch_hy41_mla_unabsorb_v_gated_gemm` (zero cast workspace).
+// Uses SM120 Tensor Core with fused gate epilogue for num_queries <= 64 (or blas == nullptr)
+// and strided-batched cuBLAS with strict FP32 accumulation (zero TF32) for num_queries > 64.
+void launch_hy41_mla_unabsorb_v_gated_bf16_gemm(
+    cublasHandle_t blas,
+    const __nv_bfloat16* o_latent_bf16,   // [Tq, H, 512] BF16
+    const __nv_bfloat16* kv_b_proj,       // [H * 448, 512] BF16
+    const __nv_bfloat16* gate,            // [Tq, H, 256] BF16 nullable
+    __nv_bfloat16* out,                   // [Tq, H, 256] BF16
     int num_queries,
     int num_heads,
     cudaStream_t stream);

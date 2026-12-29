@@ -1,14 +1,25 @@
 #include "engine/models/qwen4/engine_internal.cuh"
 
+#include <array>
 #include <chrono>
 #include <iomanip>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace q4::engine {
 
 namespace {
+
+// Opt-in switch to omit unused legacy GDN chunked-prefill U_tmp and W_tmp buffers
+// from scratch planning and runtime allocation (default 0 for baseline parity).
+inline bool gdn_skip_unused_uw_tmp_enabled() noexcept {
+    const char* v = std::getenv("Q4_GDN_SKIP_UNUSED_UW_TMP");
+    return (v && v[0] && std::atoi(v) != 0);
+}
 
 inline size_t estimate_min_scratch_bytes(const EngineConfig& cfg) noexcept {
     const size_t max_m = std::max<size_t>(1u, cfg.max_batched_tokens);
@@ -55,8 +66,12 @@ inline size_t estimate_min_scratch_bytes(const EngineConfig& cfg) noexcept {
     bump(max_m * 32u * sizeof(float));
     bump(max_m * 4096u * sizeof(uint16_t));
     // GDN CP workspace (capped at practical chunk count per step when max_m <= 8192).
-    const size_t cp_per_chunk =
-        kGdnHeads * (2u * kGdnHeadDim * kGdnHeadDim + 2u * 64u * kGdnHeadDim) * sizeof(float);
+    // U_tmp and W_tmp are unused by the current chunked-prefill kernels and can be
+    // omitted when Q4_GDN_SKIP_UNUSED_UW_TMP=1.
+    const size_t cp_per_chunk = kGdnHeads *
+        (2u * kGdnHeadDim * kGdnHeadDim +
+         (gdn_skip_unused_uw_tmp_enabled() ? 0u : 2u * 64u * kGdnHeadDim)) *
+        sizeof(float);
     bump(max_chunks * cp_per_chunk + max_m * 2u * kGdnOutCols * sizeof(float));
 
     // QSA buffers (qkv [M,9216], idx [M,640], q_out [M,4096], gate [M,4096], iq [M,512] FP8,
@@ -241,6 +256,73 @@ QsaIndexChunkPlan plan_qsa_index_chunks(size_t max_batch_size,
     p.num_chunks = ceil_div(q, chunk);
     return p;
 }
+
+namespace {
+
+// Runtime QSA index chunk planner: keeps long-context score buffers L2-resident
+// (default 128 MiB cap when visible blocks >= 131072, keeping query_chunk_size <= SM count
+// so qsa_topk512 selects the 1024-thread kernel) and rounds multi-chunk sizes down to a
+// multiple of 32 to avoid partial 32-query CTA tails. Controlled by
+// Q4_QSA_INDEX_QUERY_CHUNK (explicit override > 0, 0 = auto) and
+// Q4_QSA_PREFILL_LOGIT_CAP_MIB (0 reverts to the full reserved scratch budget).
+[[maybe_unused]] QsaIndexChunkPlan plan_qsa_index_chunks_runtime(size_t max_batch_size,
+                                                                 size_t num_queries,
+                                                                 size_t max_visible_blocks) noexcept {
+    QsaIndexChunkPlan p = plan_qsa_index_chunks(
+        max_batch_size, num_queries, max_visible_blocks);
+    const size_t q = std::max<size_t>(num_queries, 1u);
+    const size_t stride_bytes = p.logits_stride_elems * sizeof(float);
+    const size_t reserved_max_rows = std::max<size_t>(1u, p.reserved_bytes / stride_bytes);
+    const size_t clamped_vis = std::min<size_t>(
+        std::max<size_t>(max_visible_blocks, 1u), kMaxLength / 4u);
+
+    size_t chunk_override = 0u;
+    if (const char* env_chunk = std::getenv("Q4_QSA_INDEX_QUERY_CHUNK");
+        env_chunk && env_chunk[0]) {
+        char* end = nullptr;
+        const long val = std::strtol(env_chunk, &end, 10);
+        if (end != env_chunk && val > 0) {
+            chunk_override = static_cast<size_t>(val);
+        }
+    }
+
+    size_t chunk = p.query_chunk_size;
+    if (chunk_override > 0u) {
+        chunk = std::min<size_t>(q, std::min<size_t>(chunk_override, reserved_max_rows));
+    } else {
+        size_t cap_mib = (clamped_vis >= size_t{131072}) ? size_t{128} : size_t{0};
+        bool cap_explicit_zero = false;
+        if (const char* env_cap = std::getenv("Q4_QSA_PREFILL_LOGIT_CAP_MIB");
+            env_cap && env_cap[0]) {
+            char* end = nullptr;
+            const long val = std::strtol(env_cap, &end, 10);
+            if (end != env_cap) {
+                if (val <= 0) {
+                    cap_mib = 0u;
+                    cap_explicit_zero = true;
+                } else {
+                    cap_mib = static_cast<size_t>(val);
+                }
+            }
+        }
+        const size_t avail_bytes = (cap_mib > 0u && cap_mib < (p.reserved_bytes >> 20))
+            ? (cap_mib << 20)
+            : p.reserved_bytes;
+        const size_t eff_max_rows = std::max<size_t>(1u, avail_bytes / stride_bytes);
+        chunk = std::min<size_t>(q, eff_max_rows);
+        if (!cap_explicit_zero && chunk < q && chunk >= 32u) {
+            chunk &= ~size_t{31u};
+        }
+    }
+
+    chunk = std::max<size_t>(1u, std::min<size_t>(chunk, reserved_max_rows));
+    p.query_chunk_size = chunk;
+    p.buffer_bytes = chunk * stride_bytes;
+    p.num_chunks = ceil_div(q, chunk);
+    return p;
+}
+
+} // namespace
 
 EngineConfig make_1m_single_seq_config(size_t max_batched_tokens) {
     EngineConfig cfg{};
@@ -1134,6 +1216,97 @@ bool validate_mixed_forward_inputs(const EngineForwardInputs& in, std::string* e
 
 namespace {
 
+// Per-engine 4-slot pinned host ring for async Layer-1 PLE prior uploads so
+// cudaMemcpyAsync never falls back to synchronous pageable staging.
+struct PinnedPlePriorsStaging {
+    static constexpr size_t kSlots = 4;
+    struct Slot {
+        int64_t* ptr = nullptr;
+        size_t cap = 0;
+        cudaEvent_t done_evt = nullptr;
+        bool in_flight = false;
+    };
+    std::array<Slot, kSlots> slots{};
+    size_t cursor = 0;
+
+    int64_t* acquire(size_t need_elems,
+                     cudaStream_t stream,
+                     cudaEvent_t*& out_evt,
+                     bool*& out_in_flight) {
+        Slot& slot = slots[cursor];
+        cursor = (cursor + 1u) % kSlots;
+        if (slot.in_flight && slot.done_evt != nullptr) {
+            Q4_CHECK(cudaEventSynchronize(slot.done_evt));
+            slot.in_flight = false;
+        }
+        if (slot.ptr == nullptr || slot.cap < need_elems) {
+            if (slot.ptr != nullptr) {
+                Q4_CHECK(cudaStreamSynchronize(stream));
+                cudaFreeHost(slot.ptr);
+                slot.ptr = nullptr;
+                slot.cap = 0;
+            }
+            const size_t alloc_elems = std::max<size_t>(need_elems, 128u);
+            Q4_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&slot.ptr),
+                                   alloc_elems * sizeof(int64_t),
+                                   cudaHostAllocDefault));
+            slot.cap = alloc_elems;
+        }
+        if (slot.done_evt == nullptr) {
+            Q4_CHECK(cudaEventCreateWithFlags(&slot.done_evt, cudaEventDisableTiming));
+        }
+        out_evt = &slot.done_evt;
+        out_in_flight = &slot.in_flight;
+        return slot.ptr;
+    }
+
+    void release() noexcept {
+        for (auto& slot : slots) {
+            if (slot.done_evt != nullptr) {
+                cudaEventDestroy(slot.done_evt);
+                slot.done_evt = nullptr;
+            }
+            if (slot.ptr != nullptr) {
+                cudaFreeHost(slot.ptr);
+                slot.ptr = nullptr;
+            }
+            slot.cap = 0;
+            slot.in_flight = false;
+        }
+        cursor = 0;
+    }
+
+    ~PinnedPlePriorsStaging() { release(); }
+};
+
+std::mutex& ple_priors_staging_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const Q4Engine*, std::unique_ptr<PinnedPlePriorsStaging>>&
+ple_priors_staging_registry() {
+    static std::unordered_map<const Q4Engine*, std::unique_ptr<PinnedPlePriorsStaging>> reg;
+    return reg;
+}
+
+PinnedPlePriorsStaging& ple_priors_staging_for(const Q4Engine* engine) {
+    std::lock_guard<std::mutex> lock(ple_priors_staging_mutex());
+    auto& entry = ple_priors_staging_registry()[engine];
+    if (!entry) {
+        entry = std::make_unique<PinnedPlePriorsStaging>();
+    }
+    return *entry;
+}
+
+void release_ple_priors_staging(const Q4Engine* engine) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(ple_priors_staging_mutex());
+        ple_priors_staging_registry().erase(engine);
+    } catch (...) {
+    }
+}
+
 // Replicates embed_tokens[token_ids[t]] across all 4 HC streams into [M, 8192] BF16.
 __global__ void embed_tokens_gather_kernel(
     const int64_t* __restrict__ token_ids,
@@ -1823,20 +1996,41 @@ __global__ __launch_bounds__(256, 4) void copy_gdn_ba_strided_kernel(
 
 } // namespace
 
-Q4Engine::Q4Engine(const EngineConfig& cfg)
-    : cfg_(cfg),
-      mem_plan_(plan_engine_memory(cfg_)),
-      model_(cfg_.model_dir, cfg_.index_path),
-      weights_(model_, [&]() {
+Q4Engine::ResidentWeights::ResidentWeights(const EngineConfig& cfg)
+    : model(cfg.model_dir, cfg.index_path),
+      weights(model, [&]() {
           LoadOptions opts{};
-          opts.model_dir = cfg_.model_dir;
+          opts.model_dir = cfg.model_dir;
           opts.num_threads = 12u;
           opts.enable_readahead = true;
-          opts.ple_max_staging_tokens = std::max<size_t>(1u, cfg_.max_batched_tokens);
-          opts.ple_table_on_gpu = cfg_.ple_table_on_gpu;
-          opts.pin_full_ple_table = cfg_.pin_full_ple_table;
+          opts.ple_max_staging_tokens = std::max<size_t>(1u, cfg.max_batched_tokens);
+          opts.ple_table_on_gpu = cfg.ple_table_on_gpu;
+          opts.pin_full_ple_table = cfg.pin_full_ple_table;
           return opts;
-      }()),
+      }()) {
+    if (cfg.mtp_depth > 0) {
+        LoadOptions mopts{};
+        mopts.model_dir = cfg.model_dir;
+        mopts.num_threads = 12u;
+        mopts.enable_readahead = true;
+        mopts.load_experts = true;
+        mtp = std::make_unique<MtpWeights>(model, mopts);
+    }
+}
+
+Q4Engine::Q4Engine(const EngineConfig& cfg)
+    : Q4Engine(cfg, nullptr) {}
+
+Q4Engine::Q4Engine(const EngineConfig& cfg, std::shared_ptr<ResidentWeights> resident)
+    : cfg_(cfg),
+      mem_plan_(plan_engine_memory(cfg_)),
+      resident_(resident ? std::move(resident) : std::make_shared<ResidentWeights>(cfg_)),
+      model_(resident_->model),
+      weights_(resident_->weights),
+      mtp_weights_(resident_->mtp),
+#ifdef Q4_ENGINE_HAS_DFLASH2
+      dflash_model_(resident_->dflash),
+#endif
       arena_(mem_plan_.scratch_arena_bytes),
       sessions_([&]() {
           SessionPoolConfig spc{};
@@ -1854,7 +2048,7 @@ Q4Engine::Q4Engine(const EngineConfig& cfg)
           sc.max_batched_tokens = cfg_.max_batched_tokens;
           sc.max_batch_size = cfg_.max_batch_size;
           sc.max_prefill_chunk = cfg_.max_batched_tokens;
-          sc.mtp_depth = cfg_.mtp_depth;
+          sc.mtp_depth = cfg_.speculation_enabled ? cfg_.mtp_depth : 0u;
           sc.cuda_graph_buckets = effective_cuda_graph_buckets(cfg_);
           return sc;
       }()),
@@ -1874,15 +2068,6 @@ Q4Engine::Q4Engine(const EngineConfig& cfg)
     if (cfg_.mtp_depth > 0 && cfg_.dflash_enabled()) {
         throw std::invalid_argument(
             "Q4Engine: dflash_model_dir and mtp_depth > 0 are mutually exclusive");
-    }
-
-    if (cfg_.mtp_depth > 0) {
-        LoadOptions mopts{};
-        mopts.model_dir = cfg_.model_dir;
-        mopts.num_threads = 12u;
-        mopts.enable_readahead = true;
-        mopts.load_experts = true;
-        mtp_weights_ = std::make_unique<MtpWeights>(model_, mopts);
     }
 
     // Bind primary, auxiliary, and DFlash2 precommit cuBLAS handles with strict FP32 accumulation.
@@ -1988,16 +2173,18 @@ void Q4Engine::cleanup_all_resources() noexcept {
     if (primary_stream_.handle != nullptr) {
         (void)cudaStreamSynchronize(primary_stream_);
     }
+    // An exception can interrupt a launch before its join event or in-flight flag is set.
+    if (aux_stream_.handle != nullptr) {
+        (void)cudaStreamSynchronize(aux_stream_);
+    }
     if (transfer_stream_) {
         (void)cudaStreamSynchronize(transfer_stream_.get());
     }
-    if (dflash_precommit_in_flight_ || dflash_rollback_in_flight_) {
-        if (dflash_precommit_stream_.handle != nullptr) {
-            (void)cudaStreamSynchronize(dflash_precommit_stream_);
-        }
-        dflash_precommit_in_flight_ = false;
-        dflash_rollback_in_flight_ = false;
+    if (dflash_precommit_stream_.handle != nullptr) {
+        (void)cudaStreamSynchronize(dflash_precommit_stream_);
     }
+    dflash_precommit_in_flight_ = false;
+    dflash_rollback_in_flight_ = false;
     free_stage_profile_events();
     destroy_cuda_graphs();
     free_dflash_pools();
@@ -2517,6 +2704,7 @@ void Q4Engine::free_persistent_pools() noexcept {
     rope_table_ = nullptr;
     ple_conv_states_ = nullptr;
     ple_hash_consts_dev_ = nullptr;
+    release_ple_priors_staging(this);
 
     if (gdn_ssm_ptrs_dev_) cudaFree(gdn_ssm_ptrs_dev_);
     if (gdn_conv_ptrs_dev_) cudaFree(gdn_conv_ptrs_dev_);
@@ -3451,6 +3639,9 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
         const char* v = std::getenv("Q4_GDN_PF_FUSED_NORM");
         return (v && v[0]) ? std::atoi(v) : 0;
     }();
+    static const int env_gdn_skip_unused_uw_tmp = []() {
+        return gdn_skip_unused_uw_tmp_enabled() ? 1 : 0;
+    }();
     static const int env_gdn_fuse_qkvzba = []() {
         const char* v = std::getenv("Q4_GDN_FUSE_QKVZBA");
         return (v && v[0]) ? std::atoi(v) : 1;
@@ -3459,14 +3650,18 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
         const char* v = std::getenv("Q4_QSA_FUSE_QKVIDX");
         return (v && v[0]) ? std::atoi(v) : 1;
     }();
+    static const int env_qsa_tight_max_groups = []() {
+        const char* v = std::getenv("Q4_QSA_TIGHT_MAX_GROUPS");
+        return (v && v[0]) ? std::atoi(v) : 1;
+    }();
     static const int env_moe_hc_pdl = []() {
         const char* v = std::getenv("Q4_MOE_HC_PDL");
         return (v && v[0]) ? std::atoi(v) : 1;
     }();
     const bool fuse_gdn_qkvzba = (env_gdn_fuse_qkvzba != 0);
     const bool fuse_qsa_qkvidx = (env_qsa_fuse_qkvidx != 0);
-    const bool pdl_decode = is_decode && (M <= env_pdl_max_m);
-    const bool hc_pdl_pair = is_decode && (M <= env_hc_pdl_pair_max_m);
+    const bool pdl_decode = (is_decode || is_mixed) && (M <= env_pdl_max_m);
+    const bool hc_pdl_pair = (is_decode || is_mixed) && (M <= env_hc_pdl_pair_max_m);
     // Verify the whole draft together while matching the reduction order of a
     // target decode step. The two branches of a tree belong to one request.
     const bool greedy_verify = (cfg_.dflash_enabled() || cfg_.mtp_depth > 0) &&
@@ -3561,8 +3756,10 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
             const size_t c = static_cast<size_t>(in.total_chunks);
             gdn_cp_ws.G = arena_.alloc<float>(c * 32u * 128u * 128u);
             gdn_cp_ws.dH = arena_.alloc<float>(c * 32u * 128u * 128u);
-            gdn_cp_ws.U_tmp = arena_.alloc<float>(c * 32u * 64u * 128u);
-            gdn_cp_ws.W_tmp = arena_.alloc<float>(c * 32u * 64u * 128u);
+            if (env_gdn_skip_unused_uw_tmp == 0) {
+                gdn_cp_ws.U_tmp = arena_.alloc<float>(c * 32u * 64u * 128u);
+                gdn_cp_ws.W_tmp = arena_.alloc<float>(c * 32u * 64u * 128u);
+            }
             gdn_cp_ws.Q_eff = arena_.alloc<float>(static_cast<size_t>(M_p) * 32u * 128u);
             gdn_cp_ws.O_local = arena_.alloc<float>(static_cast<size_t>(M_p) * 32u * 128u);
         }
@@ -3586,17 +3783,17 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
         ? ((in.max_visible_blocks_prefill > 0) ? in.max_visible_blocks_prefill
                                                : std::max(1, in.max_visible_blocks))
         : std::max(1, in.max_visible_blocks);
-    const QsaIndexChunkPlan idx_plan = plan_qsa_index_chunks(
+    const QsaIndexChunkPlan idx_plan = plan_qsa_index_chunks_runtime(
         cfg_.max_batch_size,
         static_cast<size_t>(M),
         static_cast<size_t>(std::max(1, in.max_visible_blocks)));
     const QsaIndexChunkPlan idx_plan_decode = is_mixed
-        ? plan_qsa_index_chunks(cfg_.max_batch_size, static_cast<size_t>(M_d),
-                                static_cast<size_t>(max_vis_decode))
+        ? plan_qsa_index_chunks_runtime(cfg_.max_batch_size, static_cast<size_t>(M_d),
+                                        static_cast<size_t>(max_vis_decode))
         : idx_plan;
     const QsaIndexChunkPlan idx_plan_prefill = is_mixed
-        ? plan_qsa_index_chunks(cfg_.max_batch_size, static_cast<size_t>(M_p),
-                                static_cast<size_t>(max_vis_prefill))
+        ? plan_qsa_index_chunks_runtime(cfg_.max_batch_size, static_cast<size_t>(M_p),
+                                        static_cast<size_t>(max_vis_prefill))
         : idx_plan;
     const size_t idx_logits_elems = is_mixed
         ? std::max(idx_plan_decode.query_chunk_size * idx_plan_decode.logits_stride_elems,
@@ -3701,7 +3898,7 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
             std::swap(hidden, next_hidden);
             std::swap(hc_packed, hc_packed_next);
         } else {
-            const bool hc_down_pdl = is_decode && (M <= 32) && hc_pdl_pair;
+            const bool hc_down_pdl = (is_decode || is_mixed) && (M <= 32) && hc_pdl_pair;
             if (routed != nullptr) {
                 launch_hc_combine_norm_pdl(
                     hidden, routed, shared, shared_gate, inj, hw.norm,
@@ -3831,7 +4028,11 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                     // Zero CPU hashing stall: copy tiny [B, 2] priors and hash+gather all M*16
                     // FP8 PLE rows directly on GPU.
                     int64_t* priors_dev = arena_.alloc<int64_t>(static_cast<size_t>(B) * 2u);
-                    std::vector<int64_t> h_priors(static_cast<size_t>(B) * 2u);
+                    const size_t prior_elems = static_cast<size_t>(B) * 2u;
+                    cudaEvent_t* prior_done_evt = nullptr;
+                    bool* prior_in_flight = nullptr;
+                    int64_t* h_priors = ple_priors_staging_for(this).acquire(
+                        prior_elems, primary_stream_, prior_done_evt, prior_in_flight);
                     for (int b = 0; b < B; ++b) {
                         const q4::PleTable::History pr =
                             !in.ple_priors.empty() ? in.ple_priors[static_cast<size_t>(b)] : in.ple_prior;
@@ -3856,9 +4057,11 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                             *in.ple_next_prior = next_pr;
                         }
                     }
-                    Q4_CHECK(cudaMemcpyAsync(priors_dev, h_priors.data(),
-                                             h_priors.size() * sizeof(int64_t),
+                    Q4_CHECK(cudaMemcpyAsync(priors_dev, h_priors,
+                                             prior_elems * sizeof(int64_t),
                                              cudaMemcpyHostToDevice, primary_stream_));
+                    Q4_CHECK(cudaEventRecord(*prior_done_evt, primary_stream_));
+                    *prior_in_flight = true;
                     prefill_ple_hash_and_gather_kernel<<<M, 64, 0, primary_stream_>>>(
                         in.token_ids, in.seq_ids, in.cu_seqlens_q, priors_dev, M,
                         ple_hash_consts_dev_, weights_.ple_table_gpu(),
@@ -3990,8 +4193,20 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
             df_num_rows = out.dflash_aux_max_rows;
         }
         const bool capture_dflash_active = capture_dflash_here && (df_num_rows > 0);
+        // The fused HC epilogue writes all M rows into aux_capture_out. Allow fused
+        // prefix capture (df_num_rows <= M) only when the destination buffer can hold
+        // all M rows safely (e.g. 64-row fallback buffer during mixed batches).
+        const int fused_aux_cap =
+            (out.out_dflash_aux == dflash_decode_fallback_aux_buf_)
+                ? 64
+                : ((out.out_dflash_aux == dflash_prefill_aux_buf_)
+                       ? static_cast<int>(kEngineDFlash2SlidingWindow)
+                       : ((out.out_dflash_aux == dflash_verify_aux_buf_)
+                              ? static_cast<int>(dflash_max_batch_size() * kEngineDFlash2MaxBlockSize)
+                              : df_num_rows));
         const bool capture_dflash_fused =
-            capture_dflash_active && (M <= env_hc_up_max_m) && (df_row_off == 0) && (df_num_rows == M);
+            capture_dflash_active && (M <= env_hc_up_max_m) && (df_row_off == 0) &&
+            (df_num_rows <= M) && (M <= fused_aux_cap);
         const bool capture_dflash_on_aux =
             capture_dflash_active && !capture_dflash_fused && !fuse_gdn_qkvzba && dual_stream && !lw.is_qsa;
         const bool capture_dflash_inline =
@@ -4526,7 +4741,7 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                 fs.partial_sq = gdn_fused_partial_sq_;
                 fs.done_count = gdn_fused_done_count_;
                 const bool use_gdn_fused_decode =
-                    (env_gdn_fused_decode < 0) ? (B <= 4) : (env_gdn_fused_decode != 0);
+                    (env_gdn_fused_decode < 0) ? (B <= 7) : (env_gdn_fused_decode != 0);
                 if (use_gdn_fused_decode) {
                     const size_t t_gdn_rec = prof_begin(primary_stream_);
                     launch_gdn_decode_fused_conv_ssm_norm(
@@ -4607,12 +4822,26 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                         kEngineGdnScale, kEngineNormEps, true, /*pdl_wait=*/true);
 #endif
                 } else {
-                    launch_gdn_decode_fused_conv_ssm_norm(
-                        gdn_qkvz, layer_gdn_ba_in, lw.gdn.conv1d, lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.norm,
-                        conv_desc, ssm_desc, in.state_indices, gdn_ssm_indices, fs, gdn_core_gated,
-                        B_d, gdn_dec_stream,
-                        gdn_qkvz_stride, gdn_ba_stride,
-                        kEngineGdnScale, kEngineNormEps, true, /*pdl_wait=*/false);
+                    const bool use_gdn_fused_decode =
+                        (env_gdn_fused_decode < 0) ? (B_d <= 7) : (env_gdn_fused_decode != 0);
+                    if (use_gdn_fused_decode) {
+                        launch_gdn_decode_fused_conv_ssm_norm(
+                            gdn_qkvz, layer_gdn_ba_in, lw.gdn.conv1d, lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.norm,
+                            conv_desc, ssm_desc, in.state_indices, gdn_ssm_indices, fs, gdn_core_gated,
+                            B_d, gdn_dec_stream,
+                            gdn_qkvz_stride, gdn_ba_stride,
+                            kEngineGdnScale, kEngineNormEps, true,
+                            /*pdl_wait=*/(!dual_stream && gdn_in_proj_triggers_pdl));
+                    } else {
+                        launch_gdn_conv1d_decode(
+                            gdn_qkvz, lw.gdn.conv1d, conv_desc, in.state_indices,
+                            gdn_conv_qkv, B_d, gdn_dec_stream, gdn_qkvz_stride);
+                        gdn_bridge_recurrent_decode_fused_norm_pdl(
+                            gdn_conv_qkv, gdn_qkvz + kGdnQkvRows, layer_gdn_ba_in, gw,
+                            ssm_desc, gdn_ssm_indices, fs, gdn_core_gated, B_d, gdn_dec_stream,
+                            gdn_qkvz_stride, gdn_ba_stride,
+                            kEngineGdnScale, kEngineNormEps, true, /*pdl_wait=*/true);
+                    }
                 }
                 if (dual_stream) {
                     gdn_join_evt_.record(aux_stream_);
@@ -4624,7 +4853,7 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                     gdn_pf_ws, primary_stream_,
                     gdn_qkvz_stride, gdn_ba_stride);
                 if (in.chunk_offsets != nullptr && in.total_chunks > 0 &&
-                    gdn_cp_ws.W_tmp != nullptr && env_gdn_pf_fused_norm != 0) {
+                    env_gdn_pf_fused_norm != 0) {
                     launch_gdn_chunked_prefill_cp_fused_norm(
                         gdn_pf_ws.q, gdn_pf_ws.k, gdn_pf_ws.v, gdn_pf_ws.g, gdn_pf_ws.beta,
                         gdn_qkvz_pf + kGdnQkvRows, lw.gdn.norm,
@@ -4665,7 +4894,7 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                 prof_end(StageProfileId::GdnConv, t_gdn_conv, primary_stream_);
                 const size_t t_gdn_rec = prof_begin(primary_stream_);
                 if (in.chunk_offsets != nullptr && in.total_chunks > 0 &&
-                    gdn_cp_ws.W_tmp != nullptr && env_gdn_pf_fused_norm != 0) {
+                    env_gdn_pf_fused_norm != 0) {
                     launch_gdn_chunked_prefill_cp_fused_norm(
                         gdn_pf_ws.q, gdn_pf_ws.k, gdn_pf_ws.v, gdn_pf_ws.g, gdn_pf_ws.beta,
                         gdn_qkvz + kGdnQkvRows, lw.gdn.norm,
@@ -4938,8 +5167,12 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
                 pp.max_context = static_cast<int>(kMaxLength);
                 pp.max_groups_per_seq = is_decode
                     ? 1
-                    : (is_mixed ? std::max(1, (in.max_prefill_seq_len + 3) / 4)
-                                : std::max(1, (M + 3) / 4));
+                    : (is_mixed
+                           ? std::max(1, (in.max_prefill_seq_len + 3) / 4)
+                           : (env_qsa_tight_max_groups != 0
+                                  ? qsa_compute_prefill_max_groups_per_seq(
+                                        M, B, in.max_prefill_seq_len, in.host_cu_seqlens_q)
+                                  : std::max(1, (M + 3) / 4)));
                 pp.eps = kEngineNormEps;
                 pp.is_2d_mrope = in.is_2d_mrope;
                 pp.qkv_stride = qsa_qkv_stride;
@@ -5206,7 +5439,9 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
     const FinalHcWeights& fhc = weights_.final_hc();
     const size_t t_fhc = prof_begin(primary_stream_);
     const bool final_hc_chain_silu = hc_pdl_pair && (out.out_multi_hidden == nullptr);
-    const bool fhc_down_pdl = is_decode && (M <= 32) && final_hc_chain_silu;
+    const bool fhc_down_pdl = (is_decode || is_mixed) && (M <= 32) && final_hc_chain_silu;
+    const bool fhc_silu_pdl_wait =
+        (M <= kHcCombineNormDownFusedMaxM) ? final_hc_chain_silu : fhc_down_pdl;
     if (M <= kHcCombineNormDownFusedMaxM) {
         launch_hc_combine_norm_down_fused_pdl(
             hidden, pending_routed, pending_shared, pending_shared_gate, pending_inj,
@@ -5256,7 +5491,7 @@ void Q4Engine::run_forward_impl(const EngineForwardInputs& in,
             static_cast<int>(kHidden), static_cast<int>(kHidden),
             static_cast<int>(kHcStreams), static_cast<int>(kHcRank),
             primary_stream_,
-            /*pdl_wait=*/final_hc_chain_silu, /*pdl_trigger=*/false);
+            /*pdl_wait=*/fhc_silu_pdl_wait, /*pdl_trigger=*/false);
     } else {
         launch_hc_silu(hc_low_act, hc_low_act, M,
                        static_cast<int>(kHcRank), static_cast<int>(kHcRank),

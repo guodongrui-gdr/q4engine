@@ -449,6 +449,38 @@ inline bool should_use_mixed_batch(const MixedBatchPolicyInput& in) noexcept {
     return true;
 }
 
+// Eligibility inputs for folding 1-token prefix-hit prefill lanes into the
+// regular batched autoregressive decode CUDA Graph alongside active decode lanes.
+struct MixedFoldN1PolicyInput {
+    bool enabled = true;
+    bool enable_cuda_graphs = true;
+    bool mtp_enabled = false;
+    bool cache_packed_hidden_needed = false;
+    bool unify_mixed_temp = true;
+    bool any_greedy = false;
+    bool any_stochastic = false;
+    size_t num_decode_seqs = 0;
+    size_t num_prefill_seqs = 0;
+    bool all_prefill_are_warm_n1 = false;
+    size_t graph_bucket = 0;
+};
+
+inline bool can_fold_mixed_n1_to_decode_graph(const MixedFoldN1PolicyInput& in) noexcept {
+    if (!in.enabled || !in.enable_cuda_graphs || in.mtp_enabled ||
+        in.cache_packed_hidden_needed) {
+        return false;
+    }
+    if (in.num_decode_seqs == 0u || in.num_prefill_seqs == 0u ||
+        !in.all_prefill_are_warm_n1) {
+        return false;
+    }
+    if (in.any_greedy && in.any_stochastic && !in.unify_mixed_temp) {
+        return false;
+    }
+    const size_t total_b = in.num_decode_seqs + in.num_prefill_seqs;
+    return in.graph_bucket >= total_b;
+}
+
 // ============================================================================
 // 混合批处理 + 多步投机验证的策略与打包（纯 CPU）
 // ============================================================================
@@ -1589,12 +1621,38 @@ inline bool should_warm_dflash_fallback_decode(bool dflash_hw_enabled,
     return total_decode_batch_size <= 8u || any_commit_to_cache || any_rem_is_one;
 }
 
+enum class DFlashStochBatchGateMode : uint8_t {
+    Legacy = 0,
+    IncludeB3 = 1,
+};
+
+inline DFlashStochBatchGateMode parse_dflash_stoch_gate_mode(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') {
+        return DFlashStochBatchGateMode::IncludeB3;
+    }
+    const std::string_view sv(v);
+    if (sv == "legacy" || sv == "0") {
+        return DFlashStochBatchGateMode::Legacy;
+    }
+    // Retired cost-aware aliases ("cost", "cost_aware", "2") and unknown strings
+    // fall back to IncludeB3 (the default).
+    return DFlashStochBatchGateMode::IncludeB3;
+}
+
+inline const char* dflash_stoch_gate_mode_name(DFlashStochBatchGateMode mode) noexcept {
+    switch (mode) {
+        case DFlashStochBatchGateMode::Legacy: return "legacy";
+        case DFlashStochBatchGateMode::IncludeB3: return "b3";
+    }
+    return "b3";
+}
+
 struct DFlashAdaptiveConfig {
     float alpha = 0.35f;               // EWMA smoothing factor for accepted drafts per step
     float initial_ewma = 3.0f;         // optimistic initial EWMA (AL = 4.0)
     int warmup_steps = 2;              // verify steps before stepping down / bypassing
     float down_to_4_thresh = 1.50f;    // EWMA accepted < 1.50 (AL < 2.50) -> 8 -> 4
-    float bypass_ewma_thresh = 0.45f;  // B=1 cost-aware: EWMA < 0.45 (AL < 1.45) ...
+    float bypass_ewma_thresh = 0.45f;  // B=1 threshold: EWMA < 0.45 (AL < 1.45) ...
     float bypass_exp_acc_thresh = 1.15f; // ... AND calibrated expected_accept < 1.15 -> bypass
     float up_to_8_thresh = 2.15f;      // EWMA accepted >= 2.15 while at blk=4 -> 4 -> 8
     float up_to_8_exp_acc_thresh = 2.10f; // calibrated expected_accept >= 2.10 while at blk=4 -> 4 -> 8
@@ -1608,7 +1666,36 @@ struct DFlashAdaptiveConfig {
     float cal_alpha = 0.30f;           // EMA update factor for ratio = actual / predicted
     float cal_min_ratio = 0.15f;       // lower clamp (prevents overconfident prose vetoing bypass)
     float cal_max_ratio = 1.50f;       // upper clamp (prevents runaway inflation)
+
+    // Stochastic batch-level fallback gate controls (Q4_DFLASH_STOCH_GATE_MODE / MIN_B).
+    DFlashStochBatchGateMode stoch_gate_mode = DFlashStochBatchGateMode::IncludeB3;
+    size_t stoch_gate_min_batch = 3;    // 3 in IncludeB3 (default); 4 in Legacy; override [2, 8]
+    bool stoch_gate_min_batch_explicit = false;
 };
+
+inline DFlashAdaptiveConfig parse_dflash_adaptive_config(
+    const char* probe_interval_env,
+    const char* gate_mode_env,
+    const char* gate_min_b_env) noexcept {
+    DFlashAdaptiveConfig cfg{};
+    if (probe_interval_env != nullptr && probe_interval_env[0] != '\0') {
+        const int parsed = std::atoi(probe_interval_env);
+        if (parsed >= 1 && parsed <= 1024) {
+            cfg.probe_interval = parsed;
+        }
+    }
+    cfg.stoch_gate_mode = parse_dflash_stoch_gate_mode(gate_mode_env);
+    cfg.stoch_gate_min_batch =
+        (cfg.stoch_gate_mode == DFlashStochBatchGateMode::Legacy) ? 4u : 3u;
+    if (gate_min_b_env != nullptr && gate_min_b_env[0] != '\0') {
+        const int parsed = std::atoi(gate_min_b_env);
+        if (parsed >= 2 && parsed <= 8) {
+            cfg.stoch_gate_min_batch = static_cast<size_t>(parsed);
+            cfg.stoch_gate_min_batch_explicit = true;
+        }
+    }
+    return cfg;
+}
 
 struct RaggedBatchPlan {
     bool all_bypass = false;       // 所有请求都在跳过草稿状态 -> 走普通逐词生成固化执行图。
@@ -1976,6 +2063,37 @@ public:
         return plan;
     }
 
+    // Effective minimum batch width for stochastic batch-level fallback gating.
+    static size_t effective_stoch_gate_min_batch(const DFlashAdaptiveConfig& cfg) noexcept {
+        if (!cfg.stoch_gate_min_batch_explicit) {
+            if (cfg.stoch_gate_mode == DFlashStochBatchGateMode::Legacy &&
+                cfg.stoch_gate_min_batch == 3u) {
+                return 4u;
+            }
+            if (cfg.stoch_gate_mode != DFlashStochBatchGateMode::Legacy &&
+                cfg.stoch_gate_min_batch == 4u) {
+                return 3u;
+            }
+        }
+        return std::clamp<size_t>(cfg.stoch_gate_min_batch, 2u, 8u);
+    }
+
+    // Pure-CPU stochastic batch-level fallback gate predicate used by worker_plan_ragged_dflash.
+    static bool should_trigger_stoch_batch_fallback(
+        int cfg_blk,
+        std::span<const DFlashAdaptiveController* const> lanes,
+        bool gate_stoch_batch,
+        bool stochastic,
+        const DFlashAdaptiveConfig& cfg = {}) noexcept {
+        if (!gate_stoch_batch || !stochastic || cfg_blk < 2 || lanes.empty()) {
+            return false;
+        }
+        if (lanes.size() < effective_stoch_gate_min_batch(cfg)) {
+            return false;
+        }
+        return select_batch_block_size(cfg_blk, lanes, cfg) == 0;
+    }
+
 private:
     DFlashAdaptiveConfig cfg_{};
     int cfg_blk_ = 0;
@@ -2118,6 +2236,8 @@ public:
     GenerationSummary generate(const GenerationRequest& req,
                                const TokenCallback& on_token = {}) override;
     void reset_session_cache() override;
+    std::optional<BudgetSnapshot> resident_budget(const BackendConfig& next) const override;
+    void reconfigure(const BackendConfig& next) override;
 
     // Optional tokenizer-free pre-tokenized tool markers & specs hook for ToolTemplateDrafter.
     // Disabled by default until configured (SuffixDraftIndex & AdaptiveDepthControllerV2 work
@@ -2135,6 +2255,9 @@ public:
     StageProfileReport stage_profile_report() const;
     std::optional<GenericStageProfileReport> generic_stage_profile_report() const override;
     uint64_t extra_graph_bucket_hits(size_t bucket) const;
+    uint64_t dflash_batch_fallbacks_total() const noexcept {
+        return dflash_batch_fallbacks_total_.load(std::memory_order_relaxed);
+    }
 
 private:
     struct DeviceStepBuffers {
@@ -2243,7 +2366,13 @@ private:
     static bool worker_is_cancelled(const std::shared_ptr<RequestState>& rs);
     static bool worker_is_stop_token(const std::shared_ptr<RequestState>& rs,
                                      int32_t tok_id) noexcept;
-    void worker_loop();
+    EngineConfig prepare_reconfiguration(const BackendConfig& next) const;
+    void start_runtime(std::shared_ptr<Q4Engine::ResidentWeights> resident);
+    void release_runtime();
+    void clear_runtime_metadata();
+    void stop_worker();
+    void start_worker(bool prewarm);
+    void worker_loop(WorkerContext& ctx, bool prewarm);
     void worker_propagate_write_plan_dflash_meta(const WritePlan& plan);
     void worker_sync_drafter_tool_config(RequestState& rs);
     void worker_ensure_spec_drafter(WorkerContext& ctx,
@@ -2447,6 +2576,7 @@ private:
 
     BackendMetrics metrics_{};
     std::unordered_map<size_t, uint64_t> extra_graph_bucket_hits_;
+    std::atomic<uint64_t> dflash_batch_fallbacks_total_{0};
     uint64_t next_req_id_ = 1;
     SessionId last_session_id_ = kInvalidSession;
 

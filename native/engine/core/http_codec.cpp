@@ -1573,7 +1573,8 @@ bool parse_chat_json(std::string_view body,
 
 std::string build_model_object_json(const std::string& model_id,
                                     const std::string& model_root,
-                                    int64_t created) {
+                                    int64_t created,
+                                    size_t max_model_len) {
     std::string out;
     out.reserve(160 + model_id.size() + model_root.size());
     out.append("{\"id\":\"");
@@ -1582,7 +1583,9 @@ std::string build_model_object_json(const std::string& model_id,
     append_i64(out, created);
     out.append(",\"owned_by\":\"q4engine\",\"root\":\"");
     json_escape_into(out, model_root);
-    out.append("\",\"parent\":null,\"max_model_len\":1048576}");
+    out.append("\",\"parent\":null,\"max_model_len\":");
+    append_u64(out, max_model_len);
+    out.push_back('}');
     return out;
 }
 
@@ -2037,16 +2040,32 @@ std::string format_log_json(const LogRecord& rec, std::string_view ts) {
     append_json_kv_str(out, first, "level", rec.level.empty() ? "info" : rec.level);
     append_json_kv_str(out, first, "event", rec.event.empty() ? "request" : rec.event);
     if (!rec.req_id.empty()) append_json_kv_str(out, first, "req_id", rec.req_id);
+    if (!rec.peer.ip.empty()) {
+        append_json_kv_str(out, first, "client_ip", rec.peer.ip);
+        append_json_kv_u64(out, first, "client_port", rec.peer.port);
+    }
+    if (!rec.user_agent.empty()) append_json_kv_str(out, first, "user_agent", rec.user_agent);
     if (!rec.method.empty()) append_json_kv_str(out, first, "method", rec.method);
     if (!rec.path.empty()) append_json_kv_str(out, first, "path", rec.path);
     if (rec.status.has_value()) append_json_kv_i64(out, first, "status", *rec.status);
     if (rec.latency_ms.has_value()) append_json_kv_ms(out, first, "latency_ms", *rec.latency_ms);
+    if (rec.queue_wait_ms) append_json_kv_ms(out, first, "queue_wait_ms", *rec.queue_wait_ms);
+    if (rec.tokenize_ms) append_json_kv_ms(out, first, "tokenize_ms", *rec.tokenize_ms);
+    if (rec.first_step_ms) append_json_kv_ms(out, first, "first_step_ms", *rec.first_step_ms);
+    if (rec.first_token_callback_ms) {
+        append_json_kv_ms(out, first, "first_token_callback_ms", *rec.first_token_callback_ms);
+    }
+    if (rec.ttft_ms) append_json_kv_ms(out, first, "ttft_ms", *rec.ttft_ms);
+    if (rec.decode_tok_s) append_json_kv_ms(out, first, "decode_tok_s", *rec.decode_tok_s);
     if (rec.prompt_tokens.has_value()) append_json_kv_u64(out, first, "prompt_tokens", *rec.prompt_tokens);
     if (rec.completion_tokens.has_value()) {
         append_json_kv_u64(out, first, "completion_tokens", *rec.completion_tokens);
     }
     if (rec.prefix_matched.has_value()) {
         append_json_kv_u64(out, first, "prefix_matched", *rec.prefix_matched);
+    }
+    if (rec.prefill_recompute_tokens.has_value()) {
+        append_json_kv_u64(out, first, "prefill_recompute_tokens", *rec.prefill_recompute_tokens);
     }
     if (!rec.finish_reason.empty()) {
         append_json_kv_str(out, first, "finish_reason", rec.finish_reason);

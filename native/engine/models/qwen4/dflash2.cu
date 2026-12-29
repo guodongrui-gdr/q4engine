@@ -4463,7 +4463,6 @@ DFlash2Model::DFlash2Model(const std::string& model_dir,
     const auto header = q4::read_safetensors_header(st_path);
     validation_ = validate_dflash2_safetensors_header(header);
     layout_ = plan_dflash2_weight_pool(kArenaAlignment);
-    budget_ = calculate_dflash2_budget(max_kv_slots_, max_batch_size_, /*enable_w8_lm_head=*/false);
 
     ScopedPosixFd fd(::open(st_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (fd.get() < 0) {
@@ -4475,14 +4474,7 @@ DFlash2Model::DFlash2Model(const std::string& model_dir,
 
     auto cleanup_on_throw = [&]() noexcept {
         if (host_stage != nullptr) cudaFreeHost(host_stage);
-        if (precommit_pool_ != nullptr) {
-            cudaFree(precommit_pool_);
-            precommit_pool_ = nullptr;
-            precomputed_kv_staging_ = nullptr;
-            precommit_ctx_hidden_ = nullptr;
-            precommit_kv_proj_out_ = nullptr;
-            precommit_gemm_ws_ = nullptr;
-        }
+        release_runtime();
         if (draft_layers_w8_pool_ != nullptr) {
             cudaFree(draft_layers_w8_pool_);
             draft_layers_w8_pool_ = nullptr;
@@ -4507,48 +4499,11 @@ DFlash2Model::DFlash2Model(const std::string& model_dir,
             cudaFree(weights_pool_);
             weights_pool_ = nullptr;
         }
-        if (k_cache_ != nullptr) {
-            cudaFree(k_cache_);
-            k_cache_ = nullptr;
-        }
-        if (v_cache_ != nullptr) {
-            cudaFree(v_cache_);
-            v_cache_ = nullptr;
-        }
-        arena_.reset();
     };
 
     try {
         Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&weights_pool_), layout_.total_bf16_bytes));
-        const size_t kv_half_bytes =
-            round_up(max_kv_slots_ * kDFlash2KvHalfSlotElems * sizeof(q4::BF16), kArenaAlignment);
-        Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&k_cache_), kv_half_bytes));
-        Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&v_cache_), kv_half_bytes));
-        Q4_CHECK(cudaMemsetAsync(k_cache_, 0, kv_half_bytes, stream));
-        Q4_CHECK(cudaMemsetAsync(v_cache_, 0, kv_half_bytes, stream));
-
-        const size_t arena_bytes =
-            calculate_dflash2_arena_bytes(max_batch_size_, std::max(188, q4_get_device_sm_count()));
-        arena_ = std::make_unique<Arena>(arena_bytes, kArenaAlignment);
-
-        // 分配专用的常驻第 36 层后预提交显存池（与临时显存池完全隔离，零冲突）。
-        max_precommit_tokens_ = max_batch_size_ * kDFlash2BlockSize;
-        precommit_gemm_ws_bytes_ = kDFlash2PrecommitGemmWsBytes;
-        const size_t precommit_bytes = calculate_dflash2_precommit_bytes(max_batch_size_);
-        Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&precommit_pool_), precommit_bytes));
-        Q4_CHECK(cudaMemsetAsync(precommit_pool_, 0, precommit_bytes, stream));
-        ArenaPlanner pc_plan(precommit_bytes, kArenaAlignment);
-        const size_t off_staging =
-            pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2PrecommitKvPerTokenElems));
-        const size_t off_ctx_h =
-            pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2HiddenSize));
-        const size_t off_kv_proj =
-            pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2KvFusedRows));
-        const size_t off_gemm_ws = pc_plan.allocate(precommit_gemm_ws_bytes_);
-        precomputed_kv_staging_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_staging);
-        precommit_ctx_hidden_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_ctx_h);
-        precommit_kv_proj_out_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_kv_proj);
-        precommit_gemm_ws_ = static_cast<void*>(precommit_pool_ + off_gemm_ws);
+        allocate_runtime(max_kv_slots_, max_batch_size_, stream);
 
         auto ptr_at = [&](size_t off) noexcept -> q4::BF16* {
             return reinterpret_cast<q4::BF16*>(weights_pool_ + off);
@@ -4644,16 +4599,72 @@ DFlash2Model::DFlash2Model(const std::string& model_dir,
     }
 }
 
-DFlash2Model::~DFlash2Model() {
+void DFlash2Model::release_runtime() noexcept {
+    if (precommit_pool_ != nullptr) {
+        cudaFree(precommit_pool_);
+        precommit_pool_ = nullptr;
+        precomputed_kv_staging_ = nullptr;
+        precommit_ctx_hidden_ = nullptr;
+        precommit_kv_proj_out_ = nullptr;
+        precommit_gemm_ws_ = nullptr;
+    }
+    if (k_cache_ != nullptr) {
+        cudaFree(k_cache_);
+        k_cache_ = nullptr;
+    }
+    if (v_cache_ != nullptr) {
+        cudaFree(v_cache_);
+        v_cache_ = nullptr;
+    }
     arena_.reset();
-    if (precommit_pool_ != nullptr) cudaFree(precommit_pool_);
+}
+
+void DFlash2Model::allocate_runtime(size_t max_kv_slots, size_t max_batch_size, cudaStream_t stream) {
+    max_kv_slots_ = std::max<size_t>(1u, max_kv_slots);
+    max_batch_size_ = std::max<size_t>(1u, max_batch_size);
+    auto next = calculate_dflash2_budget(max_kv_slots_, max_batch_size_, false);
+    next.draft_lm_head_w8_bytes = budget_.draft_lm_head_w8_bytes;
+    next.draft_lm_head_w4_bytes = budget_.draft_lm_head_w4_bytes;
+    next.draft_layers_w8_bytes = budget_.draft_layers_w8_bytes;
+    budget_ = next;
+    const size_t kv_half_bytes =
+        round_up(max_kv_slots_ * kDFlash2KvHalfSlotElems * sizeof(q4::BF16), kArenaAlignment);
+    Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&k_cache_), kv_half_bytes));
+    Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&v_cache_), kv_half_bytes));
+    Q4_CHECK(cudaMemsetAsync(k_cache_, 0, kv_half_bytes, stream));
+    Q4_CHECK(cudaMemsetAsync(v_cache_, 0, kv_half_bytes, stream));
+
+    const size_t arena_bytes =
+        calculate_dflash2_arena_bytes(max_batch_size_, std::max(188, q4_get_device_sm_count()));
+    arena_ = std::make_unique<Arena>(arena_bytes, kArenaAlignment);
+
+    // 分配专用的常驻第 36 层后预提交显存池（与临时显存池完全隔离，零冲突）。
+    max_precommit_tokens_ = max_batch_size_ * kDFlash2BlockSize;
+    precommit_gemm_ws_bytes_ = kDFlash2PrecommitGemmWsBytes;
+    const size_t precommit_bytes = calculate_dflash2_precommit_bytes(max_batch_size_);
+    Q4_CHECK(cudaMalloc(reinterpret_cast<void**>(&precommit_pool_), precommit_bytes));
+    Q4_CHECK(cudaMemsetAsync(precommit_pool_, 0, precommit_bytes, stream));
+    ArenaPlanner pc_plan(precommit_bytes, kArenaAlignment);
+    const size_t off_staging =
+        pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2PrecommitKvPerTokenElems));
+    const size_t off_ctx_h =
+        pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2HiddenSize));
+    const size_t off_kv_proj =
+        pc_plan.allocate(dflash2_bf16_bytes(max_precommit_tokens_ * kDFlash2KvFusedRows));
+    const size_t off_gemm_ws = pc_plan.allocate(precommit_gemm_ws_bytes_);
+    precomputed_kv_staging_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_staging);
+    precommit_ctx_hidden_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_ctx_h);
+    precommit_kv_proj_out_ = reinterpret_cast<q4::BF16*>(precommit_pool_ + off_kv_proj);
+    precommit_gemm_ws_ = static_cast<void*>(precommit_pool_ + off_gemm_ws);
+}
+
+DFlash2Model::~DFlash2Model() {
+    release_runtime();
     if (draft_layers_w8_pool_ != nullptr) cudaFree(draft_layers_w8_pool_);
     if (draft_lm_head_w4_scales_ != nullptr) cudaFree(draft_lm_head_w4_scales_);
     if (draft_lm_head_w4_ != nullptr) cudaFree(draft_lm_head_w4_);
     if (draft_lm_head_w8_scales_ != nullptr) cudaFree(draft_lm_head_w8_scales_);
     if (draft_lm_head_w8_ != nullptr) cudaFree(draft_lm_head_w8_);
-    if (v_cache_ != nullptr) cudaFree(v_cache_);
-    if (k_cache_ != nullptr) cudaFree(k_cache_);
     if (weights_pool_ != nullptr) cudaFree(weights_pool_);
 }
 

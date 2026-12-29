@@ -2124,6 +2124,91 @@ void test_strided_qkv_idx_prepare_cpu() {
     run_fused_vs_dense("strided_cpu_2D_B4_S8", 4, 8, {2, 2108, 2110, 2111}, {3, 1, 0, 2}, {1, 0, 1, 1}, 6, 7, true, 7);
 }
 
+void test_prefill_max_groups_per_seq() {
+    // 1. 32 streams x 128 tokens: tight bound is 32 vs legacy (4096 + 3) / 4 = 1024.
+    {
+        std::vector<int32_t> cu(33, 0);
+        for (int i = 0; i < 32; ++i) cu[static_cast<size_t>(i + 1)] = (i + 1) * 128;
+        const int g = qsa_compute_prefill_max_groups_per_seq(4096, 32, 0, cu);
+        expect(g == 32, "32x128 tight max_groups_per_seq == 32 (legacy 1024)");
+        expect(g < (4096 + 3) / 4, "32x128 tight bound strictly smaller than legacy 1024");
+    }
+
+    // 2. Ragged sequence lengths: driven by max per-sequence append length.
+    {
+        const std::vector<int32_t> lens = {1, 5, 13, 128, 3, 257, 4};
+        std::vector<int32_t> cu(lens.size() + 1, 0);
+        for (size_t i = 0; i < lens.size(); ++i) cu[i + 1] = cu[i] + lens[i];
+        const int total = cu.back();
+        const int g = qsa_compute_prefill_max_groups_per_seq(
+            total, static_cast<int>(lens.size()), 0, cu);
+        expect(g == (257 + 3) / 4, "ragged max_groups_per_seq == (257+3)/4 == 65");
+    }
+
+    // 3. Valid hint fallback when host_cu_seqlens_q is empty or malformed.
+    {
+        const std::vector<int32_t> empty_cu{};
+        expect(qsa_compute_prefill_max_groups_per_seq(4096, 32, 128, empty_cu) == 32,
+               "empty cu_seqlens_q uses valid max_prefill_seq_len_hint");
+
+        const std::vector<int32_t> short_cu = {0, 128};
+        expect(qsa_compute_prefill_max_groups_per_seq(4096, 32, 129, short_cu) == 33,
+               "truncated cu_seqlens_q falls back to valid hint");
+
+        const std::vector<int32_t> bad_start = {1, 64, 128};
+        expect(qsa_compute_prefill_max_groups_per_seq(128, 2, 64, bad_start) == 16,
+               "non-zero cu[0] falls back to valid hint");
+
+        const std::vector<int32_t> bad_end = {0, 64, 127};
+        expect(qsa_compute_prefill_max_groups_per_seq(128, 2, 64, bad_end) == 16,
+               "cu[num_seqs] != total_tokens falls back to valid hint");
+
+        const std::vector<int32_t> non_mono = {0, 80, 40, 128};
+        expect(qsa_compute_prefill_max_groups_per_seq(128, 3, 64, non_mono) == 16,
+               "non-monotonic cu_seqlens_q falls back to valid hint");
+    }
+
+    // 4. Safe fallback to (total_tokens + 3) / 4 when both cu_seqlens_q and hint are invalid.
+    {
+        const std::vector<int32_t> empty_cu{};
+        const std::vector<int32_t> non_mono = {0, 100, 50, 200};
+        expect(qsa_compute_prefill_max_groups_per_seq(4096, 32, 0, empty_cu) == 1024,
+               "missing metadata falls back to (M+3)/4");
+        expect(qsa_compute_prefill_max_groups_per_seq(4096, 32, -5, empty_cu) == 1024,
+               "negative hint falls back to (M+3)/4");
+        expect(qsa_compute_prefill_max_groups_per_seq(4096, 32, 5000, empty_cu) == 1024,
+               "oversized hint (> total_tokens) falls back to (M+3)/4");
+        expect(qsa_compute_prefill_max_groups_per_seq(200, 3, 0, non_mono) == 50,
+               "non-monotonic cu with no hint falls back to (M+3)/4");
+        expect(qsa_compute_prefill_max_groups_per_seq(0, 0, 0, empty_cu) == 1,
+               "zero total_tokens returns 1");
+        expect(qsa_compute_prefill_max_groups_per_seq(-16, 2, 4, empty_cu) == 1,
+               "negative total_tokens returns 1");
+    }
+
+    // 5. Exhaustive boundary proof: for all past_len % 4 in {0, 1, 2, 3} and q in [1..32],
+    //    newly completed 4-token groups floor((past_len + q) / 4) - floor(past_len / 4)
+    //    never exceeds qsa_compute_prefill_max_groups_per_seq, and matches tightly at past_len % 4 == 3.
+    for (int base_page : {0, 4, 2048, 2108}) {
+        for (int rem = 0; rem < 4; ++rem) {
+            const int past_len = base_page + rem;
+            for (int q = 1; q <= 32; ++q) {
+                const auto [first_g, end_g] = qsa_completed_groups(past_len, past_len + q - 1);
+                const int completed = end_g - first_g;
+                const std::array<int32_t, 3> cu = {0, q, q + 1};
+                const int bound = qsa_compute_prefill_max_groups_per_seq(q + 1, 2, 0, cu);
+                expect(completed <= bound,
+                       "completed groups <= tight bound (past=" + std::to_string(past_len) +
+                       ", q=" + std::to_string(q) + ")");
+                if (rem == 3) {
+                    expect(completed == (q + 3) / 4,
+                           "tight bound achieved at past_len % 4 == 3 (q=" + std::to_string(q) + ")");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2142,6 +2227,7 @@ int main() {
         test_r2_383k_geometry_and_sk2_reduce_parity();
         test_r3_verify_multistep_closed_form_and_topk_pingpong_cpu();
         test_strided_qkv_idx_prepare_cpu();
+        test_prefill_max_groups_per_seq();
     } catch (const std::exception& e) {
         std::cerr << "[EXCEPTION] " << e.what() << "\n";
         return 2;

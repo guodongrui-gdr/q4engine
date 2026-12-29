@@ -783,6 +783,7 @@ bool SessionPool::evict_one_idle_session_for_pages_locked() {
     stats_.idle_page_evictions += reclaimed.pages_freed;
     stats_.idle_state_evictions += reclaimed.states_freed;
     ++stats_.lru_session_evictions;
+    ++stats_.lru_session_page_evictions;
     return true;
 }
 
@@ -826,6 +827,7 @@ bool SessionPool::evict_one_idle_session_for_states_locked() {
     stats_.idle_page_evictions += reclaimed.pages_freed;
     stats_.idle_state_evictions += reclaimed.states_freed;
     ++stats_.lru_session_evictions;
+    ++stats_.lru_session_state_evictions;
     return true;
 }
 

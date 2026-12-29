@@ -468,6 +468,34 @@ void test_scheduler_continuous_batching_and_chunked_prefill() {
     CHECK(sched.stats().total_preempted == 1);
 }
 
+void test_scheduler_separate_prefill_and_decode() {
+    SchedulerConfig cfg;
+    cfg.allow_mixed_steps = false;
+    cfg.max_batched_tokens = 8;
+    cfg.max_prefill_chunk = 8;
+    cfg.prefill_starvation_steps = 1;
+    Scheduler sched(cfg);
+    CHECK(sched.enqueue(1, 1, make_tokens(2, 1), 16, 2) == ScheduleStatus::Ok);
+    CHECK(sched.enqueue(2, 2, make_tokens(16, 2), 4) == ScheduleStatus::Ok);
+
+    // Decode has spare capacity, but the prompt must wait for a separate step.
+    size_t prompt_steps = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        const auto step = sched.schedule_step();
+        CHECK(step.has_decode != step.has_prefill);
+        CHECK(step.has_prefill == (i % 2 == 1));
+        if (step.has_prefill) {
+            ++prompt_steps;
+            CHECK(step.prefill_tokens == cfg.max_batched_tokens);
+        }
+        if (i == 4) CHECK(step.decode_batch_size == 2);
+        for (const auto& item : step.items) {
+            CHECK(sched.on_step_complete(item.request_id, item.num_tokens, item.is_prefill ? 0 : 1));
+        }
+    }
+    CHECK(prompt_steps == 2);
+}
+
 void test_scheduler_starvation_guard() {
     SchedulerConfig cfg;
     cfg.max_batched_tokens = 4; // tight budget: 1 MTP3 decode consumes all 4 tokens!
@@ -6305,6 +6333,7 @@ int main(int argc, char** argv) {
     runner.run("test_lru_eviction", test_lru_eviction);
     runner.run("test_scheduler_continuous_batching_and_chunked_prefill",
                test_scheduler_continuous_batching_and_chunked_prefill);
+    runner.run("test_scheduler_separate_prefill_and_decode", test_scheduler_separate_prefill_and_decode);
     runner.run("test_scheduler_starvation_guard", test_scheduler_starvation_guard);
     runner.run("test_mtp3_state_machine", test_mtp3_state_machine);
     runner.run("test_http_parsing_and_sse_framing", test_http_parsing_and_sse_framing);

@@ -6,14 +6,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 
 #if defined(__linux__)
@@ -33,6 +36,25 @@
 #endif
 
 namespace q4::engine {
+
+LoaderTuning loader_tuning_from_env() {
+    auto read = [](const char* name, size_t limit) -> size_t {
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) return 0;
+        size_t n = 0;
+        const char* end = raw + std::strlen(raw);
+        auto [ptr, error] = std::from_chars(raw, end, n);
+        if (error != std::errc{} || ptr != end || n > limit) {
+            throw std::invalid_argument(std::string(name) + " must be between 0 and " +
+                                        std::to_string(limit));
+        }
+        return n;
+    };
+    return {read("Q4_LOAD_THREADS", 32), read("Q4_LOAD_STREAMS", 16),
+            read("Q4_LOAD_CHUNK_MIB", 64) << 20,
+            read("Q4_LOAD_READAHEAD_MIB", 512) << 20, read("Q4_LOAD_PROFILE", 1) != 0,
+            read("Q4_LOAD_DIRECT", 1) != 0};
+}
 
 namespace {
 
@@ -93,33 +115,8 @@ struct ThreadJoinGuard {
     }
 };
 
-#if defined(__linux__)
-// Track non-mmap file descriptors actually read via pread_slice() so we can evict
-// one-time GPU weight pages from the Linux page cache without touching untouched
-// shards (such as read-only host-mapped Engram tables sharing the same model directory).
-struct PreadFdTracker {
-    std::mutex mu;
-    std::unordered_set<int> fds;
-
-    void mark_read(int fd) noexcept {
-        try {
-            std::lock_guard<std::mutex> lock(mu);
-            fds.insert(fd);
-        } catch (...) {
-        }
-    }
-
-    bool take_if_read(int fd) noexcept {
-        std::lock_guard<std::mutex> lock(mu);
-        return fds.erase(fd) > 0u;
-    }
-};
-
-PreadFdTracker& pread_fd_tracker() noexcept {
-    static PreadFdTracker tracker;
-    return tracker;
-}
-#endif
+constexpr size_t kDirectAlignment = 4096;
+constexpr size_t kDirectMinBytes = 1u << 20;
 
 } // namespace
 
@@ -400,7 +397,7 @@ MmapShardPool::~MmapShardPool() {
             (void)::munmap(const_cast<std::byte*>(sh.base), sh.size);
         }
         if (sh.fd >= 0) {
-            if (sh.base == nullptr && pread_fd_tracker().take_if_read(sh.fd)) {
+            if (sh.base == nullptr && sh.read_once) {
                 (void)::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
             }
             ::close(sh.fd);
@@ -423,7 +420,7 @@ MmapShardPool& MmapShardPool::operator=(MmapShardPool&& other) noexcept {
                 (void)::munmap(const_cast<std::byte*>(sh.base), sh.size);
             }
             if (sh.fd >= 0) {
-                if (sh.base == nullptr && pread_fd_tracker().take_if_read(sh.fd)) {
+                if (sh.base == nullptr && sh.read_once) {
                     (void)::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
                 }
                 ::close(sh.fd);
@@ -455,8 +452,15 @@ void MmapShardPool::advise_willneed(size_t shard_idx,
 #if defined(__linux__)
     if (shard_idx >= shards_.size() || len == 0) return;
     const auto& sh = shards_[shard_idx];
-    if (sh.base == nullptr || file_offset >= sh.size) return;
+    if (file_offset >= sh.size) return;
     const size_t clamped = std::min(len, sh.size - file_offset);
+    if (sh.base == nullptr) {
+        if (sh.fd >= 0) {
+            (void)::posix_fadvise(sh.fd, static_cast<off_t>(file_offset),
+                                  static_cast<off_t>(clamped), POSIX_FADV_WILLNEED);
+        }
+        return;
+    }
     static const size_t page = []() noexcept -> size_t {
         const long raw_page = ::sysconf(_SC_PAGESIZE);
         return raw_page > 0 ? static_cast<size_t>(raw_page) : size_t{4096};
@@ -488,7 +492,8 @@ std::span<const std::byte> MmapShardPool::span_at(size_t shard_idx,
 
 void MmapShardPool::pread_slice(size_t shard_idx,
                                 size_t file_offset,
-                                std::span<std::byte> dst) const {
+                                std::span<std::byte> dst,
+                                WeightReadStats* stats) const {
     if (shard_idx >= shards_.size() || shards_[shard_idx].fd < 0) {
         throw std::out_of_range("MmapShardPool: shard fd not open");
     }
@@ -497,6 +502,8 @@ void MmapShardPool::pread_slice(size_t shard_idx,
         throw std::out_of_range("MmapShardPool: pread slice out of bounds");
     }
 #if defined(__linux__)
+    using Clock = std::chrono::steady_clock;
+    const auto start = stats ? Clock::now() : Clock::time_point{};
     size_t done = 0;
     while (done < dst.size()) {
         const ssize_t n = ::pread(
@@ -514,16 +521,26 @@ void MmapShardPool::pread_slice(size_t shard_idx,
         }
         done += static_cast<size_t>(n);
     }
+    if (stats) {
+        stats->pread_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        stats->buffered_bytes += done;
+        ++stats->buffered_reads;
+    }
     if (sh.base == nullptr) {
-        pread_fd_tracker().mark_read(sh.fd);
+        // Only the owning pool checks this flag after all readers have joined.
+        std::atomic_ref<bool>(sh.read_once).store(true, std::memory_order_relaxed);
         // Immediately drop read-once non-mmap shard pages from the Linux host page cache
         // so streaming GPU weights to VRAM does not evict host-mapped Engram tables.
         if (dst.size() >= 65536u) {
+            const auto before = stats ? Clock::now() : Clock::time_point{};
             (void)::posix_fadvise(
                 sh.fd,
                 static_cast<off_t>(file_offset),
                 static_cast<off_t>(dst.size()),
                 POSIX_FADV_DONTNEED);
+            if (stats) {
+                stats->evict_ms += std::chrono::duration<double, std::milli>(Clock::now() - before).count();
+            }
         }
     }
 #else
@@ -542,6 +559,120 @@ void MmapShardPool::copy_slice(size_t shard_idx,
     }
     const auto src = span_at(shard_idx, file_offset, dst.size());
     streaming_host_copy(dst.data(), src.data(), dst.size(), nontemporal);
+}
+
+WeightReader::WeightReader(const MmapShardPool& pool, bool direct_io) : pool_(pool) {
+#if defined(__linux__) && defined(O_DIRECT)
+    if (!direct_io) return;
+    direct_fds_.resize(pool.shard_count(), -1);
+    for (size_t i = 0; i < pool.shard_count(); ++i) {
+        const auto& sh = pool.shards_[i];
+        if (sh.base || sh.size < kDirectMinBytes) continue;
+        // Reopen the same inode independently. Setting O_DIRECT on a duplicated
+        // descriptor would also change the original descriptor for metadata reads.
+        char path[64];
+        std::snprintf(path, sizeof(path), "/proc/self/fd/%d", sh.fd);
+        direct_fds_[i] = ::open(path, O_RDONLY | O_CLOEXEC | O_DIRECT);
+    }
+#else
+    (void)direct_io;
+#endif
+}
+
+WeightReader::~WeightReader() {
+#if defined(__linux__)
+    for (const int fd : direct_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+#endif
+}
+
+size_t WeightReader::slot_bytes(size_t chunk) const {
+    if (direct_fds_.empty() || chunk < kDirectMinBytes) return chunk;
+    if (chunk > SIZE_MAX - 3 * kDirectAlignment) throw std::overflow_error("weight slot too large");
+    // Allow for aligning the staging pointer and rounding both ends of the file range.
+    return ((chunk + kDirectAlignment - 1) / kDirectAlignment + 2) * kDirectAlignment;
+}
+
+std::span<const std::byte> WeightReader::read(size_t shard, size_t offset, size_t bytes,
+                                              std::span<std::byte> slot, WeightReadStats* stats) const {
+    if (shard >= pool_.shard_count() || offset > pool_.shard_size(shard) ||
+        bytes > pool_.shard_size(shard) - offset || bytes > slot.size()) {
+        throw std::out_of_range("weight read exceeds shard or staging slot");
+    }
+#if defined(__linux__) && defined(O_DIRECT)
+    if (!direct_fds_.empty() && bytes >= kDirectMinBytes && !pool_.is_mapped(shard)) {
+        const size_t prefix = offset % kDirectAlignment;
+        const size_t wanted = prefix + bytes;
+        const size_t rounded = (wanted + kDirectAlignment - 1) / kDirectAlignment * kDirectAlignment;
+        size_t space = slot.size();
+        void* ptr = slot.data();
+        const int fd = direct_fds_[shard];
+        if (fd >= 0 && std::align(kDirectAlignment, rounded, ptr, space)) {
+            using Clock = std::chrono::steady_clock;
+            const auto start = stats ? Clock::now() : Clock::time_point{};
+            ssize_t n;
+            do {
+                n = ::pread(fd, ptr, rounded, static_cast<off_t>(offset - prefix));
+            } while (n < 0 && errno == EINTR);
+            const int error = errno;
+            if (stats) {
+                stats->pread_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            }
+            // A short read at EOF is valid if only the trailing padding is missing.
+            if (n >= 0 && static_cast<size_t>(n) >= wanted) {
+                if (stats) {
+                    ++stats->direct_reads;
+                    stats->direct_bytes += bytes;
+                }
+                return {static_cast<const std::byte*>(ptr) + prefix, bytes};
+            }
+            if (n < 0 && error != EINVAL && error != EOPNOTSUPP && error != EFAULT) {
+                throw std::runtime_error("Direct weight read failed: " + std::string(std::strerror(error)));
+            }
+        }
+        if (stats) ++stats->direct_fallbacks;
+    }
+#endif
+    pool_.pread_slice(shard, offset, slot.first(bytes), stats);
+    return slot.first(bytes);
+}
+
+std::vector<H2DTransferItem> plan_weight_transfers(const MmapShardPool& shards,
+                                                   std::span<const H2DTransferItem> items,
+                                                   size_t split_bytes, size_t& total_bytes) {
+    // Sort copies by (shard_index, file_offset) for optimal sequential page-cache / NVMe reads.
+    std::vector<H2DTransferItem> sorted(items.begin(), items.end());
+    std::sort(sorted.begin(), sorted.end(), [](const H2DTransferItem& a, const H2DTransferItem& b) {
+        if (a.shard_index != b.shard_index) return a.shard_index < b.shard_index;
+        return a.file_offset < b.file_offset;
+    });
+
+    total_bytes = 0;
+    for (const auto& it : sorted) {
+        if (it.shard_index >= shards.shard_count() || it.nbytes > SIZE_MAX - total_bytes ||
+            it.file_offset > shards.shard_size(it.shard_index) ||
+            it.nbytes > shards.shard_size(it.shard_index) - it.file_offset ||
+            (it.nbytes && !it.dst_device)) {
+            throw std::invalid_argument("invalid weight transfer range");
+        }
+        total_bytes += it.nbytes;
+    }
+    // Assign successive chunks of large tensors to different readers. Keep
+    // the original tensor scheduling until the operator opts into lookahead.
+    if (split_bytes) {
+        std::vector<H2DTransferItem> chunks;
+        for (const auto& it : sorted) {
+            for (size_t pos = 0; pos < it.nbytes;) {
+                const size_t bytes = std::min(split_bytes, it.nbytes - pos);
+                chunks.push_back({it.shard_index, it.file_offset + pos, bytes,
+                                  static_cast<std::byte*>(it.dst_device) + pos});
+                pos += bytes;
+            }
+        }
+        sorted.swap(chunks);
+    }
+    return sorted;
 }
 
 #if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
@@ -616,21 +747,32 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
 
     StartupTimer timer;
 
-    // Sort copies by (shard_index, file_offset) for optimal sequential page-cache / NVMe reads.
-    std::vector<H2DTransferItem> sorted(items.begin(), items.end());
-    std::sort(sorted.begin(), sorted.end(), [](const H2DTransferItem& a, const H2DTransferItem& b) {
-        if (a.shard_index != b.shard_index) return a.shard_index < b.shard_index;
-        return a.file_offset < b.file_offset;
-    });
-
+    const auto tuning = loader_tuning_from_env();
+    const size_t chunk = tuning.chunk_bytes ? tuning.chunk_bytes : std::max<size_t>(4096, opts.chunk_bytes);
+    const size_t num_streams = tuning.streams ? tuning.streams : std::max<size_t>(1, opts.num_streams);
+    const size_t threads = tuning.threads ? tuning.threads : std::max<size_t>(1, opts.num_threads);
+    // Keep tensor scheduling for direct I/O and skip page-cache prefetch.
+    const bool direct = tuning.direct_io && opts.prefer_pread;
+    const size_t readahead = direct ? 0 : tuning.readahead_bytes;
+    WeightReader reader(shards, direct);
+    const size_t stride = reader.slot_bytes(chunk);
     size_t total_bytes = 0;
-    for (const auto& it : sorted) {
-        total_bytes += it.nbytes;
-    }
-
-    const size_t chunk = std::max<size_t>(4096u, opts.chunk_bytes);
-    const size_t num_streams = std::max<size_t>(1u, opts.num_streams);
-    const size_t workers = std::max<size_t>(1u, std::min(opts.num_threads, sorted.size()));
+    auto sorted = plan_weight_transfers(shards, items, readahead ? chunk : 0, total_bytes);
+    if (sorted.empty()) return stats;
+    const size_t workers = std::min(threads, sorted.size());
+    if (stride > SIZE_MAX / 2 / workers) throw std::overflow_error("staging arena too large");
+    const size_t lookahead = readahead / chunk;
+    auto prefetch = [&](size_t i) {
+        if (i < sorted.size()) {
+            const auto& it = sorted[i];
+            shards.advise_willneed(it.shard_index, it.file_offset,
+                                   std::min(it.nbytes, readahead));
+        }
+    };
+    const size_t ahead_count = readahead ? std::max<size_t>(1, lookahead) : 0;
+    for (size_t i = 0; i < std::min(sorted.size(), ahead_count); ++i) prefetch(i);
+    struct Timing : WeightReadStats { double read_ms = 0, wait_ms = 0; };
+    std::vector<Timing> timings(workers);
 
     const bool any_mapped = [&]() noexcept {
         for (size_t i = 0; i < shards.shard_count(); ++i) {
@@ -638,7 +780,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
         }
         return false;
     }();
-    const bool use_mmap_willneed = opts.enable_readahead && !opts.prefer_pread && any_mapped;
+    const bool use_mmap_willneed = !ahead_count && opts.enable_readahead && !opts.prefer_pread && any_mapped;
 
     // Issue initial read-ahead window across the first few items for mmap mode.
     if (use_mmap_willneed) {
@@ -652,7 +794,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
 
     // Single contiguous THP pinned staging buffer pool for all workers (1 mmap + 1 cudaHostRegister,
     // avoiding per-worker registration lock contention and cutting ring setup/teardown overhead).
-    ThpPinnedBuffer staging_arena(workers * 2u * chunk, opts.enable_readahead);
+    ThpPinnedBuffer staging_arena(workers * 2u * stride, opts.enable_readahead);
 
     std::atomic<size_t> next_item{0};
     std::atomic<bool> failed{false};
@@ -689,14 +831,19 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
                 try {
                     // Double-buffered THP pinned staging slices from the shared buffer pool.
                     std::byte* bufs[2] = {
-                        staging_arena.data() + (w * 2u) * chunk,
-                        staging_arena.data() + (w * 2u + 1u) * chunk,
+                        staging_arena.data() + (w * 2u) * stride,
+                        staging_arena.data() + (w * 2u + 1u) * stride,
                     };
                     CudaEvent ev0 = CudaEvent::create(cudaEventDisableTiming);
                     CudaEvent ev1 = CudaEvent::create(cudaEventDisableTiming);
                     cudaEvent_t evs[2] = {ev0.get(), ev1.get()};
                     bool slot_pending[2] = {false, false};
                     size_t slot = 0;
+                    auto wait_slot = [&](size_t i) {
+                        const double begin = tuning.profile ? timer.elapsed_ms() : 0.0;
+                        Q4_CHECK(cudaEventSynchronize(evs[i]));
+                        if (tuning.profile) timings[w].wait_ms += timer.elapsed_ms() - begin;
+                    };
                     const size_t sidx = w % num_streams;
                     cudaStream_t stream = streams[sidx].get();
 
@@ -704,6 +851,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
                         const size_t idx = next_item.fetch_add(1u, std::memory_order_relaxed);
                         if (idx >= sorted.size()) break;
 
+                        if (ahead_count) prefetch(idx + ahead_count);
                         // Sliding lookahead advise (mmap mode only; pread uses POSIX_FADV_SEQUENTIAL).
                         if (use_mmap_willneed) {
                             const size_t ahead = idx + workers;
@@ -722,14 +870,15 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
                         while (off < item.nbytes && !failed.load(std::memory_order_acquire)) {
                             const size_t step = std::min(chunk, item.nbytes - off);
                             if (slot_pending[slot]) {
-                                Q4_CHECK(cudaEventSynchronize(evs[slot]));
+                                wait_slot(slot);
                                 slot_pending[slot] = false;
                             }
+                            const double begin = tuning.profile ? timer.elapsed_ms() : 0.0;
+                            const std::byte* source = bufs[slot];
                             if (do_pread) {
-                                shards.pread_slice(
-                                    item.shard_index,
-                                    item.file_offset + off,
-                                    std::span<std::byte>(bufs[slot], step));
+                                source = reader.read(item.shard_index, item.file_offset + off, step,
+                                                     {bufs[slot], stride},
+                                                     tuning.profile ? &timings[w] : nullptr).data();
                             } else {
                                 shards.copy_slice(
                                     item.shard_index,
@@ -737,6 +886,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
                                     std::span<std::byte>(bufs[slot], step),
                                     opts.nontemporal_copy);
                             }
+                            if (tuning.profile) timings[w].read_ms += timer.elapsed_ms() - begin;
                             if (failed.load(std::memory_order_acquire)) {
                                 break;
                             }
@@ -744,7 +894,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
                                 std::lock_guard<std::mutex> lock(stream_mus[sidx]);
                                 Q4_CHECK(cudaMemcpyAsync(
                                     static_cast<std::byte*>(item.dst_device) + off,
-                                    bufs[slot],
+                                    source,
                                     step,
                                     cudaMemcpyHostToDevice,
                                     stream));
@@ -758,7 +908,7 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
 
                     for (size_t s = 0; s < 2; ++s) {
                         if (slot_pending[s]) {
-                            Q4_CHECK(cudaEventSynchronize(evs[s]));
+                            wait_slot(s);
                         }
                     }
                 } catch (...) {
@@ -782,6 +932,25 @@ FastH2DStats stream_shards_to_device(const MmapShardPool& shards,
 
     stats.total_bytes = total_bytes;
     stats.elapsed_ms = timer.elapsed_ms();
+    if (tuning.profile) {
+        Timing sum;
+        for (const auto& t : timings) {
+            sum.read_ms += t.read_ms;
+            sum.wait_ms += t.wait_ms;
+            sum.pread_ms += t.pread_ms;
+            sum.evict_ms += t.evict_ms;
+            sum.direct_bytes += t.direct_bytes;
+            sum.buffered_bytes += t.buffered_bytes;
+            sum.direct_fallbacks += t.direct_fallbacks;
+        }
+        std::fprintf(stderr, "FastH2D threads=%zu streams=%zu chunk_bytes=%zu read_ahead_bytes=%zu "
+                     "total_ms=%.2f worker_read_ms_sum=%.2f worker_copy_wait_ms_sum=%.2f "
+                     "worker_pread_ms_sum=%.2f worker_evict_ms_sum=%.2f direct_bytes=%zu "
+                     "buffered_bytes=%zu direct_fallbacks=%zu\n",
+                     workers, num_streams, chunk, readahead, stats.elapsed_ms, sum.read_ms,
+                     sum.wait_ms, sum.pread_ms, sum.evict_ms, sum.direct_bytes, sum.buffered_bytes,
+                     sum.direct_fallbacks);
+    }
     return stats;
 }
 

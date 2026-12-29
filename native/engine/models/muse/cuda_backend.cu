@@ -27,6 +27,10 @@
 
 namespace q4::engine {
 
+namespace detail {
+void set_muse_mixed_prefill_max_kv_len_hint(int32_t max_kv_len) noexcept;
+} // namespace detail
+
 namespace {
 
 // -1 => unset (defer to Q4_MUSE_KV_DTYPE env fallback); 0 => Bf16; 1 => Nvfp4.
@@ -97,6 +101,21 @@ inline BudgetSnapshot muse_backend_budget_from_engine_config(const MuseEngineCon
 inline constexpr size_t kMuseBackendMaxPrefillChunk = 8192;
 inline constexpr int kMuseDecodeTopK = 64;
 
+// Controls whether penalty-free stochastic requests can join mixed prefill+decode
+// steps via fused top-K projection (enabled by default; set Q4_MUSE_MIXED_TOPK=0 to disable).
+inline bool muse_mixed_topk_enabled() noexcept {
+    const char* env = std::getenv("Q4_MUSE_MIXED_TOPK");
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    const std::string_view sv = trim_ascii_ws(env);
+    if (sv == "0" || ascii_iequals(sv, "false") || ascii_iequals(sv, "off") ||
+        ascii_iequals(sv, "no")) {
+        return false;
+    }
+    return true;
+}
+
 std::unique_ptr<IEngineBackend> create_muse_engine_backend_impl(const BackendConfig& cfg,
                                                                 std::string* error) {
     if (!muse_cuda_backend_device_available(error)) {
@@ -166,6 +185,7 @@ inline SchedulerConfig make_muse_scheduler_config(const BackendConfig& cfg,
     const size_t raw_chunk =
         cfg.max_prefill_chunk > 0 ? cfg.max_prefill_chunk : capped_batched;
     sc.max_batched_tokens = capped_batched;
+    sc.allow_mixed_steps = cfg.enable_mixed_batch;
     sc.max_prefill_chunk = std::max<size_t>(
         1u, std::min<size_t>({raw_chunk, capped_batched, safe_swa_cap}));
     sc.max_prefill_chunk_with_decode = cfg.max_prefill_chunk_with_decode;
@@ -469,6 +489,7 @@ struct MuseEngineBackend::RequestState : detail::GenerationDelivery {
     int32_t draft_anchor = -1;
     bool draft_stochastic = false;
     size_t next_decode_pos = 0;
+    size_t verify_limit = 0;
     size_t kv_tier_written_full_pages = 0;
     size_t kv_tier_last_tail_pos = 0;
     MuseRequestRng rng{std::nullopt};
@@ -522,23 +543,13 @@ MuseEngineBackend::MuseEngineBackend(BackendConfig cfg)
     }
 
     cfg_.dry_run = false;
-    cfg_.max_kv_pages = engine_cfg_.max_kv_pages;
     spec_.session_geometry.page_tokens = kMusePageTokens;
-    spec_.session_geometry.kv_page_bytes = muse_global_kv_page_bytes(engine_cfg_.global_kv_dtype);
     spec_.session_geometry.uses_resident_states = false;
     spec_.session_geometry.max_context_tokens = kMuseMaxContextTokens;
 
-    budget_ = muse_backend_budget_from_engine_config(engine_cfg_);
-
     engine_ = std::make_unique<MuseEngine>(engine_cfg_);
-    engine_cfg_ = engine_->config();
-    cfg_.max_kv_pages = engine_cfg_.max_kv_pages;
-    budget_ = muse_backend_budget_from_engine_config(engine_cfg_);
     cold_start_ = engine_->cold_start_profile();
-    effective_graph_buckets_ = effective_muse_cuda_graph_buckets(engine_cfg_);
-
-    pool_cfg_ = make_muse_pool_config(cfg_, engine_cfg_);
-    pool_ = std::make_unique<SessionPool>(pool_cfg_);
+    initialize_runtime();
 
     std::fprintf(stderr,
                  "MuseEngineBackend cold-start (%s, kv=%s, pages=%zu, swa_slots=%zu, dflash=%s):\n%s\n",
@@ -546,8 +557,22 @@ MuseEngineBackend::MuseEngineBackend(BackendConfig cfg)
                  muse_global_kv_dtype_name(engine_cfg_.global_kv_dtype),
                  engine_cfg_.max_kv_pages,
                  engine_cfg_.max_swa_slots,
-                 engine_->has_dflash2() ? "on" : "off",
+                 cfg_.speculation_enabled ? "on" : "off",
                  cold_start_.format_text().c_str());
+    start_worker();
+}
+
+void MuseEngineBackend::initialize_runtime() {
+    engine_cfg_ = engine_->config();
+    cfg_.max_kv_pages = engine_->memory_plan().max_kv_pages;
+    cfg_.max_batch_size = engine_cfg_.max_batch_size;
+    cfg_.kv_cache_dtype = muse_global_kv_dtype_name(engine_cfg_.global_kv_dtype);
+    cfg_.speculation_enabled = cfg_.speculation_enabled && engine_->has_dflash2();
+    spec_.session_geometry.kv_page_bytes = muse_global_kv_page_bytes(engine_cfg_.global_kv_dtype);
+    budget_ = muse_backend_budget_from_engine_config(engine_cfg_);
+    effective_graph_buckets_ = effective_muse_cuda_graph_buckets(engine_cfg_);
+    pool_cfg_ = make_muse_pool_config(cfg_, engine_cfg_);
+    pool_ = std::make_unique<SessionPool>(pool_cfg_);
 
     try {
         allocate_step_buffers();
@@ -566,7 +591,8 @@ MuseEngineBackend::MuseEngineBackend(BackendConfig cfg)
                 static_cast<uint32_t>(engine_->serialized_kv_page_bytes(kMusePageTokens));
             ident.state_bytes =
                 static_cast<uint32_t>(engine_->serialized_swa_slot_bytes(kMuseSlidingWindow));
-            ident.extra_flags = engine_->has_dflash2() ? 1u : 0u;
+            // Disabling speculation skips draft KV updates even when draft weights are resident.
+            ident.extra_flags = cfg_.speculation_enabled ? 1u : 0u;
             ident.prefill_tokens_per_sec = 9000.0;
             auto codec = std::make_shared<MuseKvCodec>(*engine_, std::move(ident));
             kv_tier_ = std::make_unique<kv_tier::TieredKvCoordinator>(
@@ -579,11 +605,112 @@ MuseEngineBackend::MuseEngineBackend(BackendConfig cfg)
     }
 
     metrics_.budget = budget_;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        worker_busy_ = true;
+}
+
+void MuseEngineBackend::start_worker() {
+    // Construct the scheduler here so failure can be handled by the reconfiguration caller.
+    auto ctx = std::make_unique<WorkerContext>(
+        make_muse_scheduler_config(cfg_, engine_cfg_, effective_graph_buckets_),
+        engine_->primary_stream(), cfg_.speculation_enabled, engine_->dflash_block_size());
+    std::lock_guard lock(mu_);
+    worker_ = std::thread([this, ctx = std::move(ctx)]() { worker_loop(*ctx); });
+    worker_busy_ = true;
+    stop_ = false;
+}
+
+void MuseEngineBackend::reconfigure(const BackendConfig& next) {
+    if (next.model_dir != cfg_.model_dir || next.dflash_model_dir != cfg_.dflash_model_dir ||
+        next.dflash_block_size != cfg_.dflash_block_size || next.dry_run ||
+        (next.speculation_enabled && !engine_->has_dflash2())) {
+        throw std::invalid_argument("Muse update requires the same resident model and draft");
     }
-    worker_ = std::thread([this]() { worker_loop(); });
+    const BackendConfig previous = cfg_;
+    const MuseEngineConfig previous_engine = engine_cfg_;
+    auto updated = previous_engine;
+    updated.max_batch_size = next.max_batch_size;
+    updated.max_batched_tokens = next.max_batched_tokens;
+    updated.max_kv_pages = next.max_kv_pages;
+    updated.global_kv_dtype = parse_muse_global_kv_dtype(next.kv_cache_dtype);
+    updated.enable_cuda_graphs = next.enable_cuda_graphs;
+    updated.gpu_memory_utilization = next.gpu_memory_utilization;
+    updated.max_kv_pages_explicit = next.max_kv_pages_explicit;
+    if (!updated.max_batch_size || updated.max_batch_size > 64u || updated.max_kv_pages < 2u ||
+        updated.max_kv_pages > updated.vram_capacity_bytes / muse_global_kv_page_bytes(updated.global_kv_dtype)) {
+        throw std::invalid_argument("Muse batch size or KV capacity is out of range");
+    }
+    updated.max_swa_slots = updated.max_batch_size + 2u;
+    const bool rebuild = updated.max_batch_size != previous_engine.max_batch_size ||
+                         updated.max_batched_tokens != previous_engine.max_batched_tokens ||
+                         updated.max_kv_pages != previous_engine.max_kv_pages ||
+                         updated.global_kv_dtype != previous_engine.global_kv_dtype ||
+                         updated.enable_cuda_graphs != previous_engine.enable_cuda_graphs ||
+                         next.speculation_enabled != previous.speculation_enabled ||
+                         next.max_seq_len != previous.max_seq_len;
+    if (rebuild) {
+        const auto plan = plan_muse_engine_memory(updated);
+        const size_t current_bytes = engine_->memory_plan().total_vram_bytes;
+        size_t free_bytes = 0, total_bytes = 0;
+        Q4_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (!plan.fits_vram || (plan.total_vram_bytes > current_bytes &&
+                               plan.total_vram_bytes - current_bytes > free_bytes)) {
+            throw std::invalid_argument("Muse runtime exceeds available GPU memory");
+        }
+    }
+
+    {
+        std::unique_lock lock(mu_);
+        idle_cv_.wait(lock, [&] {
+            return stop_ || (!worker_busy_ && active_count_ == 0 && incoming_queue_.empty());
+        });
+        if (stop_) throw std::runtime_error("Muse worker is unavailable");
+        stop_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
+
+    // Scheduler-only changes preserve sessions. Structural changes invalidate both
+    // the cached prefixes and the CUDA graphs referencing the old device buffers.
+    auto apply = [&](const BackendConfig& config, const MuseEngineConfig& engine_config) {
+        cfg_ = config;
+        if (rebuild) {
+            if (kv_tier_) {
+                kv_tier_->flush_pending_writes();
+                kv_tier_->clear();
+                kv_tier_.reset();
+            }
+            Q4_CHECK(cudaStreamSynchronize(engine_->primary_stream()));
+            destroy_pad_session_locked();
+            pool_.reset();
+            last_session_id_ = kInvalidSession;
+            host_buf_ = {};
+            step_buf_ = {};
+            bucket_staged_lanes_ = 0;
+            df_width_.fill(0u);
+            df_lane_owner_.fill(0u);
+            ++df_epoch_;
+            captured_buckets_.clear();
+            bucket_capture_failed_.clear();
+            captured_topk_buckets_.clear();
+            topk_bucket_capture_failed_.clear();
+            engine_->reconfigure_runtime(engine_config);
+            initialize_runtime();
+        }
+        start_worker();
+    };
+    try {
+        apply(next, updated);
+    } catch (...) {
+        // No second copy of the weights or KV pools is needed. Rollback also
+        // discards a partially allocated runtime and restores resolved page counts.
+        (void)cudaGetLastError();
+        try {
+            apply(previous, previous_engine);
+        } catch (...) {
+            // start_worker only clears stop_ after thread construction succeeds.
+            throw std::runtime_error("Muse runtime update and rollback failed, worker stopped");
+        }
+        throw;
+    }
 }
 
 MuseEngineBackend::~MuseEngineBackend() {
@@ -618,8 +745,13 @@ void MuseEngineBackend::allocate_step_buffers() {
     const size_t max_host_toks = std::max<size_t>(
         max_toks,
         std::max<size_t>(alloc_batch, kMuseDFlashMaxVerifyBatch * kMuseDFlashMaxBlockSize));
+    auto align16 = [](size_t n) noexcept -> size_t { return (n + 15u) & ~size_t{15u}; };
+    // Size token_ids so mixed prefill+decode steps can pack all 9 int32 metadata arrays
+    // into a single contiguous pinned-host -> device H2D transfer without extra allocations.
+    const size_t mixed_slab_words =
+        3u * align16(max_host_toks) + 5u * align16(alloc_batch + 1u) + alloc_batch * max_pages;
 
-    step_buf_.token_ids.allocate(max_host_toks);
+    step_buf_.token_ids.allocate(mixed_slab_words);
     step_buf_.positions.allocate(max_host_toks);
     step_buf_.seq_ids.allocate(max_host_toks);
     step_buf_.swa_slot_ids.allocate(alloc_batch);
@@ -642,7 +774,7 @@ void MuseEngineBackend::allocate_step_buffers() {
     std::fill_n(host_buf_.ar_input.get(), ar_words, 0);
     ar_width_.assign(gio.max_batch, 0u);
 
-    host_buf_.token_ids.allocate(max_host_toks);
+    host_buf_.token_ids.allocate(mixed_slab_words);
     host_buf_.positions.allocate(max_host_toks);
     host_buf_.seq_ids.allocate(max_host_toks);
     host_buf_.swa_slot_ids.allocate(alloc_batch);
@@ -1331,6 +1463,30 @@ bool MuseEngineBackend::admit_single_request(WorkerContext& ctx,
         finalize_request(ctx, rs, false, nullptr);
         return true;
     }
+    // A queued request may span a live watermark change. Decide its reservation
+    // at admission and keep the same verification limit through its last token.
+    const double watermark = cfg_.live_watermark ? cfg_.admission_watermark() : 0.0;
+    rs->verify_limit = pool_cfg_.max_seq_len;
+    if (watermark > 0.0) {
+        const size_t needed = muse_request_kv_pages(rs->req);
+        if (!muse_can_admit_kv(pool_cfg_.max_pages, 0, needed, watermark)) {
+            finalize_request(ctx, rs, false, std::make_exception_ptr(std::invalid_argument(
+                "prompt_ids + max_tokens exceeds available Muse KV pages")));
+            return true;
+        }
+        size_t active_pages = 0;
+        for (const auto& [_, active] : ctx.active_map) {
+            active_pages += muse_request_kv_pages(active->req);
+        }
+        if (!muse_can_admit_kv(pool_cfg_.max_pages, active_pages, needed, watermark)) {
+            std::lock_guard lock(mu_);
+            ++metrics_.kv_watermark_deferrals;
+            return false;
+        }
+        rs->verify_limit = std::min(rs->verify_limit, needed * kMusePageTokens);
+    }
+    rs->summary.queue_wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - rs->t0).count();
     SessionId preferred_sid = rs->req.session_id;
     if (preferred_sid == kInvalidSession) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -1552,7 +1708,7 @@ void MuseEngineBackend::admit_pending_requests(WorkerContext& ctx) {
         auto rs = ctx.pending_admissions.front();
         try {
             if (!admit_single_request(ctx, rs)) {
-                break; // SWA slots saturated; retry after active requests finish
+                break; // Retry after active requests release KV pages or SWA slots.
             }
             ctx.pending_admissions.pop_front();
         } catch (...) {
@@ -1585,9 +1741,19 @@ bool MuseEngineBackend::can_run_mixed_step(const WorkerContext& ctx,
     if (!cfg_.enable_mixed_batch || ctx.has_dflash || pf_items.empty() || dec_items.empty()) {
         return false;
     }
+    const bool allow_topk = muse_mixed_topk_enabled();
+    auto supports_mixed_emit = [&](const RequestState& rs) noexcept -> bool {
+        if (rs.penalties_active) {
+            return false;
+        }
+        if (rs.use_greedy) {
+            return true;
+        }
+        return allow_topk && rs.base_sampling.top_k <= kMuseDecodeTopK;
+    };
     for (const auto& item : dec_items) {
         const auto& rs = ctx.active_map.at(item.request_id);
-        if (rs->penalties_active || !rs->use_greedy || !rs->pending_tok.has_value()) {
+        if (!rs->pending_tok.has_value() || !supports_mixed_emit(*rs)) {
             return false;
         }
     }
@@ -1595,7 +1761,7 @@ bool MuseEngineBackend::can_run_mixed_step(const WorkerContext& ctx,
         const auto& rs = ctx.active_map.at(item.request_id);
         if (item.num_tokens > muse_safe_swa_prefill_chunk(item.start_pos) ||
             (item.is_last_prefill_chunk && rs->req.max_tokens > 0 &&
-             (rs->penalties_active || !rs->use_greedy))) {
+             !supports_mixed_emit(*rs))) {
             return false;
         }
     }
@@ -1610,7 +1776,8 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
     const size_t B_p = pf_items.size();
     const size_t B = B_d + B_p;
     size_t max_pages_used = 1u;
-    int32_t max_kv_len = 1;
+    int32_t decode_max_kv_len = 1;
+    int32_t prefill_max_kv_len = 1;
 
     std::vector<std::shared_ptr<RequestState>> dec_states;
     dec_states.reserve(B_d);
@@ -1625,8 +1792,8 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
         execute_write_plan_pages(*wp, stream);
         rs->pages = wp->target_pages;
         max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
-        max_kv_len =
-            std::max<int32_t>(max_kv_len, static_cast<int32_t>(rs->next_decode_pos + 1u));
+        decode_max_kv_len = std::max<int32_t>(
+            decode_max_kv_len, static_cast<int32_t>(rs->next_decode_pos + 1u));
         dec_states.push_back(rs);
     }
 
@@ -1646,7 +1813,8 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
         execute_write_plan_pages(*wp, stream);
         rs->pages = wp->target_pages;
         max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
-        max_kv_len = std::max<int32_t>(max_kv_len, static_cast<int32_t>(end_pos));
+        prefill_max_kv_len =
+            std::max<int32_t>(prefill_max_kv_len, static_cast<int32_t>(end_pos));
         pf_states.push_back(rs);
         pf_total_tokens += item.num_tokens;
         max_prefill_q_len = std::max(max_prefill_q_len, item.num_tokens);
@@ -1657,26 +1825,65 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
     std::vector<int32_t> emit_to_pf;
     emit_to_dec.reserve(B);
     emit_to_pf.reserve(B);
+    bool need_topk = false;
 
-    host_buf_.cu_seqlens_q.get()[0] = 0;
+    auto align16 = [](size_t n) noexcept -> size_t { return (n + 15u) & ~size_t{15u}; };
+    const size_t off_tokens = 0u;
+    const size_t off_pos = off_tokens + align16(total_tokens);
+    const size_t off_seq = off_pos + align16(total_tokens);
+    const size_t off_swa = off_seq + align16(total_tokens);
+    const size_t off_cu = off_swa + align16(B);
+    const size_t off_pf_cu = off_cu + align16(B + 1u);
+    const size_t off_lens = off_pf_cu + align16(B_p + 1u);
+    const size_t off_emit = off_lens + align16(B);
+    const size_t off_bt = off_emit + align16(B);
+    const size_t slab_words = off_bt + B * max_pages_used;
+    const bool use_coalesced_h2d =
+        (slab_words <= host_buf_.token_ids.size() && slab_words <= step_buf_.token_ids.size());
+
+    int32_t* h_tokens =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_tokens) : host_buf_.token_ids.get();
+    int32_t* h_pos =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_pos) : host_buf_.positions.get();
+    int32_t* h_seq =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_seq) : host_buf_.seq_ids.get();
+    int32_t* h_swa =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_swa) : host_buf_.swa_slot_ids.get();
+    int32_t* h_cu =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_cu) : host_buf_.cu_seqlens_q.get();
+    int32_t* h_pf_cu = use_coalesced_h2d
+                           ? (host_buf_.token_ids.get() + off_pf_cu)
+                           : host_buf_.prefill_cu_seqlens_q.get();
+    int32_t* h_lens =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_lens) : host_buf_.seq_lens.get();
+    int32_t* h_emit = use_coalesced_h2d
+                          ? (host_buf_.token_ids.get() + off_emit)
+                          : host_buf_.emit_token_indices.get();
+    int32_t* h_bt =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_bt) : host_buf_.block_table.get();
+
+    h_cu[0] = 0;
     for (size_t d = 0; d < B_d; ++d) {
         const auto& rs = dec_states[d];
-        host_buf_.token_ids.get()[d] = *rs->pending_tok;
-        host_buf_.positions.get()[d] = static_cast<int32_t>(rs->next_decode_pos);
-        host_buf_.seq_ids.get()[d] = static_cast<int32_t>(d);
-        host_buf_.swa_slot_ids.get()[d] = rs->swa_slot;
-        host_buf_.seq_lens.get()[d] = static_cast<int32_t>(rs->next_decode_pos + 1u);
-        host_buf_.cu_seqlens_q.get()[d + 1u] = static_cast<int32_t>(d + 1u);
-        int32_t* bt_row = host_buf_.block_table.get() + d * max_pages_used;
+        h_tokens[d] = *rs->pending_tok;
+        h_pos[d] = static_cast<int32_t>(rs->next_decode_pos);
+        h_seq[d] = static_cast<int32_t>(d);
+        h_swa[d] = rs->swa_slot;
+        h_lens[d] = static_cast<int32_t>(rs->next_decode_pos + 1u);
+        h_cu[d + 1u] = static_cast<int32_t>(d + 1u);
+        int32_t* bt_row = h_bt + d * max_pages_used;
         const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
         if (copy_p > 0) std::copy_n(rs->pages.data(), copy_p, bt_row);
         for (size_t p = copy_p; p < max_pages_used; ++p) bt_row[p] = pad_page_id_;
-        host_buf_.emit_token_indices.get()[emit_to_dec.size()] = static_cast<int32_t>(d);
+        h_emit[emit_to_dec.size()] = static_cast<int32_t>(d);
         emit_to_dec.push_back(static_cast<int32_t>(d));
         emit_to_pf.push_back(-1);
+        if (!rs->use_greedy) {
+            need_topk = true;
+        }
     }
 
-    host_buf_.prefill_cu_seqlens_q.get()[0] = 0;
+    h_pf_cu[0] = 0;
     size_t tok_off = B_d;
     size_t pf_tok_off = 0;
     for (size_t p = 0; p < B_p; ++p) {
@@ -1685,72 +1892,110 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
         const size_t s_idx = B_d + p;
         for (size_t j = 0; j < item.num_tokens; ++j) {
             const size_t pos = item.start_pos + j;
-            host_buf_.token_ids.get()[tok_off + j] = rs->req.prompt_ids[pos];
-            host_buf_.positions.get()[tok_off + j] = static_cast<int32_t>(pos);
-            host_buf_.seq_ids.get()[tok_off + j] = static_cast<int32_t>(s_idx);
+            h_tokens[tok_off + j] = rs->req.prompt_ids[pos];
+            h_pos[tok_off + j] = static_cast<int32_t>(pos);
+            h_seq[tok_off + j] = static_cast<int32_t>(s_idx);
         }
-        host_buf_.swa_slot_ids.get()[s_idx] = rs->swa_slot;
-        host_buf_.seq_lens.get()[s_idx] = static_cast<int32_t>(item.start_pos + item.num_tokens);
-        int32_t* bt_row = host_buf_.block_table.get() + s_idx * max_pages_used;
+        h_swa[s_idx] = rs->swa_slot;
+        h_lens[s_idx] = static_cast<int32_t>(item.start_pos + item.num_tokens);
+        int32_t* bt_row = h_bt + s_idx * max_pages_used;
         const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
         if (copy_p > 0) std::copy_n(rs->pages.data(), copy_p, bt_row);
         for (size_t k = copy_p; k < max_pages_used; ++k) bt_row[k] = pad_page_id_;
         tok_off += item.num_tokens;
         pf_tok_off += item.num_tokens;
-        host_buf_.cu_seqlens_q.get()[s_idx + 1u] = static_cast<int32_t>(tok_off);
-        host_buf_.prefill_cu_seqlens_q.get()[p + 1u] = static_cast<int32_t>(pf_tok_off);
+        h_cu[s_idx + 1u] = static_cast<int32_t>(tok_off);
+        h_pf_cu[p + 1u] = static_cast<int32_t>(pf_tok_off);
         if (item.is_last_prefill_chunk && rs->req.max_tokens > 0) {
-            host_buf_.emit_token_indices.get()[emit_to_dec.size()] =
-                static_cast<int32_t>(tok_off - 1u);
+            h_emit[emit_to_dec.size()] = static_cast<int32_t>(tok_off - 1u);
             emit_to_dec.push_back(-1);
             emit_to_pf.push_back(static_cast<int32_t>(p));
+            if (!rs->use_greedy) {
+                need_topk = true;
+            }
         }
     }
 
     const size_t num_emit = emit_to_dec.size();
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
-                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
-                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
-                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
-                             B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
-                             (B + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.prefill_cu_seqlens_q.get(),
-                             host_buf_.prefill_cu_seqlens_q.get(),
-                             (B_p + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
-                             B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
-                             B * max_pages_used * sizeof(int32_t), cudaMemcpyHostToDevice,
-                             stream));
-    Q4_CHECK(cudaMemcpyAsync(step_buf_.emit_token_indices.get(), host_buf_.emit_token_indices.get(),
-                             num_emit * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-
     MuseForwardInputs in{};
-    in.token_ids = step_buf_.token_ids.get();
-    in.positions = step_buf_.positions.get();
-    in.seq_ids = step_buf_.seq_ids.get();
-    in.swa_slot_ids = step_buf_.swa_slot_ids.get();
-    in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
-    in.seq_lens = step_buf_.seq_lens.get();
-    in.block_table = step_buf_.block_table.get();
-    in.emit_token_indices = step_buf_.emit_token_indices.get();
+    if (use_coalesced_h2d) {
+        int32_t* d_slab = step_buf_.token_ids.get();
+        Q4_CHECK(cudaMemcpyAsync(d_slab, host_buf_.token_ids.get(),
+                                 slab_words * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        in.token_ids = d_slab + off_tokens;
+        in.positions = d_slab + off_pos;
+        in.seq_ids = d_slab + off_seq;
+        in.swa_slot_ids = d_slab + off_swa;
+        in.cu_seqlens_q = d_slab + off_cu;
+        in.prefill_cu_seqlens_q = d_slab + off_pf_cu;
+        in.seq_lens = d_slab + off_lens;
+        in.emit_token_indices = d_slab + off_emit;
+        in.block_table = d_slab + off_bt;
+    } else {
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
+                                 B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
+                                 (B + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.prefill_cu_seqlens_q.get(),
+                                 host_buf_.prefill_cu_seqlens_q.get(),
+                                 (B_p + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
+                                 B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
+                                 B * max_pages_used * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                 stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.emit_token_indices.get(),
+                                 host_buf_.emit_token_indices.get(),
+                                 num_emit * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        in.token_ids = step_buf_.token_ids.get();
+        in.positions = step_buf_.positions.get();
+        in.seq_ids = step_buf_.seq_ids.get();
+        in.swa_slot_ids = step_buf_.swa_slot_ids.get();
+        in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
+        in.prefill_cu_seqlens_q = step_buf_.prefill_cu_seqlens_q.get();
+        in.seq_lens = step_buf_.seq_lens.get();
+        in.emit_token_indices = step_buf_.emit_token_indices.get();
+        in.block_table = step_buf_.block_table.get();
+    }
+
     in.num_seqs = static_cast<int>(B);
     in.total_tokens = static_cast<int>(total_tokens);
     in.max_pages = static_cast<int>(max_pages_used);
-    in.max_kv_len = max_kv_len;
+    in.max_kv_len = decode_max_kv_len;
     in.num_emit_seqs = static_cast<int>(num_emit);
     in.num_decode_seqs = static_cast<int>(B_d);
     in.num_prefill_seqs = static_cast<int>(B_p);
     in.max_prefill_q_len = static_cast<int>(max_prefill_q_len);
-    in.prefill_cu_seqlens_q = step_buf_.prefill_cu_seqlens_q.get();
 
-    engine_->forward_mixed(in, nullptr, step_buf_.out_token_ids.get(), stream);
-    Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), step_buf_.out_token_ids.get(),
-                             num_emit * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    struct MixedPrefillKvHintGuard {
+        explicit MixedPrefillKvHintGuard(int32_t pf_max_kv) noexcept {
+            detail::set_muse_mixed_prefill_max_kv_len_hint(pf_max_kv);
+        }
+        ~MixedPrefillKvHintGuard() noexcept {
+            detail::set_muse_mixed_prefill_max_kv_len_hint(0);
+        }
+    } pf_kv_hint_guard(prefill_max_kv_len);
+
+    if (need_topk) {
+        engine_->forward_mixed_topk(in, step_buf_.out_topk_vals.get(),
+                                    step_buf_.out_topk_ids.get(), kMuseDecodeTopK, stream);
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_vals.get(), step_buf_.out_topk_vals.get(),
+                                 num_emit * kMuseDecodeTopK * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_ids.get(), step_buf_.out_topk_ids.get(),
+                                 num_emit * kMuseDecodeTopK * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, stream));
+    } else {
+        engine_->forward_mixed(in, nullptr, step_buf_.out_token_ids.get(), stream);
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), step_buf_.out_token_ids.get(),
+                                 num_emit * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
     Q4_CHECK(cudaStreamSynchronize(stream));
 
     {
@@ -1761,6 +2006,24 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
         metrics_.prefill_tokens_total += pf_total_tokens;
         record_graph_bucket_locked(0u);
     }
+
+    auto resolve_emitted_token = [&](size_t emit_idx, RequestState& rs) -> int32_t {
+        if (!need_topk) {
+            return host_buf_.out_token_ids.get()[emit_idx];
+        }
+        const float* v_row = host_buf_.out_topk_vals.get() + emit_idx * kMuseDecodeTopK;
+        const int32_t* id_row = host_buf_.out_topk_ids.get() + emit_idx * kMuseDecodeTopK;
+        if (rs.use_greedy) {
+            return argmax_from_topk_row(v_row, id_row, kMuseDecodeTopK);
+        }
+        return muse_sample_from_topk_cpu(
+            std::span<const float>(v_row, kMuseDecodeTopK),
+            std::span<const int32_t>(id_row, kMuseDecodeTopK),
+            rs.base_sampling.temperature,
+            rs.base_sampling.top_k,
+            rs.base_sampling.top_p,
+            rs.rng.next_uniform());
+    };
 
     // Process decode lanes.
     for (size_t d = 0; d < B_d; ++d) {
@@ -1779,7 +2042,7 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
         }
         swa_mgr_.update_committed_pos(rs->swa_slot, rs->next_decode_pos);
 
-        const int32_t next_tok = host_buf_.out_token_ids.get()[d];
+        const int32_t next_tok = resolve_emitted_token(d, *rs);
         bool hit_eos = false;
         push_emitted_token(rs, next_tok, /*from_draft=*/false, hit_eos);
         rs->pending_tok = next_tok;
@@ -1800,7 +2063,8 @@ void MuseEngineBackend::run_mixed_step(WorkerContext& ctx,
     for (size_t e = B_d; e < num_emit; ++e) {
         const int32_t p_idx = emit_to_pf[e];
         if (p_idx >= 0) {
-            pf_emitted_tok[static_cast<size_t>(p_idx)] = host_buf_.out_token_ids.get()[e];
+            pf_emitted_tok[static_cast<size_t>(p_idx)] =
+                resolve_emitted_token(e, *pf_states[static_cast<size_t>(p_idx)]);
             pf_has_emitted[static_cast<size_t>(p_idx)] = 1u;
         }
     }
@@ -2156,7 +2420,7 @@ void MuseEngineBackend::run_prefill_group(WorkerContext& ctx,
                    muse_dflash_can_use_spec_decode(
                        true, ctx.dflash_block_size, false,
                        r->req.max_tokens > r->emitted ? (r->req.max_tokens - r->emitted) : 0u,
-                       r->next_decode_pos, pool_cfg_.max_seq_len);
+                       r->next_decode_pos, r->verify_limit);
         })) {
         const auto& vio = engine_->dflash_verify_io();
         ++df_epoch_;
@@ -2996,7 +3260,7 @@ void MuseEngineBackend::dispatch_decode_step(WorkerContext& ctx,
                                             rs->penalties_active,
                                             remaining,
                                             rs->next_decode_pos,
-                                            pool_cfg_.max_seq_len);
+                                            rs->verify_limit);
         if (eligible) {
             df_batch.push_back(rs);
         } else {
@@ -3056,13 +3320,7 @@ void MuseEngineBackend::fail_all_on_worker_error(WorkerContext& ctx,
     idle_cv_.notify_all();
 }
 
-void MuseEngineBackend::worker_loop() {
-    WorkerContext ctx(
-        make_muse_scheduler_config(cfg_, engine_cfg_, effective_graph_buckets_),
-        engine_->primary_stream(),
-        engine_->has_dflash2(),
-        engine_->has_dflash2() ? engine_->dflash_block_size() : 0u);
-
+void MuseEngineBackend::worker_loop(WorkerContext& ctx) {
     try {
         while (true) {
             // 1. Wait for work / handle queue full rejection (排队过满时暂时拒收), pause, reset, and stop.

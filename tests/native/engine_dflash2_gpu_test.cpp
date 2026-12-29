@@ -147,7 +147,333 @@ void check_topk_verify(cudaStream_t stream) {
                     "top-k verify batch " + std::to_string(b) + " slot " + std::to_string(map[b]));
         }
     }
-    std::cout << "[PASS] DFlash2 top-k verification, sparse, one-hot and direct-slot drafts\n";
+
+    // Exact FP64 Block Verification reference matching dflash_verify_stochastic_from_topk_kernel
+    // for any draft length gamma in [0..7], mixed greedy/stochastic lanes, and sparse/direct slots.
+    auto verify_lane_cpu_ref = [&](const float* vals, const int32_t* ids, const int32_t* drafts,
+                                   const int32_t* cands, const float* probs, float temp,
+                                   int req_k, float top_p, const double* u_acc, const double* u_samp,
+                                   int b, int batch_stride, int gamma, int k_max) {
+        const int eff_k = (temp <= 0.0f) ? 1 : ((req_k > 0 && req_k < k_max) ? req_k : k_max);
+        double p_tbl[kEngineDFlash2MaxBlockSize][64]{};
+        int32_t id_tbl[kEngineDFlash2MaxBlockSize][64]{};
+        int ak_tbl[kEngineDFlash2MaxBlockSize]{};
+        float q_tbl[kEngineDFlash2MaxDraftLen][64]{};
+        double draft_p[kEngineDFlash2MaxDraftLen]{};
+        float draft_q[kEngineDFlash2MaxDraftLen]{};
+
+        for (int s = 0; s <= gamma; ++s) {
+            const size_t off = (static_cast<size_t>(s) * static_cast<size_t>(batch_stride) +
+                                static_cast<size_t>(b)) * static_cast<size_t>(k_max);
+            ak_tbl[s] = dflash_target_topk_row_cpu(
+                std::span<const float>(vals + off, static_cast<size_t>(eff_k)),
+                std::span<const int32_t>(ids + off, static_cast<size_t>(eff_k)),
+                temp, top_p, p_tbl[s], id_tbl[s]);
+            if (s < gamma) {
+                const int32_t dtok = drafts[static_cast<size_t>(b) * static_cast<size_t>(gamma) +
+                                            static_cast<size_t>(s)];
+                const int ak = ak_tbl[s];
+                double dp = 0.0;
+                for (int i = 0; i < ak; ++i) {
+                    if (id_tbl[s][i] == dtok) {
+                        dp = p_tbl[s][i];
+                        break;
+                    }
+                }
+                draft_p[s] = dp;
+                auto lookup_q = [&](int32_t tok) -> float {
+                    if (!cands || !probs) return (tok == dtok) ? 1.0f : 0.0f;
+                    const size_t row_base =
+                        (static_cast<size_t>(b) * static_cast<size_t>(gamma) +
+                         static_cast<size_t>(s)) * static_cast<size_t>(N);
+                    for (int c = 0; c < N; ++c) {
+                        if (cands[row_base + static_cast<size_t>(c)] == tok) {
+                            const float v = probs[row_base + static_cast<size_t>(c)];
+                            return (std::isfinite(v) && v > 0.0f && v <= 1.0f) ? v : 0.0f;
+                        }
+                    }
+                    return 0.0f;
+                };
+                draft_q[s] = lookup_q(dtok);
+                for (int i = 0; i < ak; ++i) {
+                    q_tbl[s][i] = lookup_q(id_tbl[s][i]);
+                }
+            }
+        }
+
+        auto clamp_u = [](double u) -> double {
+            if (std::isnan(u) || u < 0.0) return 0.0;
+            if (u >= 1.0) return 0.9999999999999999;
+            return u;
+        };
+        auto residual_mass = [&](int row, double scale) -> double {
+            double R = 0.0;
+            for (int i = 0; i < ak_tbl[row]; ++i) {
+                const double diff = scale * p_tbl[row][i] - static_cast<double>(q_tbl[row][i]);
+                if (diff > 0.0) R += diff;
+            }
+            return R;
+        };
+
+        double r[kEngineDFlash2MaxBlockSize]{};
+        r[0] = 1.0;
+        for (int s = 1; s <= gamma; ++s) {
+            const double qs = static_cast<double>(draft_q[s - 1]);
+            r[s] = (qs > 0.0) ? std::fmin(r[s - 1] * (draft_p[s - 1] / qs), 1.0) : 0.0;
+        }
+        int k = 0;
+        double residual_scale = 1.0;
+        double cached_R = -1.0;
+        for (int s = gamma; s >= 1; --s) {
+            const double rs = r[s];
+            const double coin = clamp_u(u_acc[static_cast<size_t>(b) * static_cast<size_t>(gamma) +
+                                              static_cast<size_t>(s - 1)]);
+            if (rs <= 0.0 || coin >= rs) continue;
+            if (s == gamma) {
+                k = gamma;
+                residual_scale = rs;
+                break;
+            }
+            if (rs >= 1.0) {
+                k = s;
+                residual_scale = 1.0;
+                cached_R = -1.0;
+                break;
+            }
+            const double R = residual_mass(s, rs);
+            const double accept_prob = (R > 0.0) ? (R / (R + 1.0 - rs)) : 0.0;
+            if (coin < accept_prob) {
+                k = s;
+                residual_scale = rs;
+                cached_R = R;
+                break;
+            }
+        }
+
+        const double u_fin = clamp_u(u_samp[static_cast<size_t>(b) * static_cast<size_t>(gamma + 1) +
+                                            static_cast<size_t>(k)]);
+        auto sample_pure_p = [&]() -> int32_t {
+            int32_t last_nz = id_tbl[k][0];
+            double cdf = 0.0;
+            for (int i = 0; i < ak_tbl[k]; ++i) {
+                if (p_tbl[k][i] > 0.0) {
+                    last_nz = id_tbl[k][i];
+                    cdf += p_tbl[k][i];
+                    if (cdf > u_fin) return last_nz;
+                }
+            }
+            return last_nz;
+        };
+        int32_t emitted = id_tbl[k][0];
+        if (k == gamma || temp <= 0.0f || eff_k <= 1) {
+            emitted = sample_pure_p();
+        } else {
+            const double Z = (cached_R >= 0.0) ? cached_R : residual_mass(k, residual_scale);
+            if (Z > 0.0) {
+                const double thresh = u_fin * Z;
+                int32_t last_nz = id_tbl[k][0];
+                double cdf = 0.0;
+                bool picked = false;
+                for (int i = 0; i < ak_tbl[k]; ++i) {
+                    const double wi = std::fmax(
+                        residual_scale * p_tbl[k][i] - static_cast<double>(q_tbl[k][i]), 0.0);
+                    if (wi > 0.0) {
+                        last_nz = id_tbl[k][i];
+                        cdf += wi;
+                        if (cdf > thresh) {
+                            emitted = last_nz;
+                            picked = true;
+                            break;
+                        }
+                    }
+                }
+                if (!picked) emitted = last_nz;
+            } else {
+                emitted = sample_pure_p();
+            }
+        }
+
+        DFlash2VerifyDeviceOutput ref{};
+        ref.drafted = gamma;
+        ref.accepted = k;
+        ref.rejected = gamma - k;
+        ref.needs_rollback = (k < gamma) ? 1 : 0;
+        ref.emitted_token = emitted;
+        for (int i = 0; i < static_cast<int>(kEngineDFlash2MaxBlockSize); ++i) {
+            if (i < k) {
+                ref.committed_tokens[i] =
+                    drafts[static_cast<size_t>(b) * static_cast<size_t>(gamma) +
+                           static_cast<size_t>(i)];
+            } else if (i == k) {
+                ref.committed_tokens[i] = emitted;
+            } else {
+                ref.committed_tokens[i] = 0;
+            }
+        }
+        return ref;
+    };
+
+    // Mixed-width / ragged draft-count boundary checks: gamma in {0, 1, 3, 7},
+    // covering AR lanes (gamma=0), short tails (gamma=1), standard (gamma=3), and full (gamma=7).
+    auto check_gamma_batch = [&](int batch_b, int gamma, bool use_direct_slots,
+                                 const std::string& tag) {
+        constexpr int kW = 64;
+        constexpr int kSlots = 8;
+        const int steps = gamma + 1;
+        std::vector<float> vals(static_cast<size_t>(steps * batch_b * kW));
+        std::vector<int32_t> ids(static_cast<size_t>(steps * batch_b * kW));
+        std::vector<int32_t> drafts(static_cast<size_t>(std::max(1, batch_b * gamma)));
+        std::vector<int32_t> cands(static_cast<size_t>(std::max(1, batch_b * gamma * N)), -1);
+        std::vector<float> probs(static_cast<size_t>(std::max(1, batch_b * gamma * N)), 0.0f);
+        std::vector<int32_t> slots(static_cast<size_t>(batch_b), 0);
+        std::vector<int32_t> slot_ids(static_cast<size_t>(kSlots * stride), -1);
+        std::vector<float> slot_probs(static_cast<size_t>(kSlots * stride), 0.0f);
+        std::vector<float> temps(static_cast<size_t>(batch_b));
+        std::vector<int32_t> ks(static_cast<size_t>(batch_b));
+        std::vector<float> ps(static_cast<size_t>(batch_b));
+        std::vector<int32_t> starts(static_cast<size_t>(batch_b));
+        std::vector<double> u_acc(static_cast<size_t>(std::max(1, batch_b * gamma)));
+        std::vector<double> u_samp(static_cast<size_t>(batch_b * steps));
+
+        std::mt19937_64 rng(0xD5A20000ULL + static_cast<uint64_t>(gamma * 97 + batch_b * 13));
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const float temp_pool[4] = {0.0f, 0.7f, 1.0f, 1.25f};
+        const int32_t k_pool[4] = {64, 20, 32, 12};
+        const float p_pool[4] = {1.0f, 0.95f, 0.85f, 0.55f};
+
+        for (int b = 0; b < batch_b; ++b) {
+            temps[static_cast<size_t>(b)] = temp_pool[b % 4];
+            ks[static_cast<size_t>(b)] = k_pool[b % 4];
+            ps[static_cast<size_t>(b)] = p_pool[b % 4];
+            starts[static_cast<size_t>(b)] = 10 + 7 * b;
+            slots[static_cast<size_t>(b)] = (b == batch_b - 1 && use_direct_slots) ? -1 : ((b * 3 + 1) % kSlots);
+            for (int s = 0; s < steps; ++s) {
+                const size_t off = (static_cast<size_t>(s) * static_cast<size_t>(batch_b) +
+                                    static_cast<size_t>(b)) * static_cast<size_t>(kW);
+                for (int i = 0; i < kW; ++i) {
+                    ids[off + static_cast<size_t>(i)] = 500 * (s + 1) + 100 * b + i;
+                    vals[off + static_cast<size_t>(i)] = 3.0f - 0.14f * static_cast<float>(i);
+                }
+                u_samp[static_cast<size_t>(b * steps + s)] = u01(rng);
+            }
+            for (int s = 0; s < gamma; ++s) {
+                const int pick_rank = (b + s) % 5;
+                const int32_t dtok = 500 * (s + 1) + 100 * b + pick_rank;
+                drafts[static_cast<size_t>(b * gamma + s)] = dtok;
+                u_acc[static_cast<size_t>(b * gamma + s)] = u01(rng);
+                const size_t cb = static_cast<size_t>((b * gamma + s) * N);
+                // Populate 4-entry sparse proposal summing to 1.0 on exact 2^-24 multiples.
+                const float q4[4] = {0.5f, 0.25f, 0.125f, 0.125f};
+                for (int c = 0; c < 4; ++c) {
+                    const int32_t cid = 500 * (s + 1) + 100 * b + ((pick_rank + c) % 6);
+                    cands[cb + static_cast<size_t>(c)] = cid;
+                    probs[cb + static_cast<size_t>(c)] = q4[c];
+                }
+                const int sl = slots[static_cast<size_t>(b)];
+                if (use_direct_slots && sl >= 0 && sl < kSlots) {
+                    const size_t sb =
+                        static_cast<size_t>(sl * stride + s * N);
+                    std::copy_n(cands.data() + cb, N, slot_ids.data() + sb);
+                    std::copy_n(probs.data() + cb, N, slot_probs.data() + sb);
+                }
+            }
+        }
+        // In direct-slot mode, zero out compact cands/probs for any invalid slot to match kernel contract.
+        if (use_direct_slots && gamma > 0) {
+            for (int b = 0; b < batch_b; ++b) {
+                if (slots[static_cast<size_t>(b)] < 0 || slots[static_cast<size_t>(b)] >= kSlots) {
+                    std::fill_n(cands.data() + static_cast<size_t>(b * gamma * N), gamma * N, 0);
+                    std::fill_n(probs.data() + static_cast<size_t>(b * gamma * N), gamma * N, 0.0f);
+                }
+            }
+        }
+
+        q4::Buffer<float> d_vals(vals.size()), d_temps(temps.size()), d_ps(ps.size());
+        q4::Buffer<int32_t> d_ids(ids.size()), d_drafts(drafts.size()), d_ks(ks.size()),
+            d_starts(starts.size()), d_counts(batch_b), d_accepted(batch_b),
+            d_anchors(batch_b), d_prefixes(batch_b);
+        q4::Buffer<int32_t> d_cands(use_direct_slots ? slot_ids.size() : cands.size());
+        q4::Buffer<float> d_probs(use_direct_slots ? slot_probs.size() : probs.size());
+        q4::Buffer<int32_t> d_slots(slots.size());
+        q4::Buffer<double> d_uacc(u_acc.size()), d_usamp(u_samp.size());
+        q4::Buffer<DFlash2VerifyDeviceOutput> d_res(batch_b);
+
+        Q4_CHECK(cudaMemcpyAsync(d_vals.ptr, vals.data(), d_vals.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_ids.ptr, ids.data(), d_ids.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_drafts.ptr, drafts.data(), d_drafts.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_temps.ptr, temps.data(), d_temps.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_ks.ptr, ks.data(), d_ks.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_ps.ptr, ps.data(), d_ps.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_starts.ptr, starts.data(), d_starts.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_uacc.ptr, u_acc.data(), d_uacc.bytes(), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(d_usamp.ptr, u_samp.data(), d_usamp.bytes(), cudaMemcpyHostToDevice, stream));
+        if (use_direct_slots) {
+            Q4_CHECK(cudaMemcpyAsync(d_cands.ptr, slot_ids.data(), d_cands.bytes(), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(d_probs.ptr, slot_probs.data(), d_probs.bytes(), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(d_slots.ptr, slots.data(), d_slots.bytes(), cudaMemcpyHostToDevice, stream));
+        } else {
+            Q4_CHECK(cudaMemcpyAsync(d_cands.ptr, cands.data(), d_cands.bytes(), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(d_probs.ptr, probs.data(), d_probs.bytes(), cudaMemcpyHostToDevice, stream));
+        }
+
+        launch_dflash_verify_topk_test(
+            d_vals.ptr, d_ids.ptr, d_drafts.ptr,
+            gamma > 0 ? d_cands.ptr : nullptr,
+            gamma > 0 ? d_probs.ptr : nullptr,
+            d_temps.ptr, d_ks.ptr, d_ps.ptr, d_uacc.ptr, d_usamp.ptr,
+            batch_b, gamma, kW, d_starts.ptr, d_res.ptr,
+            d_counts.ptr, d_accepted.ptr, d_anchors.ptr, d_prefixes.ptr, stream,
+            (use_direct_slots && gamma > 0) ? d_slots.ptr : nullptr,
+            (use_direct_slots && gamma > 0) ? kSlots : 0);
+
+        std::vector<DFlash2VerifyDeviceOutput> h_res(static_cast<size_t>(batch_b));
+        std::vector<int32_t> h_counts(static_cast<size_t>(batch_b)),
+            h_acc(static_cast<size_t>(batch_b)),
+            h_anch(static_cast<size_t>(batch_b)),
+            h_pref(static_cast<size_t>(batch_b));
+        Q4_CHECK(cudaMemcpyAsync(h_res.data(), d_res.ptr, d_res.bytes(), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(h_counts.data(), d_counts.ptr, d_counts.bytes(), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(h_acc.data(), d_accepted.ptr, d_accepted.bytes(), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(h_anch.data(), d_anchors.ptr, d_anchors.bytes(), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(h_pref.data(), d_prefixes.ptr, d_prefixes.bytes(), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaStreamSynchronize(stream));
+
+        for (int b = 0; b < batch_b; ++b) {
+            const auto ref = verify_lane_cpu_ref(
+                vals.data(), ids.data(), drafts.data(),
+                gamma > 0 ? cands.data() : nullptr,
+                gamma > 0 ? probs.data() : nullptr,
+                temps[static_cast<size_t>(b)], ks[static_cast<size_t>(b)],
+                ps[static_cast<size_t>(b)], u_acc.data(), u_samp.data(),
+                b, batch_b, gamma, kW);
+            const auto& r = h_res[static_cast<size_t>(b)];
+            const std::string where = tag + " lane=" + std::to_string(b);
+            require(r.drafted == ref.drafted && r.accepted == ref.accepted &&
+                        r.rejected == ref.rejected && r.needs_rollback == ref.needs_rollback &&
+                        r.emitted_token == ref.emitted_token &&
+                        h_counts[static_cast<size_t>(b)] == ref.accepted + 1 &&
+                        h_acc[static_cast<size_t>(b)] == ref.accepted &&
+                        h_anch[static_cast<size_t>(b)] == ref.emitted_token &&
+                        h_pref[static_cast<size_t>(b)] == starts[static_cast<size_t>(b)] + ref.accepted + 1,
+                    where + " mismatch vs FP64 Block Verification reference");
+            for (int i = 0; i < static_cast<int>(kEngineDFlash2MaxBlockSize); ++i) {
+                require(r.committed_tokens[i] == ref.committed_tokens[i],
+                        where + " committed_tokens[" + std::to_string(i) + "] mismatch");
+            }
+        }
+    };
+
+    check_gamma_batch(4, 0, false, "ar_gamma0_b4");
+    check_gamma_batch(6, 1, false, "short_gamma1_b6_compact");
+    check_gamma_batch(6, 1, true, "short_gamma1_b6_direct");
+    check_gamma_batch(5, 3, true, "mid_gamma3_b5_direct");
+    check_gamma_batch(4, 7, false, "full_gamma7_b4_compact");
+    check_gamma_batch(4, 7, true, "full_gamma7_b4_direct");
+    // Heterogeneous ragged-width per-lane check: gamma_b in {0, 1, 3, 7}.
+    for (int g : {0, 1, 3, 7}) {
+        check_gamma_batch(1, g, false, "ragged_lane_gamma" + std::to_string(g));
+    }
+    std::cout << "[PASS] DFlash2 top-k verification, sparse, one-hot, direct-slot, and mixed-width gamma={0,1,3,7}\n";
 }
 
 void check_top16_merge(cudaStream_t stream) {
@@ -273,7 +599,7 @@ void check_selector_nucleus(cudaStream_t stream) {
         Q4_CHECK(cudaMemcpyAsync(ea.data(), de.ptr, de.bytes(), cudaMemcpyDeviceToHost, stream));
         Q4_CHECK(cudaStreamSynchronize(stream));
     };
-    for (int gamma : {3, 7}) {
+    for (int gamma : {1, 3, 7}) {
         for (int batch = 1; batch <= 8; ++batch) {
             run(batch, gamma);
             for (int b = 0; b < batch; ++b) {
@@ -331,7 +657,58 @@ void check_selector_nucleus(cudaStream_t stream) {
         }
     }
     require(std::equal(ea.begin(), ea.begin() + 3, accept), "selector exact expected accept");
-    std::cout << "[PASS] DFlash2 selector T=1 p=.95 B=1..8 gamma=3,7\n";
+
+    // Mixed greedy + stochastic temperatures/top_ps across lanes at short tail gamma=1 and gamma=3.
+    {
+        const float mix_temps[4] = {0.0f, 0.7f, 1.0f, 1.25f};
+        const float mix_top_ps[4] = {1.0f, 0.8f, 0.95f, 0.5f};
+        for (int b = 0; b < 4; ++b) {
+            temps[static_cast<size_t>(b)] = mix_temps[b];
+            top_ps[static_cast<size_t>(b)] = mix_top_ps[b];
+        }
+        for (int r = 0; r < 12; ++r) {
+            hp[static_cast<size_t>(r * rank)] = (r & 1) ? 0x3f80 : 0;
+            uniforms[static_cast<size_t>(r)] = 0.17 * static_cast<double>((r % 5) + 1);
+            for (int c = 0; c < k; ++c) {
+                scores[static_cast<size_t>(r * k + c)] = 1.5f - 0.19f * static_cast<float>((c * 3 + r) % k);
+            }
+        }
+        upload(dh, hp);
+        upload(dv, scores);
+        upload(dtemp, temps);
+        upload(dtop, top_ps);
+        upload(du, uniforms);
+        for (int gamma : {1, 3}) {
+            run(4, gamma);
+            for (int b = 0; b < 4; ++b) {
+                const int row = b * gamma;
+                std::vector<int32_t> want(static_cast<size_t>(gamma));
+                std::vector<float> q(static_cast<size_t>(gamma * k));
+                float expected = 0.0f;
+                const bool lane_greedy = !(temps[static_cast<size_t>(b)] > 0.0f);
+                dflash2_candidate_selector_cpu(
+                    std::span<const uint16_t>(hp).subspan(static_cast<size_t>(row * rank)),
+                    std::span<const int32_t>(ids).subspan(static_cast<size_t>(row * k)),
+                    std::span<const float>(scores).subspan(static_cast<size_t>(row * k)),
+                    pred, succ, anchors[static_cast<size_t>(b)],
+                    static_cast<size_t>(gamma), lane_greedy, temps[static_cast<size_t>(b)],
+                    std::span<const double>(uniforms).subspan(static_cast<size_t>(row)),
+                    want, q, k, rank, k, top_ps[static_cast<size_t>(b)], &expected);
+                const auto label = "mixed-temp selector gamma=" + std::to_string(gamma) +
+                                   " lane=" + std::to_string(b);
+                require(std::equal(want.begin(), want.end(), tokens.begin() + row), label + " token");
+                require(std::equal(q.begin(), q.end(), probs.begin() + row * k), label + " distribution");
+                require(std::fabs(ea[static_cast<size_t>(b)] - expected) < 1e-5f, label + " expected accept");
+                if (!lane_greedy) {
+                    for (int r = row; r < row + gamma; ++r) {
+                        check_draft_draw(ids.data() + r * k, probs.data() + r * k,
+                                         uniforms[static_cast<size_t>(r)], tokens[static_cast<size_t>(r)]);
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] DFlash2 selector T=1 p=.95 B=1..8 gamma=1,3,7 + mixed-temp boundary\n";
 }
 
 void pread_all(int fd, size_t off, std::span<std::byte> out) {

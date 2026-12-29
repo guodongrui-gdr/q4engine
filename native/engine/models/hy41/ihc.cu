@@ -49,6 +49,37 @@ inline bool is_aligned_32(const void* ptr) noexcept {
 // 可变缓冲区读取统一使用 asm volatile + "memory" 屏障，确保编译器不会将读取
 // 提前到 pdl_wait_primary() 之前；全局写回统一使用正常写回存储，禁止优先淘汰缓存写回。
 // ----------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t ld_global_en_u32(const void* ptr) {
+    uint32_t v;
+    asm volatile("ld.global.L1::evict_normal.u32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(ptr)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_global_nc_u32(const void* ptr) {
+    uint32_t v;
+    asm("ld.global.nc.u32 %0, [%1];"
+        : "=r"(v)
+        : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float2 ld_fn_f2_evict_first(const float2* ptr) {
+    float2 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm("ld.global.nc.L2::128B.v2.f32 {%0, %1}, [%2];"
+        : "=f"(v.x), "=f"(v.y)
+        : "l"(ptr));
+#else
+    asm("ld.global.nc.v2.f32 {%0, %1}, [%2];"
+        : "=f"(v.x), "=f"(v.y)
+        : "l"(ptr));
+#endif
+    return v;
+}
+
 __device__ __forceinline__ float ld_global_en_f32(const float* ptr) {
     float v;
     asm volatile("ld.global.L1::evict_normal.f32 %0, [%1];"
@@ -790,9 +821,10 @@ void ihc_pre_collapse_hc4_tiled_splitk_stage1_kernel(
 
 // 1b. Split-K 第二阶段：合并归约分片 + 4 路合流 + 可选融合 T5 RMSNorm。
 // grid = (T), block = 192（每线程负责 16 个 BF16 元素，单趟覆盖 H=3072）。
-// 由于第一阶段在触发本核函数提前启动前已完成前序同步且只读 hidden_streams，
-// 本核函数可在等待第一阶段写回部分和之前预先加载 4 路 hidden_streams 与 norm_weight。
-template <bool kFuseRmsNorm, bool kHasNormWeight, bool kUseV8>
+// 当 kWaitBeforeLoadStreams 为 false 时，第一阶段只读 hidden_streams，因此可在等待前序完成前
+// 预先加载 4 路 hidden_streams；当 kWaitBeforeLoadStreams 为 true（融合后置写回路径）时，
+// 第一阶段会更新 hidden_streams，必须先完成前序网格同步再读取。
+template <bool kFuseRmsNorm, bool kHasNormWeight, bool kUseV8, bool kWaitBeforeLoadStreams = false>
 __global__ __launch_bounds__(192)
 void ihc_pre_collapse_splitk_stage2_kernel(
     const __nv_bfloat16* __restrict__ hidden_streams,
@@ -810,8 +842,7 @@ void ihc_pre_collapse_splitk_stage2_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    // 提前预取不可变的归一化权重、超连接标量参数与只读的 4 路隐藏流，
-    // 让 24 KiB 隐藏流读取与第一阶段归约完全重叠。
+    // 提前预取不可变的归一化权重与超连接标量参数。
     uint4 w_lo = make_uint4(0u, 0u, 0u, 0u);
     uint4 w_hi = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (kFuseRmsNorm && kHasNormWeight) {
@@ -832,29 +863,39 @@ void ihc_pre_collapse_splitk_stage2_kernel(
 
     const __nv_bfloat16* hs_row = hidden_streams + t * 12288;
     uint4 a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi;
-    if constexpr (kUseV8) {
-        const int off = tid * 16;
-        ld_global_en_u4x2(hs_row + 0 * 3072 + off, a0_lo, a0_hi);
-        ld_global_en_u4x2(hs_row + 1 * 3072 + off, a1_lo, a1_hi);
-        ld_global_en_u4x2(hs_row + 2 * 3072 + off, a2_lo, a2_hi);
-        ld_global_en_u4x2(hs_row + 3 * 3072 + off, a3_lo, a3_hi);
-    } else {
-        const uint4* s0 = reinterpret_cast<const uint4*>(hs_row);
-        const uint4* s1 = s0 + 384;
-        const uint4* s2 = s1 + 384;
-        const uint4* s3 = s2 + 384;
-        a0_lo = ld_global_en_u4(s0 + tid);
-        a1_lo = ld_global_en_u4(s1 + tid);
-        a2_lo = ld_global_en_u4(s2 + tid);
-        a3_lo = ld_global_en_u4(s3 + tid);
-        a0_hi = ld_global_en_u4(s0 + tid + 192);
-        a1_hi = ld_global_en_u4(s1 + tid + 192);
-        a2_hi = ld_global_en_u4(s2 + tid + 192);
-        a3_hi = ld_global_en_u4(s3 + tid + 192);
+    auto load_streams = [&]() {
+        if constexpr (kUseV8) {
+            const int off = tid * 16;
+            ld_global_en_u4x2(hs_row + 0 * 3072 + off, a0_lo, a0_hi);
+            ld_global_en_u4x2(hs_row + 1 * 3072 + off, a1_lo, a1_hi);
+            ld_global_en_u4x2(hs_row + 2 * 3072 + off, a2_lo, a2_hi);
+            ld_global_en_u4x2(hs_row + 3 * 3072 + off, a3_lo, a3_hi);
+        } else {
+            const uint4* s0 = reinterpret_cast<const uint4*>(hs_row);
+            const uint4* s1 = s0 + 384;
+            const uint4* s2 = s1 + 384;
+            const uint4* s3 = s2 + 384;
+            a0_lo = ld_global_en_u4(s0 + tid);
+            a1_lo = ld_global_en_u4(s1 + tid);
+            a2_lo = ld_global_en_u4(s2 + tid);
+            a3_lo = ld_global_en_u4(s3 + tid);
+            a0_hi = ld_global_en_u4(s0 + tid + 192);
+            a1_hi = ld_global_en_u4(s1 + tid + 192);
+            a2_hi = ld_global_en_u4(s2 + tid + 192);
+            a3_hi = ld_global_en_u4(s3 + tid + 192);
+        }
+    };
+
+    if constexpr (!kWaitBeforeLoadStreams) {
+        load_streams();
     }
 
     ::q4::engine::pdl_wait_primary();
     ::q4::engine::pdl_trigger_launch();
+
+    if constexpr (kWaitBeforeLoadStreams) {
+        load_streams();
+    }
 
     __shared__ float smem_totals[9];
     __shared__ float smem6[6];
@@ -864,11 +905,17 @@ void ihc_pre_collapse_splitk_stage2_kernel(
     const int64_t base_slot = t * split_k;
     {
         float acc = 0.0f;
-        if (lane < split_k) {
-            acc += ld_global_en_f32(&g_ihc_splitk_partials[warp][base_slot + lane]);
-        }
-        if (lane + 32 < split_k) {
-            acc += ld_global_en_f32(&g_ihc_splitk_partials[warp][base_slot + lane + 32]);
+        if constexpr (kWaitBeforeLoadStreams) {
+            for (int idx = lane; idx < split_k; idx += 32) {
+                acc += ld_global_en_f32(&g_ihc_splitk_partials[warp][base_slot + idx]);
+            }
+        } else {
+            if (lane < split_k) {
+                acc += ld_global_en_f32(&g_ihc_splitk_partials[warp][base_slot + lane]);
+            }
+            if (lane + 32 < split_k) {
+                acc += ld_global_en_f32(&g_ihc_splitk_partials[warp][base_slot + lane + 32]);
+            }
         }
         acc = ::q4::engine::warp_reduce_sum_f32(acc);
         if (lane == 0) {
@@ -879,11 +926,17 @@ void ihc_pre_collapse_splitk_stage2_kernel(
         const int r = warp + 6;
         float acc = 0.0f;
         if (warp < 3) {
-            if (lane < split_k) {
-                acc += ld_global_en_f32(&g_ihc_splitk_partials[r][base_slot + lane]);
-            }
-            if (lane + 32 < split_k) {
-                acc += ld_global_en_f32(&g_ihc_splitk_partials[r][base_slot + lane + 32]);
+            if constexpr (kWaitBeforeLoadStreams) {
+                for (int idx = lane; idx < split_k; idx += 32) {
+                    acc += ld_global_en_f32(&g_ihc_splitk_partials[r][base_slot + idx]);
+                }
+            } else {
+                if (lane < split_k) {
+                    acc += ld_global_en_f32(&g_ihc_splitk_partials[r][base_slot + lane]);
+                }
+                if (lane + 32 < split_k) {
+                    acc += ld_global_en_f32(&g_ihc_splitk_partials[r][base_slot + lane + 32]);
+                }
             }
         }
         acc = ::q4::engine::warp_reduce_sum_f32(acc);
@@ -1838,6 +1891,452 @@ void ihc_post_add_generic_kernel(
         const float r = __bfloat162float(res_tok[idx]);
         out_tok[idx] = __float2bfloat16_rn(fmaf(pw[c], b, r));
     }
+}
+
+// ============================================================================
+// 2e. 融合 [当前分支 post_norm_add] + [下一分支 pre_collapse_rmsnorm] 核函数
+//
+// 针对 H = 3072, C = 4 且 32 字节对齐的 Hy4.1 热路径，按批量大小分为三档：
+//   - T = 1        : 192 块 Split-K 第一阶段 + 第二阶段（铺满 188 SM，无原地写回竞争）
+//   - T = 2..15    : (sk, T) Split-K 第一阶段 + 第二阶段（省去后置核函数发射与重读）
+//   - T = 16..128  : 单核单 token 192 线程全寄存器驻留（单次发射，4 路新流零重读）
+//   - T >= 129     : 单核 4-token 分块（40 KiB 静态共享内存，4 倍权重复用，零溢出）
+// 所有路径均保持严格 FP32 中间计算与拆开执行完全一致的 BF16 舍入边界，
+// 并原生支持 out_streams == residual_streams 与 next_post_weights_out == post_weights。
+// ============================================================================
+
+// T = 1 融合 Split-K 第一阶段：grid = (192, 1), block = 64（2 个 warp）。
+// 每块独占 64 个连续元素（128 字节），彻底避免原地更新 out_streams 时的块间读写竞争，
+// 同时让 192 个线程块铺满全部流处理器并行读取 384 KiB next_hc_fn。
+template <bool kHasAdd>
+__global__ __launch_bounds__(64)
+void ihc_post_norm_add_pre_collapse_splitk_t1_stage1_kernel(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* __restrict__ branch_out,
+    const __nv_bfloat16* __restrict__ add_in,
+    const __nv_bfloat16* __restrict__ post_norm_weight,
+    const float* __restrict__ post_weights,
+    __nv_bfloat16* out_streams,
+    const float* __restrict__ next_hc_fn,
+    float rms_eps) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int stream_c = (s < 48) ? 0 : (s < 96) ? 1 : (s < 144) ? 2 : 3;
+    const int col_chunk64 = s - stream_c * 48;
+    const int col_pair = col_chunk64 * 32 + lane;
+    const int out_pair = s * 32 + lane;
+
+    constexpr int64_t kFnRowF2 = 12288 / 2; // 6144
+    const float2* fn_f2 = reinterpret_cast<const float2*>(next_hc_fn);
+    const int r_base = warp * 4;
+    const int64_t f2_off = static_cast<int64_t>(out_pair);
+
+    // 等待前序核函数完成前，预先拉取本块 8 行不可变 next_hc_fn 权重与本片归一化权重。
+    const float2 w0 = ld_fn_f2_evict_first(fn_f2 + static_cast<int64_t>(r_base + 0) * kFnRowF2 + f2_off);
+    const float2 w1 = ld_fn_f2_evict_first(fn_f2 + static_cast<int64_t>(r_base + 1) * kFnRowF2 + f2_off);
+    const float2 w2 = ld_fn_f2_evict_first(fn_f2 + static_cast<int64_t>(r_base + 2) * kFnRowF2 + f2_off);
+    const float2 w3 = ld_fn_f2_evict_first(fn_f2 + static_cast<int64_t>(r_base + 3) * kFnRowF2 + f2_off);
+    uint32_t w_post_pair = 0u;
+    if (warp == 0) {
+        w_post_pair = ld_global_nc_u32(
+            reinterpret_cast<const uint32_t*>(post_norm_weight) + col_pair);
+    }
+
+    ::q4::engine::pdl_wait_primary();
+    ::q4::engine::pdl_trigger_launch();
+
+    // 两个 warp（64 线程）协同归约 6 KiB branch_out（+ 可选 add_in）的平方和。
+    const uint4* b_u4 = reinterpret_cast<const uint4*>(branch_out);
+    const uint4* a_u4 = kHasAdd ? reinterpret_cast<const uint4*>(add_in) : nullptr;
+    float sq_b = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int u4_i = i * 64 + tid;
+        uint4 bv = ld_global_en_u4(b_u4 + u4_i);
+        if constexpr (kHasAdd) {
+            bv = add_u4_bf16(bv, ld_global_en_u4(a_u4 + u4_i));
+        }
+        sq_b += sum_sq_u4_bf16(bv);
+    }
+
+    __shared__ float smem2[2];
+    __shared__ uint32_t smem_x[32];
+    const float total_sq_b = block_reduce_sum_64(sq_b, smem2);
+    const float inv_rms_b = rsqrtf(fmaf(total_sq_b, 1.0f / 3072.0f, rms_eps));
+
+    if (warp == 0) {
+        uint32_t b_pair = ld_global_en_u32(
+            reinterpret_cast<const uint32_t*>(branch_out) + col_pair);
+        if constexpr (kHasAdd) {
+            b_pair = add_pair_bf16(
+                b_pair,
+                ld_global_en_u32(reinterpret_cast<const uint32_t*>(add_in) + col_pair));
+        }
+        const uint32_t n_pair = rmsnorm_pair_bf16<true>(b_pair, w_post_pair, inv_rms_b);
+        const float pw_c = ld_global_en_f32(post_weights + stream_c);
+        const uint32_t r_pair = ld_global_en_u32(
+            reinterpret_cast<const uint32_t*>(residual_streams) + out_pair);
+        const uint32_t x_pair = fma_pair_bf16(pw_c, n_pair, r_pair);
+        reinterpret_cast<uint32_t*>(out_streams)[out_pair] = x_pair;
+        smem_x[lane] = x_pair;
+    }
+    __syncthreads();
+
+    const uint32_t x_pair = smem_x[lane];
+    const float x0 = bf16_lo_f32(x_pair);
+    const float x1 = bf16_hi_f32(x_pair);
+    const float a0 = ::q4::engine::warp_reduce_sum_f32(fmaf(x1, w0.y, x0 * w0.x));
+    const float a1 = ::q4::engine::warp_reduce_sum_f32(fmaf(x1, w1.y, x0 * w1.x));
+    const float a2 = ::q4::engine::warp_reduce_sum_f32(fmaf(x1, w2.y, x0 * w2.x));
+    const float a3 = ::q4::engine::warp_reduce_sum_f32(fmaf(x1, w3.y, x0 * w3.x));
+    float sq_x = 0.0f;
+    if (warp == 0) {
+        sq_x = ::q4::engine::warp_reduce_sum_f32(fmaf(x1, x1, x0 * x0));
+    }
+
+    if (lane < 4) {
+        const float val = (lane == 0) ? a0 : (lane == 1) ? a1 : (lane == 2) ? a2 : a3;
+        g_ihc_splitk_partials[r_base + lane][s] = val;
+    } else if (warp == 0 && lane == 4) {
+        g_ihc_splitk_partials[8][s] = sq_x;
+    }
+}
+
+// T = 2..15 融合 Split-K 第一阶段：grid = (split_k, T), block = 32（每块 1 个 warp，零共享内存）。
+// 每个线程块独占本 token 的连续片段 [v_begin, v_end)，在寄存器中完成残差写回后立刻累计
+// next_hc_fn 8 行点积与平方和，省去单独后置写回核函数及其流重读。
+template <bool kHasAdd>
+__global__ __launch_bounds__(32)
+void ihc_post_norm_add_pre_collapse_splitk_stage1_kernel(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* __restrict__ branch_out,
+    const __nv_bfloat16* __restrict__ add_in,
+    const __nv_bfloat16* __restrict__ post_norm_weight,
+    const float* __restrict__ post_weights,
+    __nv_bfloat16* out_streams,
+    const float* __restrict__ next_hc_fn,
+    int split_k,
+    float rms_eps) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int64_t t = static_cast<int64_t>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+
+    constexpr int64_t kD = 12288;
+    constexpr int64_t kDVec8 = kD >> 3;   // 1536
+    constexpr int64_t kFnRowF4 = kD >> 2; // 3072
+    const int64_t chunk_vec8 = kDVec8 / split_k;
+    const int64_t v_begin = static_cast<int64_t>(s) * chunk_vec8;
+    const int64_t v_end = v_begin + chunk_vec8;
+
+    const float4* fn_f4 = reinterpret_cast<const float4*>(next_hc_fn);
+    float4 w0a_pref, w0b_pref;
+    ld_fn_f4x2<false, true>(fn_f4 + ((v_begin + lane) << 1), w0a_pref, w0b_pref);
+
+    ::q4::engine::pdl_wait_primary();
+    ::q4::engine::pdl_trigger_launch();
+
+    const uint4* b_u4 = reinterpret_cast<const uint4*>(branch_out + t * 3072);
+    const uint4* a_u4 = kHasAdd ? reinterpret_cast<const uint4*>(add_in + t * 3072) : nullptr;
+    const uint4* wp_u4 = reinterpret_cast<const uint4*>(post_norm_weight);
+
+    float sq_b = 0.0f;
+    #pragma unroll 4
+    for (int c_idx = 0; c_idx < 12; ++c_idx) {
+        const int u4_i = c_idx * 32 + lane;
+        uint4 bv = ld_global_en_u4(b_u4 + u4_i);
+        if constexpr (kHasAdd) {
+            bv = add_u4_bf16(bv, ld_global_en_u4(a_u4 + u4_i));
+        }
+        sq_b += sum_sq_u4_bf16(bv);
+    }
+    const float total_sq_b = ::q4::engine::warp_reduce_sum_f32(sq_b);
+    const float inv_rms_b = rsqrtf(fmaf(total_sq_b, 1.0f / 3072.0f, rms_eps));
+    const float4 pw = ld_global_en_f4(post_weights + t * 4);
+
+    const uint4* res_u4 = reinterpret_cast<const uint4*>(residual_streams + t * kD);
+    uint4* out_u4 = reinterpret_cast<uint4*>(out_streams + t * kD);
+
+    float sum_sq = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    for (int64_t v = v_begin + lane; v < v_end; v += 32) {
+        const int stream_c = (v < 384) ? 0 : (v < 768) ? 1 : (v < 1152) ? 2 : 3;
+        const int64_t col_u4 = v - static_cast<int64_t>(stream_c) * 384;
+        const float pw_c =
+            (stream_c == 0) ? pw.x : (stream_c == 1) ? pw.y : (stream_c == 2) ? pw.z : pw.w;
+
+        uint4 bv = ld_global_en_u4(b_u4 + col_u4);
+        if constexpr (kHasAdd) {
+            bv = add_u4_bf16(bv, ld_global_en_u4(a_u4 + col_u4));
+        }
+        const uint4 wv = ld_global_nc_u4(wp_u4 + col_u4);
+        const uint4 nv = rmsnorm_u4_bf16<true>(bv, wv, inv_rms_b);
+        const uint4 rv = ld_global_en_u4(res_u4 + v);
+        const uint4 hv = fma_u4_bf16(pw_c, nv, rv);
+        out_u4[v] = hv;
+
+        const float x0 = bf16_lo_f32(hv.x);
+        const float x1 = bf16_hi_f32(hv.x);
+        const float x2 = bf16_lo_f32(hv.y);
+        const float x3 = bf16_hi_f32(hv.y);
+        const float x4 = bf16_lo_f32(hv.z);
+        const float x5 = bf16_hi_f32(hv.z);
+        const float x6 = bf16_lo_f32(hv.w);
+        const float x7 = bf16_hi_f32(hv.w);
+
+        sum_sq = fmaf(x0, x0, sum_sq); sum_sq = fmaf(x1, x1, sum_sq);
+        sum_sq = fmaf(x2, x2, sum_sq); sum_sq = fmaf(x3, x3, sum_sq);
+        sum_sq = fmaf(x4, x4, sum_sq); sum_sq = fmaf(x5, x5, sum_sq);
+        sum_sq = fmaf(x6, x6, sum_sq); sum_sq = fmaf(x7, x7, sum_sq);
+
+        const int64_t f4_idx = v << 1;
+        float4 wa, wb;
+        if (v == v_begin + lane) {
+            wa = w0a_pref;
+            wb = w0b_pref;
+        } else {
+            ld_fn_f4x2<false, true>(fn_f4 + f4_idx, wa, wb);
+        }
+        acc0 = dot8_from_f4x2(acc0, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 1 * kFnRowF4 + f4_idx, wa, wb);
+        acc1 = dot8_from_f4x2(acc1, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 2 * kFnRowF4 + f4_idx, wa, wb);
+        acc2 = dot8_from_f4x2(acc2, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 3 * kFnRowF4 + f4_idx, wa, wb);
+        acc3 = dot8_from_f4x2(acc3, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 4 * kFnRowF4 + f4_idx, wa, wb);
+        acc4 = dot8_from_f4x2(acc4, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 5 * kFnRowF4 + f4_idx, wa, wb);
+        acc5 = dot8_from_f4x2(acc5, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 6 * kFnRowF4 + f4_idx, wa, wb);
+        acc6 = dot8_from_f4x2(acc6, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 7 * kFnRowF4 + f4_idx, wa, wb);
+        acc7 = dot8_from_f4x2(acc7, x0, x1, x2, x3, x4, x5, x6, x7, wa, wb);
+    }
+
+    acc0 = ::q4::engine::warp_reduce_sum_f32(acc0);
+    acc1 = ::q4::engine::warp_reduce_sum_f32(acc1);
+    acc2 = ::q4::engine::warp_reduce_sum_f32(acc2);
+    acc3 = ::q4::engine::warp_reduce_sum_f32(acc3);
+    acc4 = ::q4::engine::warp_reduce_sum_f32(acc4);
+    acc5 = ::q4::engine::warp_reduce_sum_f32(acc5);
+    acc6 = ::q4::engine::warp_reduce_sum_f32(acc6);
+    acc7 = ::q4::engine::warp_reduce_sum_f32(acc7);
+    sum_sq = ::q4::engine::warp_reduce_sum_f32(sum_sq);
+
+    if (lane < 9) {
+        const float val =
+            (lane == 0) ? acc0 :
+            (lane == 1) ? acc1 :
+            (lane == 2) ? acc2 :
+            (lane == 3) ? acc3 :
+            (lane == 4) ? acc4 :
+            (lane == 5) ? acc5 :
+            (lane == 6) ? acc6 :
+            (lane == 7) ? acc7 : sum_sq;
+        g_ihc_splitk_partials[lane][t * split_k + s] = val;
+    }
+}
+
+// T = 16..128 单核全寄存器融合：grid = (T), block = 192（6 个 warp）。
+// 每线程将更新后的全部 4 路隐藏流（64 个 BF16 = 32 个寄存器）常驻寄存器，
+// 直接完成 next_hc_fn 点积、4 路合流与下一分支 T5 RMSNorm，对 x_streams 实现零重读。
+template <bool kHasAdd>
+__global__ __launch_bounds__(192)
+void ihc_post_norm_add_pre_collapse_hc4_3072_1cta_kernel(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* __restrict__ branch_out,
+    const __nv_bfloat16* __restrict__ add_in,
+    const __nv_bfloat16* __restrict__ post_norm_weight,
+    const float* __restrict__ post_weights,
+    __nv_bfloat16* out_streams,
+    const float* __restrict__ next_hc_fn,
+    const float* __restrict__ next_hc_base,
+    const float* __restrict__ next_hc_scale,
+    const __nv_bfloat16* __restrict__ next_norm_weight,
+    __nv_bfloat16* __restrict__ next_normed_out,
+    float* __restrict__ next_post_weights_out,
+    float rms_eps,
+    float hc_eps,
+    float hc_magnitude) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t col = static_cast<int64_t>(tid) * 16;
+
+    uint4 wp_lo, wp_hi;
+    ld_global_nc_u4x2(post_norm_weight + col, wp_lo, wp_hi);
+    float base_pref = 0.0f;
+    float scale_pref = 0.0f;
+    if (lane < 8) {
+        base_pref = __ldg(next_hc_base + lane);
+        scale_pref = __ldg(next_hc_scale + (lane < 4 ? 0 : 1));
+    }
+
+    ::q4::engine::pdl_wait_primary();
+    ::q4::engine::pdl_trigger_launch();
+
+    const float4 pw = ld_global_en_f4(post_weights + t * 4);
+
+    uint4 b_lo, b_hi;
+    ld_global_en_u4x2(branch_out + t * 3072 + col, b_lo, b_hi);
+    if constexpr (kHasAdd) {
+        uint4 a_lo, a_hi;
+        ld_global_en_u4x2(add_in + t * 3072 + col, a_lo, a_hi);
+        b_lo = add_u4_bf16(b_lo, a_lo);
+        b_hi = add_u4_bf16(b_hi, a_hi);
+    }
+
+    __shared__ float smem_sq_b[6];
+    __shared__ float smem_red[9][6];
+    __shared__ float smem_sq_h[6];
+
+    const float sq_b = sum_sq_u4_bf16(b_lo) + sum_sq_u4_bf16(b_hi);
+    const float total_sq_b = block_reduce_sum_192(sq_b, smem_sq_b);
+    const float inv_rms_b = rsqrtf(fmaf(total_sq_b, 1.0f / 3072.0f, rms_eps));
+
+    const uint4 n_lo = rmsnorm_u4_bf16<true>(b_lo, wp_lo, inv_rms_b);
+    const uint4 n_hi = rmsnorm_u4_bf16<true>(b_hi, wp_hi, inv_rms_b);
+
+    const __nv_bfloat16* res_tok = residual_streams + t * 12288;
+    __nv_bfloat16* out_tok = out_streams + t * 12288;
+
+    uint4 x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi;
+    ld_global_en_u4x2(res_tok + 0 * 3072 + col, x0_lo, x0_hi);
+    ld_global_en_u4x2(res_tok + 1 * 3072 + col, x1_lo, x1_hi);
+    ld_global_en_u4x2(res_tok + 2 * 3072 + col, x2_lo, x2_hi);
+    ld_global_en_u4x2(res_tok + 3 * 3072 + col, x3_lo, x3_hi);
+
+    x0_lo = fma_u4_bf16(pw.x, n_lo, x0_lo);
+    x0_hi = fma_u4_bf16(pw.x, n_hi, x0_hi);
+    x1_lo = fma_u4_bf16(pw.y, n_lo, x1_lo);
+    x1_hi = fma_u4_bf16(pw.y, n_hi, x1_hi);
+    x2_lo = fma_u4_bf16(pw.z, n_lo, x2_lo);
+    x2_hi = fma_u4_bf16(pw.z, n_hi, x2_hi);
+    x3_lo = fma_u4_bf16(pw.w, n_lo, x3_lo);
+    x3_hi = fma_u4_bf16(pw.w, n_hi, x3_hi);
+
+    st_global_wb_u4x2(out_tok + 0 * 3072 + col, x0_lo, x0_hi);
+    st_global_wb_u4x2(out_tok + 1 * 3072 + col, x1_lo, x1_hi);
+    st_global_wb_u4x2(out_tok + 2 * 3072 + col, x2_lo, x2_hi);
+    st_global_wb_u4x2(out_tok + 3 * 3072 + col, x3_lo, x3_hi);
+
+    // 直接使用寄存器中刚更新完成的 4 路隐藏流计算下一分支的 8 行点积与平方和。
+    const float4* fn_f4 = reinterpret_cast<const float4*>(next_hc_fn);
+    constexpr int64_t kFnRowF4 = 12288 >> 2; // 3072
+    const int64_t f4_lo = static_cast<int64_t>(tid) * 4;
+    const int64_t f4_hi = f4_lo + 2;
+
+    float sum_sq_x = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    auto accum_u4 = [&](uint4 xv, int64_t f4_off) {
+        const float v0 = bf16_lo_f32(xv.x);
+        const float v1 = bf16_hi_f32(xv.x);
+        const float v2 = bf16_lo_f32(xv.y);
+        const float v3 = bf16_hi_f32(xv.y);
+        const float v4 = bf16_lo_f32(xv.z);
+        const float v5 = bf16_hi_f32(xv.z);
+        const float v6 = bf16_lo_f32(xv.w);
+        const float v7 = bf16_hi_f32(xv.w);
+        sum_sq_x = fmaf(v0, v0, sum_sq_x); sum_sq_x = fmaf(v1, v1, sum_sq_x);
+        sum_sq_x = fmaf(v2, v2, sum_sq_x); sum_sq_x = fmaf(v3, v3, sum_sq_x);
+        sum_sq_x = fmaf(v4, v4, sum_sq_x); sum_sq_x = fmaf(v5, v5, sum_sq_x);
+        sum_sq_x = fmaf(v6, v6, sum_sq_x); sum_sq_x = fmaf(v7, v7, sum_sq_x);
+
+        float4 wa, wb;
+        ld_fn_f4x2<false, true>(fn_f4 + 0 * kFnRowF4 + f4_off, wa, wb);
+        acc0 = dot8_from_f4x2(acc0, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 1 * kFnRowF4 + f4_off, wa, wb);
+        acc1 = dot8_from_f4x2(acc1, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 2 * kFnRowF4 + f4_off, wa, wb);
+        acc2 = dot8_from_f4x2(acc2, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 3 * kFnRowF4 + f4_off, wa, wb);
+        acc3 = dot8_from_f4x2(acc3, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 4 * kFnRowF4 + f4_off, wa, wb);
+        acc4 = dot8_from_f4x2(acc4, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 5 * kFnRowF4 + f4_off, wa, wb);
+        acc5 = dot8_from_f4x2(acc5, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 6 * kFnRowF4 + f4_off, wa, wb);
+        acc6 = dot8_from_f4x2(acc6, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+        ld_fn_f4x2<false, true>(fn_f4 + 7 * kFnRowF4 + f4_off, wa, wb);
+        acc7 = dot8_from_f4x2(acc7, v0, v1, v2, v3, v4, v5, v6, v7, wa, wb);
+    };
+
+    accum_u4(x0_lo, 0 * 768 + f4_lo);
+    accum_u4(x0_hi, 0 * 768 + f4_hi);
+    accum_u4(x1_lo, 1 * 768 + f4_lo);
+    accum_u4(x1_hi, 1 * 768 + f4_hi);
+    accum_u4(x2_lo, 2 * 768 + f4_lo);
+    accum_u4(x2_hi, 2 * 768 + f4_hi);
+    accum_u4(x3_lo, 3 * 768 + f4_lo);
+    accum_u4(x3_hi, 3 * 768 + f4_hi);
+
+    acc0 = ::q4::engine::warp_reduce_sum_f32(acc0);
+    acc1 = ::q4::engine::warp_reduce_sum_f32(acc1);
+    acc2 = ::q4::engine::warp_reduce_sum_f32(acc2);
+    acc3 = ::q4::engine::warp_reduce_sum_f32(acc3);
+    acc4 = ::q4::engine::warp_reduce_sum_f32(acc4);
+    acc5 = ::q4::engine::warp_reduce_sum_f32(acc5);
+    acc6 = ::q4::engine::warp_reduce_sum_f32(acc6);
+    acc7 = ::q4::engine::warp_reduce_sum_f32(acc7);
+    sum_sq_x = ::q4::engine::warp_reduce_sum_f32(sum_sq_x);
+
+    if (lane == 0) {
+        smem_red[0][warp] = acc0;
+        smem_red[1][warp] = acc1;
+        smem_red[2][warp] = acc2;
+        smem_red[3][warp] = acc3;
+        smem_red[4][warp] = acc4;
+        smem_red[5][warp] = acc5;
+        smem_red[6][warp] = acc6;
+        smem_red[7][warp] = acc7;
+        smem_red[8][warp] = sum_sq_x;
+    }
+    __syncthreads();
+
+    float pre_val = 0.0f;
+    if (lane < 8) {
+        const float total_sq_x =
+            (smem_red[8][0] + smem_red[8][1]) +
+            (smem_red[8][2] + smem_red[8][3]) +
+            (smem_red[8][4] + smem_red[8][5]);
+        const float dot_r =
+            (smem_red[lane][0] + smem_red[lane][1]) +
+            (smem_red[lane][2] + smem_red[lane][3]) +
+            (smem_red[lane][4] + smem_red[lane][5]);
+        const float inv_rms_x = rsqrtf(fmaf(total_sq_x, 1.0f / 12288.0f, rms_eps));
+        const float sig = dev_sigmoid_f32(fmaf(dot_r * inv_rms_x, scale_pref, base_pref));
+        if (lane < 4) {
+            pre_val = sig + hc_eps;
+        } else if (warp == 0) {
+            next_post_weights_out[t * 4 + (lane - 4)] = fmaf(hc_magnitude, sig, hc_eps);
+        }
+    }
+    const float p0 = __shfl_sync(0xFFFFFFFFu, pre_val, 0);
+    const float p1 = __shfl_sync(0xFFFFFFFFu, pre_val, 1);
+    const float p2 = __shfl_sync(0xFFFFFFFFu, pre_val, 2);
+    const float p3 = __shfl_sync(0xFFFFFFFFu, pre_val, 3);
+
+    uint4 c_lo = collapse4_u4_bf16(x0_lo, x1_lo, x2_lo, x3_lo, p0, p1, p2, p3);
+    uint4 c_hi = collapse4_u4_bf16(x0_hi, x1_hi, x2_hi, x3_hi, p0, p1, p2, p3);
+
+    const float sq_h = sum_sq_u4_bf16(c_lo) + sum_sq_u4_bf16(c_hi);
+    const float total_sq_h = block_reduce_sum_192(sq_h, smem_sq_h);
+    const float inv_rms_h = rsqrtf(fmaf(total_sq_h, 1.0f / 3072.0f, rms_eps));
+
+    uint4 wn_lo, wn_hi;
+    ld_global_nc_u4x2(next_norm_weight + col, wn_lo, wn_hi);
+    c_lo = rmsnorm_u4_bf16<true>(c_lo, wn_lo, inv_rms_h);
+    c_hi = rmsnorm_u4_bf16<true>(c_hi, wn_hi, inv_rms_h);
+
+    st_global_wb_u4x2(next_normed_out + t * 3072 + col, c_lo, c_hi);
 }
 
 // ============================================================================
@@ -3595,6 +4094,67 @@ void dispatch_ihc_post_norm_add_impl(
     Q4_CHECK_CUDA_LAUNCH();
 }
 
+template <bool kHasAdd>
+void dispatch_ihc_post_norm_add_and_next_pre_collapse_fast_impl(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* branch_out,
+    const __nv_bfloat16* add_in,
+    const __nv_bfloat16* post_norm_weight,
+    const float* post_weights,
+    __nv_bfloat16* out_streams,
+    const float* next_hc_fn,
+    const float* next_hc_base,
+    const float* next_hc_scale,
+    const __nv_bfloat16* next_norm_weight,
+    __nv_bfloat16* next_normed_out,
+    float* next_post_weights_out,
+    int num_tokens,
+    float rms_eps,
+    float hc_eps,
+    float hc_magnitude,
+    cudaStream_t stream) {
+    if (num_tokens == 1) {
+        constexpr int kSplitK = 192;
+        ::q4::engine::launch_pdl_kernel_ex(
+            ihc_post_norm_add_pre_collapse_splitk_t1_stage1_kernel<kHasAdd>,
+            dim3(static_cast<unsigned int>(kSplitK)), dim3(64u), stream,
+            residual_streams, branch_out, add_in, post_norm_weight, post_weights,
+            out_streams, next_hc_fn, rms_eps);
+        ::q4::engine::launch_pdl_kernel_ex(
+            ihc_pre_collapse_splitk_stage2_kernel<true, true, true, true>,
+            dim3(1u), dim3(192u), stream,
+            out_streams, next_hc_base, next_hc_scale, next_norm_weight,
+            next_normed_out, next_post_weights_out, kSplitK, rms_eps, hc_eps, hc_magnitude);
+        return;
+    }
+
+    if (num_tokens <= kSplitKMaxTokens) {
+        const int sk = choose_split_k(num_tokens);
+        ::q4::engine::launch_pdl_kernel_ex(
+            ihc_post_norm_add_pre_collapse_splitk_stage1_kernel<kHasAdd>,
+            dim3(static_cast<unsigned int>(sk), static_cast<unsigned int>(num_tokens)),
+            dim3(32u), stream,
+            residual_streams, branch_out, add_in, post_norm_weight, post_weights,
+            out_streams, next_hc_fn, sk, rms_eps);
+        ::q4::engine::launch_pdl_kernel_ex(
+            ihc_pre_collapse_splitk_stage2_kernel<true, true, true, true>,
+            dim3(static_cast<unsigned int>(num_tokens)), dim3(192u), stream,
+            out_streams, next_hc_base, next_hc_scale, next_norm_weight,
+            next_normed_out, next_post_weights_out, sk, rms_eps, hc_eps, hc_magnitude);
+        return;
+    }
+
+    if (num_tokens <= 128) {
+        ::q4::engine::launch_pdl_kernel_ex(
+            ihc_post_norm_add_pre_collapse_hc4_3072_1cta_kernel<kHasAdd>,
+            dim3(static_cast<unsigned int>(num_tokens)), dim3(192u), stream,
+            residual_streams, branch_out, add_in, post_norm_weight, post_weights,
+            out_streams, next_hc_fn, next_hc_base, next_hc_scale, next_norm_weight,
+            next_normed_out, next_post_weights_out, rms_eps, hc_eps, hc_magnitude);
+        return;
+    }
+}
+
 template <bool kHasWeight>
 void dispatch_hy41_rmsnorm_bf16(
     const __nv_bfloat16* x,
@@ -3881,6 +4441,87 @@ void launch_ihc_post_norm_add(
             residual_streams, branch_out, nullptr, nullptr, post_weights, out_streams,
             num_tokens, hidden_size, hc_mult, rms_eps, stream);
     }
+}
+
+void launch_ihc_post_norm_add_and_next_pre_collapse_rmsnorm(
+    const __nv_bfloat16* residual_streams,
+    const __nv_bfloat16* branch_out,
+    const __nv_bfloat16* add_in,
+    const __nv_bfloat16* post_norm_weight,
+    const float* post_weights,
+    __nv_bfloat16* out_streams,
+    const float* next_hc_fn,
+    const float* next_hc_base,
+    const float* next_hc_scale,
+    const __nv_bfloat16* next_norm_weight,
+    __nv_bfloat16* next_normed_out,
+    float* next_post_weights_out,
+    int num_tokens,
+    int hidden_size,
+    int hc_mult,
+    float rms_eps,
+    float hc_eps,
+    float hc_magnitude,
+    cudaStream_t stream) {
+    detail::validate_positive_dims(
+        "launch_ihc_post_norm_add_and_next_pre_collapse_rmsnorm",
+        num_tokens, hidden_size, hc_mult);
+    if (hc_mult > kMaxGenericHcMult) {
+        throw std::invalid_argument(
+            "launch_ihc_post_norm_add_and_next_pre_collapse_rmsnorm: hc_mult exceeds 32");
+    }
+    if (num_tokens == 0) {
+        return;
+    }
+    if (!residual_streams || !branch_out || !post_weights || !out_streams ||
+        !next_hc_fn || !next_hc_base || !next_hc_scale ||
+        !next_normed_out || !next_post_weights_out) {
+        throw std::invalid_argument(
+            "launch_ihc_post_norm_add_and_next_pre_collapse_rmsnorm: null device pointer");
+    }
+
+    const bool has_add = (add_in != nullptr);
+    // Keep fused fast paths for T <= 128 (split-K decode/verify and register-resident 1-CTA
+    // small prefill); for larger T > 128 the two-step tiled path avoids global stream re-reads
+    // and achieves higher throughput on SM120.
+    const bool fast_hc4_3072 =
+        (num_tokens <= 128) && (hc_mult == 4) && (hidden_size == 3072) &&
+        (post_norm_weight != nullptr) && (next_norm_weight != nullptr) &&
+        is_aligned_32(residual_streams) &&
+        is_aligned_32(branch_out) &&
+        (!has_add || is_aligned_32(add_in)) &&
+        is_aligned_32(post_norm_weight) &&
+        is_aligned_16(post_weights) &&
+        is_aligned_32(out_streams) &&
+        is_aligned_32(next_hc_fn) &&
+        is_aligned_32(next_norm_weight) &&
+        is_aligned_32(next_normed_out);
+
+    if (fast_hc4_3072) {
+        if (has_add) {
+            dispatch_ihc_post_norm_add_and_next_pre_collapse_fast_impl<true>(
+                residual_streams, branch_out, add_in, post_norm_weight, post_weights,
+                out_streams, next_hc_fn, next_hc_base, next_hc_scale, next_norm_weight,
+                next_normed_out, next_post_weights_out, num_tokens,
+                rms_eps, hc_eps, hc_magnitude, stream);
+        } else {
+            dispatch_ihc_post_norm_add_and_next_pre_collapse_fast_impl<false>(
+                residual_streams, branch_out, nullptr, post_norm_weight, post_weights,
+                out_streams, next_hc_fn, next_hc_base, next_hc_scale, next_norm_weight,
+                next_normed_out, next_post_weights_out, num_tokens,
+                rms_eps, hc_eps, hc_magnitude, stream);
+        }
+        return;
+    }
+
+    // Generic fallback for non-3072 shapes, null norm weights, or non-32B alignment.
+    launch_ihc_post_norm_add(
+        residual_streams, branch_out, add_in, post_norm_weight, post_weights, out_streams,
+        num_tokens, hidden_size, hc_mult, rms_eps, stream);
+    launch_ihc_pre_collapse_rmsnorm(
+        out_streams, next_hc_fn, next_hc_base, next_hc_scale, next_norm_weight,
+        next_normed_out, next_post_weights_out, num_tokens,
+        hidden_size, hc_mult, rms_eps, hc_eps, hc_magnitude, stream);
 }
 
 void launch_ihc_head_collapse(

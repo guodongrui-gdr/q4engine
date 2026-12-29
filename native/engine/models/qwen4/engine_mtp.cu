@@ -974,15 +974,15 @@ void Q4Engine::allocate_mtp_pools() {
 
     // Quantize the draft-only symmetric INT4 W4A16 lm_head copy once at startup.
     // Original BF16 weights_.lm_head() is read-only and ALWAYS used by the target model.
-    Q4_CHECK(cudaMalloc(&mtp_draft_lm_head_int4_, kMtpDraftLmHeadInt4Bytes));
-    Q4_CHECK(cudaMalloc(&mtp_draft_lm_head_scales_, kMtpDraftLmHeadScalesBytes));
-    quantize_lm_head_int4(
-        weights_.lm_head(),
-        mtp_draft_lm_head_int4_,
-        mtp_draft_lm_head_scales_,
-        static_cast<int>(kVocab),
-        static_cast<int>(kHidden),
-        primary_stream_);
+    if (!resident_->mtp_head) {
+        resident_->mtp_head.allocate(kMtpDraftLmHeadInt4Bytes / sizeof(uint32_t));
+        resident_->mtp_scales.allocate(kMtpDraftLmHeadScalesBytes / sizeof(float));
+        quantize_lm_head_int4(
+            weights_.lm_head(), resident_->mtp_head.get(), resident_->mtp_scales.get(),
+            static_cast<int>(kVocab), static_cast<int>(kHidden), primary_stream_);
+    }
+    mtp_draft_lm_head_int4_ = resident_->mtp_head.get();
+    mtp_draft_lm_head_scales_ = resident_->mtp_scales.get();
 
     const size_t main_kv_bytes = cfg_.max_kv_pages * kEngineMainKvPagePerLayerBytes;
     const size_t idx_kv_bytes = cfg_.max_kv_pages * kEngineIndexKvPagePerLayerBytes;
@@ -1349,8 +1349,6 @@ void Q4Engine::free_mtp_pools() noexcept {
     freep(mtp_verify_graph_buf_.block_table);
     freep(mtp_verify_graph_buf_.has_initial_states);
     freep(mtp_verify_graph_buf_.draft_tokens);
-    freep(mtp_draft_lm_head_int4_);
-    freep(mtp_draft_lm_head_scales_);
     freep(mtp_kv_main_cache_);
     freep(mtp_kv_index_cache_);
     freep(mtp_qsa_raw_tail_k_);

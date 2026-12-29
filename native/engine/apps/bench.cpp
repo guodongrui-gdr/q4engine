@@ -111,6 +111,7 @@ int main(int argc, char** argv) {
         bcfg.dflash_model_dir = opts.dflash_model_dir;
         bcfg.dflash_block_size = opts.dflash_block_size;
         bcfg.max_kv_pages = opts.max_kv_pages;
+        bcfg.max_kv_pages_explicit = opts.max_kv_pages_explicit;
         bcfg.max_resident_states = std::max(opts.max_resident_states, min_resident_states);
         bcfg.scratch_arena_bytes = opts.scratch_bytes;
         bcfg.max_batch_size = std::max<size_t>(32, max_batch);

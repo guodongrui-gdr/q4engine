@@ -4,6 +4,7 @@
 #include "engine/core/sampling.hpp"
 #include "test_common.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -12,8 +13,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -714,6 +717,158 @@ void test_request_rng_traits_and_concurrent_uniqueness() {
     CHECK(unique_pairs.size() == kTotal);
 }
 
+void test_fast_loader_tuning() {
+    using q4::engine::loader_tuning_from_env;
+    struct RestoreEnvironment {
+        std::vector<std::pair<const char*, std::optional<std::string>>> values;
+        ~RestoreEnvironment() {
+            for (const auto& [name, old] : values) {
+                if (old) ::setenv(name, old->c_str(), 1);
+                else ::unsetenv(name);
+            }
+        }
+    } restore;
+    for (const char* name : {"Q4_LOAD_THREADS", "Q4_LOAD_STREAMS", "Q4_LOAD_CHUNK_MIB",
+                             "Q4_LOAD_READAHEAD_MIB", "Q4_LOAD_PROFILE", "Q4_LOAD_DIRECT"}) {
+        const char* old = std::getenv(name);
+        restore.values.emplace_back(name, old ? std::optional<std::string>(old) : std::nullopt);
+        CHECK(::unsetenv(name) == 0);
+    }
+    const auto defaults = loader_tuning_from_env();
+    CHECK(!defaults.threads && !defaults.streams && !defaults.chunk_bytes);
+    CHECK(!defaults.readahead_bytes && !defaults.profile && !defaults.direct_io);
+
+    CHECK(::setenv("Q4_LOAD_THREADS", "32", 1) == 0);
+    CHECK(::setenv("Q4_LOAD_STREAMS", "16", 1) == 0);
+    CHECK(::setenv("Q4_LOAD_CHUNK_MIB", "64", 1) == 0);
+    CHECK(::setenv("Q4_LOAD_READAHEAD_MIB", "512", 1) == 0);
+    CHECK(::setenv("Q4_LOAD_PROFILE", "1", 1) == 0);
+    CHECK(::setenv("Q4_LOAD_DIRECT", "1", 1) == 0);
+    const auto tuned = loader_tuning_from_env();
+    CHECK(tuned.threads == 32 && tuned.streams == 16);
+    CHECK(tuned.chunk_bytes == (64u << 20) && tuned.readahead_bytes == (512u << 20));
+    CHECK(tuned.profile && tuned.direct_io);
+
+    auto reject = [](const char* name, const char* value) {
+        CHECK(::setenv(name, value, 1) == 0);
+        bool rejected = false;
+        try {
+            (void)loader_tuning_from_env();
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()).find(name) != std::string_view::npos;
+        }
+        CHECK(rejected);
+        CHECK(::setenv(name, "0", 1) == 0);
+    };
+    reject("Q4_LOAD_THREADS", "33");
+    reject("Q4_LOAD_STREAMS", "17");
+    reject("Q4_LOAD_CHUNK_MIB", "65");
+    reject("Q4_LOAD_READAHEAD_MIB", "513");
+    reject("Q4_LOAD_PROFILE", "2");
+    reject("Q4_LOAD_DIRECT", "2");
+    reject("Q4_LOAD_THREADS", "-1");
+    reject("Q4_LOAD_STREAMS", "4x");
+    reject("Q4_LOAD_CHUNK_MIB", "18446744073709551616");
+    const auto disabled = loader_tuning_from_env();
+    CHECK(!disabled.threads && !disabled.streams && !disabled.chunk_bytes);
+    CHECK(!disabled.readahead_bytes && !disabled.profile && !disabled.direct_io);
+}
+
+void test_weight_reader() {
+    using namespace q4::engine;
+    ScopedTempDir tmp("q4-weight-reader");
+    const auto shard = tmp.path / "weights.safetensors";
+    constexpr size_t mib = 1u << 20;
+    std::vector<std::byte> data(3 * mib + 317);
+    std::mt19937 random(42);
+    for (auto& b : data) b = static_cast<std::byte>(random() & 0xffu);
+    write_safetensors_shard(shard, "test.weight", data);
+    const size_t end = std::filesystem::file_size(shard);
+    const size_t start = end - data.size();
+    CHECK(start < 248 && end % 4096 != 0);
+
+    auto exercise = [&](bool mapped, bool direct) {
+        MmapShardPool original({shard}, false, mapped);
+        MmapShardPool pool(std::move(original));
+        const WeightReader reader(pool, direct);
+        auto verify = [&](size_t offset, size_t len) {
+            constexpr size_t guard = 513;
+            constexpr std::byte marker{0xa5};
+            const size_t capacity = reader.slot_bytes(len);
+            CHECK(capacity >= len);
+            std::vector<std::byte> buf(capacity + 2 * guard, marker);
+            auto slot = std::span(buf).subspan(guard, capacity);
+            WeightReadStats stats{};
+            const auto result = reader.read(0, offset, len, slot, &stats);
+            CHECK(result.size() == len);
+            CHECK(std::memcmp(result.data(), data.data() + (offset - start), len) == 0);
+            CHECK(std::all_of(buf.begin(), buf.begin() + guard,
+                              [](std::byte b) { return b == marker; }));
+            CHECK(std::all_of(buf.end() - guard, buf.end(),
+                              [](std::byte b) { return b == marker; }));
+            // O_DIRECT may be unavailable on the temporary filesystem. Count
+            // logical payload bytes even when a physical read spans padding.
+            CHECK(stats.direct_bytes + stats.buffered_bytes == len);
+            CHECK((stats.direct_bytes > 0) == (stats.direct_reads > 0));
+            CHECK((stats.buffered_bytes > 0) == (stats.buffered_reads > 0));
+            if (mapped || !direct || len < mib) CHECK(stats.direct_reads == 0);
+            CHECK(std::isfinite(stats.pread_ms) && stats.pread_ms >= 0);
+            CHECK(std::isfinite(stats.evict_ms) && stats.evict_ms >= 0);
+        };
+        verify(end - 7, 7);
+        verify(start, data.size());
+        if (!mapped && direct) {
+            // Two readers share one descriptor. One starts at the packed
+            // expert offset, the other ends at a partial last sector.
+            auto first = std::async(std::launch::async, verify, 248, mib);
+            auto last = std::async(std::launch::async, verify, end - mib - 17, mib + 17);
+            first.get();
+            last.get();
+
+            // A slot that only fits the exact payload cannot hold the
+            // leading bytes for direct I/O. Re-read through the buffered fd.
+            std::vector<std::byte> small_slot(mib);
+            WeightReadStats fallback{};
+            const auto slice = reader.read(0, 248, mib, small_slot, &fallback);
+            CHECK(fallback.buffered_bytes == mib && fallback.direct_bytes == 0);
+            CHECK(std::memcmp(slice.data(), data.data() + (248 - start), mib) == 0);
+            bool overflow = false;
+            try {
+                (void)reader.slot_bytes(std::numeric_limits<size_t>::max());
+            } catch (const std::overflow_error&) {
+                overflow = true;
+            }
+#if defined(__linux__)
+            CHECK(overflow);
+#else
+            (void)overflow;
+#endif
+        }
+
+        std::vector<std::byte> buf(reader.slot_bytes(mib));
+        const auto unprofiled = reader.read(0, 256, mib, buf);
+        CHECK(unprofiled.size() == mib);
+        CHECK(std::memcmp(unprofiled.data(), data.data() + (256 - start), mib) == 0);
+        auto reject = [&](size_t index, size_t offset, size_t len, size_t capacity) {
+            try {
+                (void)reader.read(index, offset, len, std::span(buf).first(capacity));
+            } catch (const std::out_of_range&) {
+                return;
+            } catch (const std::invalid_argument&) {
+                return;
+            }
+            CHECK(false);
+        };
+        reject(1, 0, 1, buf.size());
+        reject(0, end - mib + 1, mib, buf.size());
+        reject(0, std::numeric_limits<size_t>::max(), 2, buf.size());
+        reject(0, start, mib, mib - 1);
+    };
+    exercise(false, false);
+    exercise(false, true);
+    exercise(true, true);
+}
+
 void test_fast_loader_directory_and_mmap_pool() {
     using namespace q4::engine;
 
@@ -831,6 +986,36 @@ void test_fast_loader_directory_and_mmap_pool() {
         CHECK(pool.shard_count() == 2);
         CHECK(!pool.is_mapped(0) && pool.has_fd(0));
         CHECK(!pool.is_mapped(1) && pool.has_fd(1));
+        pool.advise_willneed(0, ea->file_offset, ea->nbytes);
+        pool.advise_willneed(1, sym_payload_off, std::numeric_limits<size_t>::max());
+        pool.advise_willneed(1, sym_file_size, 1);
+        pool.advise_willneed(2, 0, 1);
+
+        // Replay out-of-order read jobs into CPU buffers, including partial tails.
+        std::vector<std::byte> dst_a(payload_a.size()), dst_sym(payload_sym.size());
+        const H2DTransferItem items[] = {
+            {1, sym_payload_off, dst_sym.size(), dst_sym.data()},
+            {0, ea->file_offset, dst_a.size(), dst_a.data()},
+        };
+        size_t bytes = 0;
+        CHECK(plan_weight_transfers(pool, items, 0, bytes).size() == 2);
+        const auto jobs = plan_weight_transfers(pool, items, 17, bytes);
+        CHECK(bytes == dst_a.size() + dst_sym.size() && jobs.size() == 12);
+        CHECK(jobs.front().shard_index == 0 && jobs.back().shard_index == 1);
+        for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+            CHECK(it->nbytes <= 17);
+            pool.pread_slice(it->shard_index, it->file_offset,
+                             {static_cast<std::byte*>(it->dst_device), it->nbytes});
+        }
+        CHECK(dst_a == payload_a && dst_sym == payload_sym);
+        bool rejected = false;
+        try {
+            const H2DTransferItem bad[] = {{1, sym_file_size, 1, dst_sym.data()}};
+            (void)plan_weight_transfers(pool, bad, 17, bytes);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        CHECK(rejected);
 
         std::vector<std::byte> buf_a(payload_a.size());
         pool.copy_slice(0, ea->file_offset, buf_a);
@@ -1160,6 +1345,8 @@ int main(int argc, char** argv) {
     runner.add("test_sampling_rng_and_penalties", test_sampling_rng_and_penalties);
     runner.add("test_request_rng_traits_and_concurrent_uniqueness",
                test_request_rng_traits_and_concurrent_uniqueness);
+    runner.add("test_fast_loader_tuning", test_fast_loader_tuning);
+    runner.add("test_weight_reader", test_weight_reader);
     runner.add("test_fast_loader_directory_and_mmap_pool",
                test_fast_loader_directory_and_mmap_pool);
     runner.add("test_fast_loader_symlink_dir_and_error_paths",

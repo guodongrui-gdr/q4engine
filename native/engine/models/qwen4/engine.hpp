@@ -118,6 +118,7 @@ struct EngineConfig {
     bool mtp_sync_greedy = false; // Commit a common prefix for the backend's greedy decode batch.
     bool cache_prompt_hidden = false;
     size_t mtp_depth = 0;
+    bool speculation_enabled = true;
     std::string dflash_model_dir;
     size_t dflash_block_size = 8; // DFlash2 block size in [2, 8] (default 8 -> 7 drafts)
     bool enable_dual_stream = true;
@@ -1477,8 +1478,10 @@ public:
         const double* host_u_accept = nullptr;         // [draft_len] when is_stochastic
         const double* host_u_sample = nullptr;         // [draft_len + 1] when is_stochastic
     };
-    bool mtp_enabled() const noexcept { return cfg_.mtp_depth > 0 && mtp_weights_ != nullptr; }
-    bool dflash_enabled() const noexcept { return cfg_.dflash_enabled(); }
+    bool mtp_enabled() const noexcept {
+        return cfg_.speculation_enabled && cfg_.mtp_depth > 0 && mtp_weights_ != nullptr;
+    }
+    bool dflash_enabled() const noexcept { return cfg_.speculation_enabled && cfg_.dflash_enabled(); }
     size_t dflash_block_size() const noexcept {
         if (!cfg_.dflash_enabled()) return 0u;
         return std::clamp<size_t>(cfg_.dflash_block_size, 2u, kEngineDFlash2MaxBlockSize);
@@ -2088,11 +2091,30 @@ private:
                                           bool& out_needs_radix);
     GraphBucketBuffers* find_bucket_mut(size_t bucket_size) noexcept;
 
+    // Only one runtime may use the resident weights and PLE staging buffers at a time.
+    friend class Q4EngineBackend;
+    struct ResidentWeights {
+        explicit ResidentWeights(const EngineConfig& cfg);
+        q4::Model model;
+        EngineWeights weights;
+        std::unique_ptr<MtpWeights> mtp;
+        CudaDeviceBuffer<uint32_t> mtp_head;
+        CudaDeviceBuffer<float> mtp_scales;
+#ifdef Q4_ENGINE_HAS_DFLASH2
+        std::unique_ptr<DFlash2Model> dflash;
+#endif
+    };
+    Q4Engine(const EngineConfig& cfg, std::shared_ptr<ResidentWeights> resident);
+
     EngineConfig cfg_;
     EngineMemoryPlan mem_plan_;
-    q4::Model model_;
-    EngineWeights weights_;
-    std::unique_ptr<MtpWeights> mtp_weights_;
+    std::shared_ptr<ResidentWeights> resident_;
+    q4::Model& model_;
+    EngineWeights& weights_;
+    std::unique_ptr<MtpWeights>& mtp_weights_;
+#ifdef Q4_ENGINE_HAS_DFLASH2
+    std::unique_ptr<DFlash2Model>& dflash_model_;
+#endif
     Arena arena_;
     SessionPool sessions_;
     Scheduler scheduler_;
@@ -2307,7 +2329,6 @@ private:
     // Optional DFlash2 runtime model, pre-allocated capture/verify/draft buffers,
     // and B=1 CUDA Graph capture state (all null when !cfg_.dflash_enabled()).
 #ifdef Q4_ENGINE_HAS_DFLASH2
-    std::unique_ptr<DFlash2Model> dflash_model_;
 #endif
     q4::Stream dflash_precommit_stream_;
     q4::Blas dflash_precommit_blas_;
