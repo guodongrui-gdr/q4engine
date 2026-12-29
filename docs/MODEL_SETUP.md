@@ -10,7 +10,7 @@ Q4Engine distributes engine code. Obtain weights, tokenizers and configuration f
 |---|---|---|
 | Qwen4 target, about 60.2 GB | [Qwen/Qwen4-35B-A3B-FP8 · 96ea0a8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) | Apache 2.0 |
 | Optional Qwen4 DFlash2 | [RadixArk/Qwen4-35B-A3B-Dflash2 · 162f0a5](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) | Apache 2.0 |
-| Muse target, about 17.4 GB | [meta-models/Muse-Glimmer-1.5-30B-NVFP4 · 10be8b0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/tree/10be8b0abc62ea899ac715f7d9ad29517b203604) | Apache 2.0 and publisher usage policy |
+| Muse target, about 17.4 GB total files (15.67 GB text weights; +1.87 GB with DFlash2-16 assistant) | [meta-models/Muse-Glimmer-1.5-30B-NVFP4 · 10be8b0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/tree/10be8b0abc62ea899ac715f7d9ad29517b203604) | Apache 2.0 and publisher usage policy |
 | Optional Muse DFlash2, about 1.87 GB | [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant · 29586ef](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) | Apache 2.0 and publisher usage policy |
 | Hy4.1 target, about 215 GB | [tencent/Hy4.1-flash-INT4 · 511b370](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) | Tencent Hy License 1.0 |
 

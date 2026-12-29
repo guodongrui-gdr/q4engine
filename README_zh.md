@@ -58,6 +58,58 @@ python3 -m pytest -q tests/test_prod_client_sdk.py
 - 离线回归对比：[docs/BENCH_REGRESSION.md](docs/BENCH_REGRESSION.md)（介绍如何核对两组基准的配置、贪心输出和性能中位数）
 - 生产部署、监控与故障排查手册：[docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
 
+## Hy4.1 并发与请求来源
+
+所有请求共享 KV Cache。配置 `--max-kv-pages 2048` 时，每页 256 个 token，`/v1/models` 返回的单请求上限为 524,288 个 token。输入含模板和图片，另需预留 `max_tokens` 指定的输出长度（默认 16,384）。总长度超限时，服务在发送流式响应头之前返回 HTTP 400。可用页暂时不足时，新请求按到达顺序排队，已运行的请求保留继续 Prefill 和 Decode 所需的页。
+
+启用 `--log-format json` 后，可通过 `req_id` 关联 `request_started` 和 `request`。日志记录 TCP 对端 IP、端口和客户端产品名及版本。经代理或 SSH 隧道访问时，对端可能是代理或本机。请限制日志访问权限。输入长度包含共享前缀，不能直接换算为实际显存占用。
+
+在 `/metrics` 中，`q4engine_admission_waiting_requests` 表示等待准入的请求数，`q4engine_scheduler_active_requests` 包含已进入 Prefill 或 Decode 的请求。日志中的 `queue_wait_ms` 统计请求提交给后端后等待准入或取消的时间，TTFT 包含这段时间。若 CUDA 严重错误导致上下文失效，健康检查和新推理请求将返回 HTTP 503，需要重启服务。
+
+## 三个模型共用的配置热更新
+
+Qwen4、Muse-Glimmer 和 Hy4.1 共用同一组管理接口。默认关闭，启动新版服务时需单独设置 `Q4_ADMIN_KEY`，与推理密钥分开。管理请求使用 Bearer 鉴权，只允许本机回环连接。反向代理和隧道也可能从回环地址连接，部署时应禁止转发 `/admin/`。
+
+用 `GET /admin/config` 查询配置、预估显存和当前进程的配置版本。先向 `POST /admin/config/validate` 发送要修改的字段，确认结果后再向 `POST /admin/config/reload` 发送相同的 JSON。预检不会预留显存。下面的命令只预检 Hy4.1 的 BF16 512K、16 并发配置。
+
+```bash
+curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"max_batch_size":16,"max_kv_pages":2048,"kv_cache_dtype":"bf16"}' \
+  "http://127.0.0.1:${Q4_PORT:-31004}/admin/config/validate"
+```
+
+| 预检结果 | 可修改的字段 | 生效方式 |
+|---|---|---|
+| `online` | `temperature`、`top_p`、`top_k`、`log_format`、`kv_admission_watermark` | 新请求使用新的采样默认值，下一次准入判断使用新水位，0 表示关闭。 |
+| `drain` | `enable_mixed_batch`、`max_prefill_chunk`、`max_prefill_chunk_with_decode`、`decode_steps_per_prefill_chunk`、`short_prefill_first` | 等现有请求结束后更换调度策略。Hy4.1 的 Prefill 单块仍受 1536 token 安全上限约束。 |
+| `rebuild` | `max_batch_size`、`max_kv_pages`、`kv_cache_dtype`、`enable_cuda_graphs`、`speculation_enabled` | 排空请求后按需重建资源，保留模型权重，可能清空前缀缓存和 CUDA Graph。 |
+
+Qwen4 固定使用 NVFP4 QSA 和 FP8 索引。Muse 支持 `bf16`、`nvfp4`，Hy4.1 支持 `bf16`、`fp8`。Muse 默认按需分配，启用水位后会按输入与最大输出预留 KV 页，可能降低并发度。投机解码只能启用已加载的草稿模型，关闭后仍保留草稿权重。
+
+排空时新推理请求和健康检查返回 HTTP 503 和 `Retry-After`，重复提交更新返回 409。可用 `GET /admin/config/status` 查看进度。更新失败时尝试恢复原配置，回滚失败或 CUDA 上下文失效时需要重启。向 `POST /admin/cache/reset` 发送 `{}` 可排空请求并重置会话缓存。更换主模型、草稿权重、加载参数、监听地址或程序版本仍需重启。
+
+默认只在本进程内生效。可将 `Q4_RUNTIME_CONFIG` 指向模型目录之外、仅服务用户可写的专用 JSON 文件。成功更新后原子替换文件，下次启动时已保存的字段优先于启动参数。文件无效、模型 ID 或架构不匹配会阻止启动。
+
+## 冷启动加载调优
+
+可通过 `Q4_LOAD_THREADS`（1–32）、`Q4_LOAD_STREAMS`（1–16）、`Q4_LOAD_CHUNK_MIB`（1–64）和 `Q4_LOAD_READAHEAD_MIB`（1–512）设置读取线程数、CUDA 拷贝流数、每个暂存区大小和近似预读距离。0 保留原默认值。开启预读后，Hy4.1 和 Muse 会拆分大张量供多个线程读取。Qwen4 加载专家时，暂存区至少容纳一个专家。增加线程数和分块大小会增加锁页内存占用。用 `Q4_LOAD_PROFILE=1` 记录传输耗时，实际收益需用相同模型和缓存条件对比。
+
+### 单独测量权重读取
+
+Linux 上可用 `Q4_LOAD_DIRECT=1` 让 Hy4.1 和 Muse 的 `pread` 加载器尝试使用 `O_DIRECT`。此选项默认关闭，启用时会跳过 `Q4_LOAD_READAHEAD_MIB` 设置的预读和拆分。读取至少 1 MiB 的数据时，加载器将文件区间向外对齐到 4 KiB，只上传张量本身。小块、文件系统不支持直读或暂存区不满足对齐要求时自动回退到普通读取。直读可减少 CPU 开销，也可能绕过已经命中的文件缓存。Qwen4 使用独立加载器，不受此开关影响。
+
+`q4_weight_io` 使用与服务相同的权重读取代码，只读到普通主机内存，不创建 CUDA 上下文。默认从 12 个 Hy4.1 专家分片各读取 128 MiB。下面的命令在相同分片和偏移上比较两种读取方式。
+
+```bash
+CUDA_VISIBLE_DEVICES='' flock /tmp/q4_build.lock cmake --build build -j4 --target q4_weight_io
+CUDA_VISIBLE_DEVICES='' ./build/q4_weight_io --model "$Q4_MODEL_DIR" --threads 12 --chunk-mib 16
+CUDA_VISIBLE_DEVICES='' ./build/q4_weight_io --model "$Q4_MODEL_DIR" --threads 12 --chunk-mib 16 --direct
+```
+
+可用 `--shards`、`--sample-mib` 和 `--start-mib` 指定分片数、总样本大小和各张量内的起始偏移。需要回放全部设备权重时，单独使用 `--full-hy41` 替代这三个参数。全量测试会持续占用磁盘带宽，应选择磁盘空闲时运行。测试跳过 Engram 主表、查找表和形状元数据。
+
+交替运行多轮，比较 `elapsed_ms` 和 `gb_s` 的中位数。检查 `direct_bytes`、`buffered_bytes` 和 `direct_fallbacks` 确认实际读取路径。`read_bytes` 来自 Linux 进程 I/O 统计，明显低于 `bytes` 时需考虑页缓存命中。`cpu_ms` 是进程累计 CPU 时间。`worker_pread_ms_sum` 和 `worker_evict_ms_sum` 分别累计各线程读取和请求回收缓存的时间，包含并行重叠，不能直接相加估算启动耗时。服务启动还包括锁页、GPU 传输与资源初始化，需另行实测。
+
 ## 核心名词白话说明
 
 | 名词 | 通俗解释 |
@@ -203,13 +255,15 @@ flock /tmp/q4_gpu.lock ./build/q4_bench --mode hy41 \
 ./scripts/run_gpu_sanitizers.sh --sass-only --build-dir build
 ```
 
+`q4_bench` 还支持 `--cold-lens <csv>`（自定义冷预填充长度列表，支持 `K`/`M` 后缀）和 `--inc-cases <csv>`（显式 `history+append` 增量预填充用例列表，与 `--inc-history-lens` / `--inc-append-lens` 互斥）。
+
 ## 服务功能、监控与客户端概览
 
 - **OpenAI 接口扩展**：支持 `GET /v1/models/{id}`、`stream_options.include_usage`（流式末尾返回用量）、`response_format={"type":"json_object"}`（校验输出是否为合法 JSON 对象，通过响应头 `X-Response-Format-Valid` 标记）、`X-Request-Id` 请求追踪、关闭反向代理缓冲（`X-Accel-Buffering: no`）、可选 `--api-key` / `Q4_API_KEY` 令牌鉴权与 `--cors-origin` 跨域设置。
 - **显存与缓存策略**：`--gpu-memory-utilization <0.10..0.98>`（或环境变量 `Q4_GPU_MEMORY_UTILIZATION`）可自动计算 KV Cache 页数并保留 `1.5 GiB` 安全余量；`--ple-on-cpu` 将 Qwen4 约 `19.07 GiB` 的第 1 层查表放在主机内存中，可多腾出约 `1,450` 个 KV Cache 页用于超长并发。
 - **调度与投机开关**：
   - 混合批与投机：`--enable-mixed-batch` / `--disable-mixed-batch`（默认开启）、`--enable-tree-mtp` / `--disable-tree-mtp`（默认开启）、`--enable-mixed-mtp` / `--disable-mixed-mtp`（默认开启）、`--enable-tool-spec` / `--disable-tool-spec`（默认开启）。
-  - 分块与延迟保护：`--max-prefill-chunk`（默认 `4096`）、`--max-prefill-chunk-with-decode`（默认 `1024`）、`--decode-steps-per-prefill`（默认 `2`，每次长预填充后先跑 2 步解码保护流畅度）、`--decode-grace-steps`（默认 `2`，解码队列刚清空后的缓冲步数）、`--short-prefill-fast-tokens`（默认 `512`，短输入优先直接处理）、`--prewarm-graphs` / `--no-prewarm-graphs`（默认开启启动预热）。
+  - 分块与延迟保护：`--max-prefill-chunk`（默认 `4096`）、`--max-prefill-chunk-with-decode`（默认 `1024`，Hy4.1 为 `512`）、`--decode-steps-per-prefill`（默认 `2`，Hy4.1 为 `3`，每次长预填充后先跑相应步数解码保护流畅度）、`--decode-grace-steps`（默认 `2`，解码队列刚清空后的缓冲步数）、`--short-prefill-fast-tokens`（默认 `512`，短输入优先直接处理）、`--prewarm-graphs` / `--no-prewarm-graphs`（默认开启启动预热）。
   - 排序与限流：`--no-short-prefill-first`（关闭短请求优先）、`--no-lpm-admission`（关闭最长前缀匹配优先）、`--prefix-coalesce-min-tokens`（默认 `4096`，避免相同长前缀重复同时计算）、`--kv-admission-watermark`（默认 `0.90`，缓存使用率高于 90% 时暂缓大型冷请求准入）。
 - **日志与指标**：`--log-format <text|json>`（默认 `text`；`json` 输出单行 JSON 日志，不记录密钥、提示词或回复内容）；`/metrics` 提供请求数、延迟、KV Cache、前缀命中/淘汰、闲置页回收、调度排队与限流、混合批处理、双分支投机与工具模板命中等 Prometheus 指标。完整说明见 [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)。
 - **运维配置（`ops/`）**：[ops/prometheus_alerts.yml](ops/prometheus_alerts.yml)（37 条告警规则）、[ops/grafana_q4engine_dashboard.json](ops/grafana_q4engine_dashboard.json)（49 个监控面板：37 个图表/统计面板 + 12 个分组标题 Row）、[ops/q4-serve.service](ops/q4-serve.service)（`systemd` 服务模板）和 [ops/docker-compose.prod.yml](ops/docker-compose.prod.yml)（Docker Compose 监控部署栈）。

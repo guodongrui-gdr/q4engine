@@ -51,15 +51,15 @@ All model directories are opened strictly **read-only**. CLI flags take preceden
 | Variable | Scope | Default | Description |
 |---|---|---|---|
 | `Q4_MODEL_DIR` | `q4_cli`, `q4_serve`, `q4_bench`, CMake | *(required if `--model` omitted)* | Path to a Hugging Face `safetensors` model directory (auto-discovers `*.safetensors` without requiring a weight index). |
-| `Q4_DFLASH_MODEL_DIR` | Scripts (`bench_qwen4_concurrency.py`) | *(empty)* | Path to the DFlash2 speculative drafter directory (corresponds to `--dflash-model`). |
+| `Q4_DFLASH_MODEL_DIR` | `q4_cli`, `q4_serve`, `q4_bench`, scripts (`bench_qwen4_concurrency.py`) | *(empty)* | Path to the DFlash2 speculative drafter directory (corresponds to `--dflash-model`). |
 | `Q4_MUSE_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Muse-Glimmer-1.5-30B-NVFP4` directory used to register model-backed Muse tests when present. |
 | `Q4_MUSE_DFLASH2_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash2-16 drafter directory for model-backed Muse tests. |
 | `Q4_HY41_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Hy4.1-flash-INT4` directory used to register model-backed Hy4.1 tests when present. |
 | `Q4_MUSE_GOLDEN` / `Q4_MUSE_DFLASH2_GOLDEN` | Muse GPU tests | *(unset)* | Optional reference files for main-model and standalone draft comparisons. |
 | `Q4_WEIGHTS_INDEX` | `q4_cli`, `q4_serve`, `q4_bench` | *(auto-discover)* | Optional path to a weights index TSV file (`--index`); ignored when omitted or absent in favor of `*.safetensors` discovery. |
-| `Q4_HOST` | Ops manifests (`systemd`) | `127.0.0.1` | Bind host passed to `q4_serve --host` by deployment templates (for Docker Compose port binding, see `Q4_BIND_HOST` in `ops/docker-compose.prod.yml`). |
+| `Q4_HOST` | `q4_serve`, ops manifests (`systemd`) | `127.0.0.1` | Bind host passed to `q4_serve --host` by deployment templates (for Docker Compose port binding, see `Q4_BIND_HOST` in `ops/docker-compose.prod.yml`). |
 | `Q4_PORT` | Ops manifests (`Dockerfile`, `systemd`, Compose) | `31004` (`q4_serve` default); `30099` (ops templates) | Listening port passed to `q4_serve --port` and container health checks. |
-| `Q4_API_KEY` | `q4_serve`, SDK examples | *(unset — auth disabled)* | Bearer token required for authenticated endpoints (`--api-key`). Only `/health`, `/ready` (`GET`/`HEAD`), and `OPTIONS` preflight bypass auth. |
+| `Q4_API_KEY` | `q4_serve`, SDK examples | *(unset — auth disabled)* | Bearer token required for authenticated endpoints (`--api-key`). Only `/health`, `/ping`, `/ready` (`GET`/`HEAD`), and `OPTIONS` preflight bypass auth. |
 | `Q4_CORS_ORIGIN` | `q4_serve` | *(disabled when empty)* | Value for `Access-Control-Allow-Origin` (`--cors-origin`). Must not contain CR/LF characters. |
 | `Q4_GPU_MEMORY_UTILIZATION` | `q4_serve` | *(disabled)* | Target GPU memory fraction in `[0.10, 0.98]` to auto-size KV cache pages while keeping a safety margin (`--gpu-memory-utilization`). |
 | `Q4_L2_KV_CACHE_GB` | `q4_serve` | `0.0` | Host RAM capacity in GiB (`[0.0, 1024.0]`) for the L2 tiered KV/State cache (`--l2-kv-cache-gb`). |
@@ -67,5 +67,17 @@ All model directories are opened strictly **read-only**. CLI flags take preceden
 | `Q4_BUILD_LOCK` | Shell scripts (`scripts/q4_locks.sh`) | `/tmp/q4_build.lock` | Lock file path used to serialize CMake configure/build commands that write to `build/`. |
 | `Q4_GPU_LOCK` | Shell scripts (`scripts/q4_locks.sh`) | `/tmp/q4_gpu.lock` | Lock file path used to serialize GPU tests, benchmarks, and sanitizer runs. |
 | `Q4_LOCK_DIR` | Shell scripts (`scripts/q4_locks.sh`) | *(unset)* | Base directory overriding both default lock file paths to `<Q4_LOCK_DIR>/q4_build.lock` and `<Q4_LOCK_DIR>/q4_gpu.lock`. |
+| `Q4_DFLASH_STOCH_GATE_MODE` | Qwen4 DFlash2 | `b3` | Stochastic batch fallback gate mode: `legacy` (`0`) or `b3` / `include_b3` (`1`). Retired `cost` / `cost_aware` (`2`) values fall back to `b3`. |
+| `Q4_DFLASH_STOCH_GATE_MIN_B` | Qwen4 DFlash2 | `3` (`4` in `legacy`) | Minimum batch size for stochastic batch gating; accepts integers in `[2, 8]`. |
+| `Q4_DFLASH_PROBE_INTERVAL` | Qwen4 DFlash2 | `8` | Regular decode steps between bypass probes; accepts integers in `[1, 1024]`. |
+| `Q4_HY41_INDEXPOOL_SCORE_CAP_MIB` | Hy4.1 IndexPool | Adaptive (`32` / `128` MiB) | Explicit cap in MiB for the IndexPool scoring buffer; when unset, uses `32 MiB` up to 128K context and `128 MiB` above 128K context. |
+| `Q4_HY41_BATCH_PREFILL` | Hy4.1 scheduler | Enabled | Set to `0`, `false`, or `off` to disable batching multiple Hy4.1 prefill items per step. |
+| `Q4_HY41_ADAPTIVE_DFLY2` | Hy4.1 DFly2.1 | Enabled | Set to `0`, `false`, or `off` to disable adaptive DFly2.1 verification width adjustment. |
+| `Q4_HY41_MIXED_BATCH` | Hy4.1 scheduler | Enabled | Piggybacks eligible autoregressive decode items into Hy4.1 prefill batches (set to `0`, `false`, or `off` to disable). |
+| `Q4_QWEN4_MIXED_FOLD_N1` | Qwen4 scheduler | Enabled | Folds 1-token warm prefix-hit prefill items into Qwen4 decode CUDA Graphs (set to `0` to disable). |
+| `Q4_QSA_TOPK_SPLIT_CTA` | Qwen4 QSA | Enabled | Uses 3-stage PDL (programmatic dependent launch) split-CTA Top-512 selection for long contexts `>= 256K` (set to `0` to disable). |
+| `Q4_MUSE_MIXED_TOPK` | Muse scheduler | Enabled | Enables stochastic sampled requests in Muse mixed prefill+decode batches (set to `0` to disable). |
+
+Custom prefill sweeps in `q4_bench` also accept `--cold-lens <csv>` (custom cold prefill prompt lengths with `K`/`M` suffixes) and `--inc-cases <csv>` (explicit `history+append` pairs for incremental prefill; mutually exclusive with `--inc-history-lens` and `--inc-append-lens`).
 
 For full operational details—including systemd unit hardening, Prometheus alert rules, Grafana dashboards, and memory budgeting—see [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md).

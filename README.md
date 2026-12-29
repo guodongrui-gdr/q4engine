@@ -129,8 +129,34 @@ Supported endpoints and serving features:
 - **Memory & Scheduling Flags**:
   - `--gpu-memory-utilization <0.10..0.98>` (or `Q4_GPU_MEMORY_UTILIZATION`) to auto-size KV pages while keeping a `1.5 GiB` safety margin; `--ple-on-cpu` for Qwen4 PLE offload (~`1,450` extra KV pages); `--kv-cache-dtype <bf16|nvfp4|fp8>` where supported.
   - `--enable-mixed-batch` / `--disable-mixed-batch`, `--enable-tree-mtp` / `--disable-tree-mtp`, `--enable-mixed-mtp` / `--disable-mixed-mtp`, `--enable-tool-spec` / `--disable-tool-spec` (all enabled by default).
-  - `--max-prefill-chunk` (default `4096`), `--max-prefill-chunk-with-decode` (default `1024`), `--decode-steps-per-prefill` (default `2`), `--decode-grace-steps` (default `2`), `--short-prefill-fast-tokens` (default `512`), `--prewarm-graphs` / `--no-prewarm-graphs`.
+  - `--max-prefill-chunk` (default `4096`), `--max-prefill-chunk-with-decode` (default `1024`, Hy4.1: `512`), `--decode-steps-per-prefill` (default `2`, Hy4.1: `3`), `--decode-grace-steps` (default `2`), `--short-prefill-fast-tokens` (default `512`), `--prewarm-graphs` / `--no-prewarm-graphs`.
   - `--no-short-prefill-first`, `--no-lpm-admission`, `--prefix-coalesce-min-tokens` (default `4096`), `--kv-admission-watermark` (default `0.90`).
+
+#### Hy4.1 capacity and request logs
+
+Hy4.1 shares one KV Cache across requests. With `--max-kv-pages 2048`, each
+page holds 256 tokens and `/v1/models` advertises up to 524,288 tokens. This
+limit includes the formatted prompt, image tokens and requested output.
+Set `max_tokens` to the output budget you need. The default is 16,384.
+An oversized request returns HTTP 400 before streaming begins.
+
+When capacity is temporarily unavailable, requests wait in arrival order.
+The backend reserves room for unfinished prompts and output, counts shared
+prefix pages once and allows for partial page copies and sliding window replay.
+Setting `--kv-admission-watermark 0` disables the soft threshold. The physical
+page limit still applies. In `/metrics`, compare `q4engine_admission_waiting_requests`
+with `q4engine_scheduler_active_requests` (Prefill and Decode). The HTTP count
+`q4engine_requests_active` includes the metrics request itself. If a fatal
+CUDA fault invalidates the context, health checks and new inference requests
+return HTTP 503 until the process restarts.
+
+Use `--log-format json` to match `request_started` and `request` events by
+`req_id`, `client_ip` and `client_port`. The address is the direct TCP peer,
+which may be a proxy or local tunnel. The optional `user_agent` contains only
+the first client product and version (up to 128 characters). Restrict access
+to these logs. Prompt lengths include shared prefixes, so they
+cannot measure physical KV allocation. Hy4.1 `queue_wait_ms` measures time
+from backend submission to admission or cancellation. TTFT includes this wait.
 
 #### Drop-in OpenAI API Usage
 
@@ -229,6 +255,8 @@ flock /tmp/q4_gpu.lock ./build/q4_bench --mode hy41 \
   --soak-requests 100 --check-openai-ext --long-context
 ```
 
+`q4_bench` also supports `--cold-lens <csv>` for custom cold prefill lengths (with `K`/`M` suffixes) and `--inc-cases <csv>` for explicit `history+append` incremental prefill pairs (mutually exclusive with `--inc-history-lens` and `--inc-append-lens`).
+
 ### Environment Variables
 
 Common configuration variables (see [docs/README.md](docs/README.md) for the full list and [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md) for deployment tuning):
@@ -244,6 +272,48 @@ Common configuration variables (see [docs/README.md](docs/README.md) for the ful
 | `Q4_GPU_MEMORY_UTILIZATION` | `q4_serve` | Auto-size KV cache pages to `[0.10, 0.98]` of GPU memory (`--gpu-memory-utilization`). |
 | `Q4_L2_KV_CACHE_GB` | `q4_serve` | Host RAM capacity in GiB for L2 tiered KV/State caching (`--l2-kv-cache-gb`). |
 | `Q4_BUILD_LOCK` / `Q4_GPU_LOCK` / `Q4_LOCK_DIR` | Shell scripts and concurrency benchmark | Override build and GPU lock file paths (defaults: `/tmp/q4_build.lock`, `/tmp/q4_gpu.lock`). |
+
+### Runtime configuration and cold starts
+
+Qwen4, Muse-Glimmer and Hy4.1 share the same management API. It is disabled by default. Set a separate secret in `Q4_ADMIN_KEY` at startup and send it as a Bearer token over loopback. Keep `/admin/` off reverse proxies and tunnels. A local proxy appears as a loopback client. The server ignores forwarding headers for authorization.
+
+Use `GET /admin/config` to inspect the current settings, estimated VRAM and process-local revision. Send a flat JSON patch to `POST /admin/config/validate` for a preview. Send the same patch to `POST /admin/config/reload` to apply it. A preview does not reserve memory. For example, preview a Hy4.1 update with the following command.
+
+```bash
+curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"max_batch_size":16,"max_kv_pages":2048,"kv_cache_dtype":"bf16"}' \
+  "http://127.0.0.1:${Q4_PORT:-31004}/admin/config/validate"
+```
+
+| Mode | Settings | Effect |
+|---|---|---|
+| `online` | `temperature`, `top_p`, `top_k`, `log_format`, `kv_admission_watermark` | New requests use the new sampling defaults. Admission reads the watermark on the next decision. Zero disables it. |
+| `drain` | `enable_mixed_batch`, `max_prefill_chunk`, `max_prefill_chunk_with_decode`, `decode_steps_per_prefill_chunk`, `short_prefill_first` | Finish active requests and replace scheduling policy. Backend safety limits still apply, including the Hy4.1 Prefill limit of 1536 tokens. |
+| `rebuild` | `max_batch_size`, `max_kv_pages`, `kv_cache_dtype`, `enable_cuda_graphs`, `speculation_enabled` | Drain and reconfigure the affected resources. Weights remain loaded. Cached prefixes and graphs may be discarded. |
+
+Qwen4 keeps NVFP4 QSA with FP8 indices. Muse accepts `bf16` or `nvfp4`, Hy4.1 accepts `bf16` or `fp8`. A positive Muse watermark reserves prompt and output pages per request, which can reduce concurrency. Speculation requires a draft loaded at startup. Disabling it keeps the draft resident. A change to the model, draft weights, loader, listener or executable requires a restart.
+
+During a drain, new inference requests and health checks return HTTP 503 with `Retry-After`. Concurrent changes return 409. Poll `GET /admin/config/status` for the phase and revision. A failed update attempts to restore the previous configuration. A failed rollback or lost CUDA context requires a restart. Use `POST /admin/cache/reset` with `{}` to drain and reset the session cache.
+
+Optionally set `Q4_RUNTIME_CONFIG` to a dedicated JSON file in a private, writable directory outside the weights directory. Successful updates atomically replace this file. Only explicit settings override startup arguments on the next launch. Invalid files and mismatched model IDs or architectures fail startup. Without a path, changes last until process exit.
+
+Cold-start tuning is opt-in. `Q4_LOAD_THREADS` (1–32), `Q4_LOAD_STREAMS` (1–16), `Q4_LOAD_CHUNK_MIB` (1–64) and `Q4_LOAD_READAHEAD_MIB` (1–512) control weight readers, CUDA copy streams, staging slots and approximate read-ahead distance. Zero keeps the loader default. Read-ahead also splits large Hy4.1 and Muse tensors across readers. Qwen4 uses at least one expert per staging slot when loading experts. More readers and larger chunks increase pinned host memory. Set `Q4_LOAD_PROFILE=1` to log transfer timing. Compare identical runs on the target system before adopting a tuning profile.
+
+#### Measure weight reads separately
+
+On Linux, `Q4_LOAD_DIRECT=1` opts the Hy4.1 and Muse `pread` loaders into `O_DIRECT` for reads of at least 1 MiB. This skips the extra read-ahead and splitting controlled by `Q4_LOAD_READAHEAD_MIB`. The reader rounds the file range out to 4 KiB boundaries and uploads only the tensor bytes. Small reads and unsupported filesystems or staging buffers use buffered I/O. Direct reads can reduce CPU work but bypass warm page cache. The Qwen4 loader is independent.
+
+The CPU-only `q4_weight_io` tool runs the same reader into ordinary host memory. By default it samples 128 MiB from each of 12 Hy4.1 expert shards. Compare identical ranges and alternate the order across runs.
+
+```bash
+CUDA_VISIBLE_DEVICES='' flock /tmp/q4_build.lock cmake --build build -j4 --target q4_weight_io
+CUDA_VISIBLE_DEVICES='' ./build/q4_weight_io --model "$Q4_MODEL_DIR" --threads 12 --chunk-mib 16
+CUDA_VISIBLE_DEVICES='' ./build/q4_weight_io --model "$Q4_MODEL_DIR" --threads 12 --chunk-mib 16 --direct
+```
+
+Set `--shards`, `--sample-mib` and `--start-mib` for the shard count, total sample size and offset within each tensor. Alternatively, `--full-hy41` replays all device tensors, skipping host Engram embeddings, lookup tables and shape metadata. Run full reads when the disk is idle.
+
+Compare median `elapsed_ms` and `gb_s`. Check `direct_bytes`, `buffered_bytes` and `direct_fallbacks` to verify which path ran. Linux process `read_bytes` much lower than `bytes` suggests page cache hits. The process CPU time and summed worker times for reads and cache eviction can exceed wall time. Measure end-to-end startup separately to include pinned memory, GPU copies and runtime initialization.
 
 ### Container & Production Ops (`ops/`)
 
