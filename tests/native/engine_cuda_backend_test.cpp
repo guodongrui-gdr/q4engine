@@ -60,6 +60,21 @@ void test_to_engine_config_mapping() {
     expect(ec2.scratch_bytes == (size_t{4} << 30),
            "explicit non-default scratch_arena_bytes propagated faithfully");
     expect(ec2.enable_cuda_graphs, "enable_cuda_graphs=true mapped faithfully");
+
+    // Undersized explicit scratch_bytes must clamp up to min_scratch_bytes to prevent arena overflow.
+    EngineConfig small_scratch = ec2;
+    small_scratch.scratch_bytes = size_t{512} << 20;
+    const EngineMemoryPlan small_plan = plan_engine_memory(small_scratch);
+    expect(small_plan.min_scratch_bytes > (size_t{512} << 20),
+           "4096-token Qwen4 plan requires more than 512 MiB scratch");
+    expect(small_plan.scratch_arena_bytes == small_plan.min_scratch_bytes,
+           "undersized explicit scratch_bytes clamps to min_scratch_bytes");
+
+    EngineConfig large_scratch = ec2;
+    large_scratch.scratch_bytes = small_plan.min_scratch_bytes + (size_t{64} << 20);
+    const EngineMemoryPlan large_plan = plan_engine_memory(large_scratch);
+    expect(large_plan.scratch_arena_bytes == large_scratch.scratch_bytes,
+           "explicit scratch_bytes above minimum is honored");
 }
 
 void test_budget_consistency_with_plan_engine_memory() {

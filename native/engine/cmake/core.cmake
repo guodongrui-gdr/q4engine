@@ -18,6 +18,7 @@ set(Q4_CORE_SOURCES
   "${Q4_CORE_ENGINE_DIR}/core/session.cpp"
   "${Q4_CORE_ENGINE_DIR}/core/scheduler.cpp"
   "${Q4_CORE_ENGINE_DIR}/core/http_codec.cpp"
+  "${Q4_CORE_ENGINE_DIR}/core/request_trace.cpp"
   "${Q4_CORE_ENGINE_DIR}/core/server.cpp"
   "${Q4_CORE_ENGINE_DIR}/core/kv_tier/l2_host_tier.cpp"
   "${Q4_CORE_ENGINE_DIR}/core/kv_tier/l4_remote_tier.cpp"
@@ -74,6 +75,11 @@ if(BUILD_TESTING)
   q4_apply_common_options(engine_core_utils_test)
   target_link_libraries(engine_core_utils_test PRIVATE q4_engine_core)
   add_test(NAME engine_core_utils_test COMMAND engine_core_utils_test)
+
+  add_executable(engine_console_test "${Q4_CORE_TESTS_DIR}/test_console_engine.cpp")
+  q4_apply_common_options(engine_console_test)
+  target_link_libraries(engine_console_test PRIVATE q4_engine_core)
+  add_test(NAME engine_console_test COMMAND engine_console_test)
 endif()
 
 unset(Q4_CORE_TESTS_DIR)

@@ -1,6 +1,7 @@
 #include "engine/core/server.hpp"
 #include "engine/core/http_codec.hpp"
 #include "engine/core/json.hpp"
+#include "engine/core/request_trace.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -26,6 +27,21 @@ namespace q4::engine {
 using namespace http_detail;
 
 namespace {
+
+bool inference_post(const HttpRequest& req) noexcept {
+    return req.method == "POST" &&
+           (req.path == "/v1/completions" || req.path == "/v1/chat/completions");
+}
+
+// Early rejections may have only a partial header. Recognize the two fixed
+// inference targets without parsing, copying or retaining the request bytes.
+bool inference_target(std::string_view bytes) noexcept {
+    for (std::string_view prefix : {"POST /v1/completions", "POST /v1/chat/completions"}) {
+        if (bytes.size() > prefix.size() && bytes.starts_with(prefix) &&
+            (bytes[prefix.size()] == ' ' || bytes[prefix.size()] == '?')) return true;
+    }
+    return false;
+}
 
 // Use the TCP peer. A client can supply arbitrary forwarding headers.
 ClientEndpoint socket_peer(int fd) {
@@ -310,7 +326,13 @@ struct HttpServer::ConnState {
 // -----------------------------------------------------------------------------
 
 HttpServer::HttpServer(HttpServerConfig config)
-    : cfg_(std::move(config)), log_format_(cfg_.log_format), model_limit_(cfg_.max_model_len),
+    : cfg_(std::move(config)),
+      log_format_(cfg_.log_format),
+      model_limit_(cfg_.max_model_len),
+      max_body_bytes_(cfg_.max_body_bytes),
+      read_timeout_ms_(cfg_.read_timeout_ms),
+      write_timeout_ms_(cfg_.write_timeout_ms),
+      shutdown_drain_timeout_ms_(cfg_.shutdown_drain_timeout_ms),
       start_time_(std::chrono::steady_clock::now()) {
     const uint64_t ts = static_cast<uint64_t>(
         std::chrono::system_clock::now().time_since_epoch().count());
@@ -326,8 +348,17 @@ void HttpServer::set_admin_handler(std::string key, AdminHandler handler) {
         key.find_first_of(" \t\r\n") != std::string::npos) {
         throw std::invalid_argument("Set a separate admin key before starting the server");
     }
+    history_ = handler ? std::make_unique<RequestHistory>(cfg_.model_id) : nullptr;
     admin_key_ = std::move(key);
     admin_handler_ = std::move(handler);
+}
+
+std::string_view HttpServer::run_id() const noexcept {
+    return history_ ? std::string_view(history_->run_id()) : std::string_view{};
+}
+
+std::string HttpServer::shutdown_request_snapshot() const {
+    return history_ ? history_->shutdown_snapshot() : std::string{};
 }
 
 SamplingParams HttpServer::sampling_defaults() const {
@@ -335,13 +366,27 @@ SamplingParams HttpServer::sampling_defaults() const {
     return cfg_.default_sampling;
 }
 
-void HttpServer::publish_defaults(const SamplingParams& sampling, LogFormat format, size_t limit) {
-    std::lock_guard lock(callback_mutex_);
-    cfg_.default_sampling.temperature = sampling.temperature;
-    cfg_.default_sampling.top_p = sampling.top_p;
-    cfg_.default_sampling.top_k = sampling.top_k;
-    log_format_.store(format);
-    model_limit_.store(limit);
+void HttpServer::publish_defaults(const SamplingParams& sampling,
+                                  LogFormat format,
+                                  size_t limit,
+                                  const HttpRuntimeOptions* http) {
+    {
+        std::lock_guard lock(callback_mutex_);
+        cfg_.default_sampling.temperature = sampling.temperature;
+        cfg_.default_sampling.top_p = sampling.top_p;
+        cfg_.default_sampling.top_k = sampling.top_k;
+        if (http != nullptr) {
+            cfg_.cors_origin = http->cors_origin;
+        }
+    }
+    log_format_.store(format, std::memory_order_relaxed);
+    model_limit_.store(limit, std::memory_order_relaxed);
+    if (http != nullptr) {
+        max_body_bytes_.store(http->max_body_bytes, std::memory_order_relaxed);
+        read_timeout_ms_.store(http->read_timeout_ms, std::memory_order_relaxed);
+        write_timeout_ms_.store(http->write_timeout_ms, std::memory_order_relaxed);
+        shutdown_drain_timeout_ms_.store(http->shutdown_timeout_ms, std::memory_order_relaxed);
+    }
 }
 
 void HttpServer::with_drained_backend(const std::function<void()>& apply) {
@@ -775,7 +820,12 @@ std::string HttpServer::resolve_request_id(const HttpRequest& req) {
 std::string HttpServer::resolve_cors_origin(const HttpRequest* req, bool& emit_vary) const {
     emit_vary = false;
     if (req && req->path.starts_with("/admin/")) return {};
-    const std::string_view configured = trim_ws(cfg_.cors_origin);
+    std::string cors_copy;
+    {
+        std::lock_guard lock(callback_mutex_);
+        cors_copy = cfg_.cors_origin;
+    }
+    const std::string_view configured = trim_ws(cors_copy);
     if (configured.empty()) {
         return {};
     }
@@ -836,10 +886,18 @@ void HttpServer::finalize_response(const HttpRequest* req,
 }
 
 void HttpServer::emit_log(const LogRecord& rec, std::string_view text_fallback) const {
+    const bool hide_details = history_ &&
+        (rec.event == "handler_error" || rec.event == "connection_error");
     if (log_format() == LogFormat::Json) {
-        write_log_line(stderr, format_log_json(rec));
+        if (hide_details) {
+            auto sanitized = rec;
+            sanitized.message = {};
+            write_log_line(stderr, format_log_json(sanitized));
+        } else {
+            write_log_line(stderr, format_log_json(rec));
+        }
     } else if (!text_fallback.empty()) {
-        write_log_line(stderr, text_fallback);
+        write_log_line(stderr, hide_details ? "[http] request handling failed" : text_fallback);
     }
 }
 
@@ -858,6 +916,7 @@ HttpResponse HttpServer::handle_metrics() const {
 }
 
 HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
+                                                 RequestScope& trace,
                                                  void* pre_parsed_json,
                                                  int client_fd,
                                                  std::string_view request_id) {
@@ -866,6 +925,7 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
     auto log_sync_cmpl = [&](const HttpResponse& resp,
                              const GenerationResult* res_ptr = nullptr,
                              std::string_view err_type_override = {}) {
+        trace.result(resp.status_code, res_ptr);
         if (log_format() != LogFormat::Json) return;
         LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_for_status(resp.status_code);
@@ -902,6 +962,7 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
         log_sync_cmpl(r);
         return r;
     }
+    parsed.progress = trace.progress();
     CompletionHandler handler;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
@@ -920,6 +981,7 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
                (client_fd >= 0 && is_fd_broken(client_fd));
     };
     const auto t0 = std::chrono::steady_clock::now();
+    if (parsed.progress) parsed.progress->tokenizing(false, t0);
     GenerationResult res;
     try {
         res = handler(parsed, StreamCallback{});
@@ -981,6 +1043,7 @@ HttpResponse HttpServer::handle_completions_sync(const HttpRequest& req,
 }
 
 HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
+                                                      RequestScope& trace,
                                                       void* pre_parsed_json,
                                                       int client_fd,
                                                       std::string_view request_id) {
@@ -989,6 +1052,7 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
     auto log_sync_chat = [&](const HttpResponse& resp,
                              const GenerationResult* res_ptr = nullptr,
                              std::string_view err_type_override = {}) {
+        trace.result(resp.status_code, res_ptr);
         if (log_format() != LogFormat::Json) return;
         LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_for_status(resp.status_code);
@@ -1026,6 +1090,7 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
         log_sync_chat(r);
         return r;
     }
+    parsed.progress = trace.progress();
     ChatFullCompletionHandler full_handler;
     ChatReasoningCompletionHandler reasoning_handler;
     ChatCompletionHandler handler;
@@ -1049,6 +1114,7 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
                (client_fd >= 0 && is_fd_broken(client_fd));
     };
     const auto t0 = std::chrono::steady_clock::now();
+    if (parsed.progress) parsed.progress->tokenizing(false, t0);
     GenerationResult res;
     try {
         res = full_handler ? full_handler(parsed, ChatFullStreamCallback{})
@@ -1119,6 +1185,7 @@ HttpResponse HttpServer::handle_chat_completions_sync(const HttpRequest& req,
 }
 
 void HttpServer::handle_completions_stream(const HttpRequest& req,
+                                           RequestScope& trace,
                                            SseWriter& sse,
                                            void* pre_parsed_json,
                                            int client_fd,
@@ -1129,6 +1196,7 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
                                const GenerationResult* res_ptr = nullptr,
                                std::string_view err_type_override = {},
                                std::string_view level_override = {}) {
+        trace.result(status, res_ptr, !err_type_override.empty());
         if (log_format() != LogFormat::Json) return;
         LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_override.empty() ? level_for_status(status) : level_override;
@@ -1165,6 +1233,7 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
         log_stream_cmpl(err_status);
         return;
     }
+    parsed.progress = trace.progress();
     CompletionHandler handler;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
@@ -1180,6 +1249,7 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
         "cmpl-" + std::to_string(request_seq_.fetch_add(1, std::memory_order_relaxed));
     const int64_t created = unix_now();
     const auto t0 = std::chrono::steady_clock::now();
+    if (parsed.progress) parsed.progress->tokenizing(true, t0);
     std::chrono::steady_clock::time_point first_tok_t{};
     bool saw_first_tok = false;
 
@@ -1315,10 +1385,12 @@ void HttpServer::handle_completions_stream(const HttpRequest& req,
     }
     const int final_status =
         (!sse.headers_sent() && force_cancel_.load(std::memory_order_acquire)) ? 503 : 200;
+    if (cancelled || !sse.ok()) trace.transport_error(false);
     log_stream_cmpl(final_status, &res);
 }
 
 void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
+                                                RequestScope& trace,
                                                 SseWriter& sse,
                                                 void* pre_parsed_json,
                                                 int client_fd,
@@ -1329,6 +1401,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
                                const GenerationResult* res_ptr = nullptr,
                                std::string_view err_type_override = {},
                                std::string_view level_override = {}) {
+        trace.result(status, res_ptr, !err_type_override.empty());
         if (log_format() != LogFormat::Json) return;
         LogRecord rec = request_log(req, request_id, parsed.log_prompt_tokens);
         rec.level = level_override.empty() ? level_for_status(status) : level_override;
@@ -1366,6 +1439,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         log_stream_chat(err_status);
         return;
     }
+    parsed.progress = trace.progress();
     ChatFullCompletionHandler full_handler;
     ChatReasoningCompletionHandler reasoning_handler;
     ChatCompletionHandler handler;
@@ -1385,6 +1459,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         "chatcmpl-" + std::to_string(request_seq_.fetch_add(1, std::memory_order_relaxed));
     const int64_t created = unix_now();
     const auto t0 = std::chrono::steady_clock::now();
+    if (parsed.progress) parsed.progress->tokenizing(true, t0);
     std::chrono::steady_clock::time_point first_tok_t{};
     bool saw_first_tok = false;
 
@@ -1420,6 +1495,25 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
                                finish_reason, tool_call, tool_call_index);
         return sse.send_data(chunk_buf);
     };
+
+    // Count backend callbacks before text decoding combines or hides tokens.
+    // Keep the usage frame separate so the cached chat prefix remains intact.
+    std::optional<double> decode_ms;
+    std::chrono::steady_clock::time_point first_generated{}, last_update{};
+    size_t generated = 0;
+    std::string usage_buf;
+    if (parsed.include_usage && parsed.continuous_usage_stats) {
+        parsed.on_generated_token = [&]() -> bool {
+            const auto now = std::chrono::steady_clock::now();
+            if (++generated == 1) first_generated = now;
+            decode_ms = std::chrono::duration<double, std::milli>(now - first_generated).count();
+            if (generated > 1 && now - last_update < std::chrono::milliseconds(100)) return true;
+            last_update = now;
+            append_usage_chunk_into(usage_buf, id, "chat.completion.chunk", created, parsed.model,
+                                    parsed.log_prompt_tokens.value_or(0), generated, decode_ms);
+            return sse.send_data(usage_buf);
+        };
+    }
 
     bool emitted_any_text = false;
     bool emitted_any_tools = false;
@@ -1546,7 +1640,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
         send_chat_chunk("", "", finish_reason);
         if (parsed.include_usage && sse.ok()) {
             append_usage_chunk_into(chunk_buf, id, "chat.completion.chunk", created, parsed.model,
-                                    res.prompt_tokens, res.completion_tokens);
+                                    res.prompt_tokens, res.completion_tokens, decode_ms);
             sse.send_data(chunk_buf);
         }
         if (sse.ok()) sse.send_done();
@@ -1574,6 +1668,7 @@ void HttpServer::handle_chat_completions_stream(const HttpRequest& req,
     }
     const int final_status =
         (!sse.headers_sent() && force_cancel_.load(std::memory_order_acquire)) ? 503 : 200;
+    if (cancelled || !sse.ok()) trace.transport_error(false);
     log_stream_chat(final_status, &res);
 }
 
@@ -1582,9 +1677,11 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     requests_active_.fetch_add(1, std::memory_order_relaxed);
     ActiveGuard guard{requests_active_};
 
+    RequestScope trace(history_ && inference_post(req) ? history_.get() : nullptr);
     const auto req_t0 = std::chrono::steady_clock::now();
     const std::string request_id = resolve_request_id(req);
     auto finish = [&](HttpResponse resp, bool emit_req_log = true) -> HttpResponse {
+        trace.status(resp.status_code);
         finalize_response(&req, resp, request_id);
         if (emit_req_log && log_format() == LogFormat::Json) {
             LogRecord rec = request_log(req, request_id);
@@ -1603,7 +1700,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     };
 
     try {
-        if (req.body.size() > cfg_.max_body_bytes) {
+        if (req.body.size() > max_body_bytes_.load(std::memory_order_relaxed)) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             return finish(json_error(413, "Payload Too Large", "body exceeds limit"));
         }
@@ -1617,6 +1714,9 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             if (!auth.starts_with("Bearer ") || !constant_time_equals(auth.substr(7), admin_key_)) {
                 requests_error_.fetch_add(1, std::memory_order_relaxed);
                 return finish(make_unauthorized_response());
+            }
+            if (req.method == "GET" && req.path == "/admin/requests") {
+                return finish(history_->read(req.query));
             }
             return finish(admin_handler_(req));
         }
@@ -1674,9 +1774,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             if (req.method != "GET") return finish(json_error(405, "Method Not Allowed", "expected GET"));
             return finish(handle_metrics());
         }
-        if (req.method == "POST" &&
-            (req.path == "/v1/completions" || req.path == "/v1/chat/completions") &&
-            (is_shutting_down() || !backend_healthy())) {
+        if (inference_post(req) && (is_shutting_down() || !backend_healthy())) {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             requests_rejected_503_.fetch_add(1, std::memory_order_relaxed);
             auto resp = json_error(503, "Service Unavailable",
@@ -1687,11 +1785,11 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         }
         if (req.path == "/v1/completions") {
             if (req.method != "POST") return finish(json_error(405, "Method Not Allowed", "expected POST"));
-            return finish(handle_completions_sync(req, nullptr, -1, request_id), false);
+            return finish(handle_completions_sync(req, trace, nullptr, -1, request_id), false);
         }
         if (req.path == "/v1/chat/completions") {
             if (req.method != "POST") return finish(json_error(405, "Method Not Allowed", "expected POST"));
-            return finish(handle_chat_completions_sync(req, nullptr, -1, request_id), false);
+            return finish(handle_chat_completions_sync(req, trace, nullptr, -1, request_id), false);
         }
         requests_error_.fetch_add(1, std::memory_order_relaxed);
         return finish(json_error(404, "Not Found", "unknown endpoint"));
@@ -1751,12 +1849,13 @@ bool HttpServer::is_fd_broken(int fd) const noexcept {
     return false;
 }
 
-bool HttpServer::send_all(int fd, std::string_view data) const {
+bool HttpServer::send_all(int fd, std::string_view data, RequestScope* trace) const {
     const char* ptr = data.data();
     size_t remaining = data.size();
-    const bool has_timeout = cfg_.write_timeout_ms > 0;
+    const uint32_t write_timeout_ms = write_timeout_ms_.load(std::memory_order_relaxed);
+    const bool has_timeout = write_timeout_ms > 0;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.write_timeout_ms);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(write_timeout_ms);
     while (remaining > 0) {
         const ssize_t n = ::send(fd, ptr, remaining, MSG_NOSIGNAL);
         if (n > 0) {
@@ -1771,7 +1870,10 @@ bool HttpServer::send_all(int fd, std::string_view data) const {
             int wait_ms = 50;
             if (has_timeout) {
                 const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) return false;
+                if (now >= deadline) {
+                    if (trace) trace->transport_error(true);
+                    return false;
+                }
                 const auto rem =
                     std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
                 wait_ms = static_cast<int>(std::clamp<int64_t>(rem, 1, 50));
@@ -1794,10 +1896,21 @@ bool HttpServer::send_all(int fd, std::string_view data) const {
     return true;
 }
 
+void HttpServer::record_aborted_read(const ConnState& conn) {
+    if (conn.buffer.empty()) return;
+    requests_total_.fetch_add(1, std::memory_order_relaxed);
+    requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
+    if (history_ && inference_target(conn.buffer)) {
+        history_->incomplete(std::nullopt, conn.read_start);
+    }
+}
+
 void HttpServer::send_early_response(int fd,
                                      HttpResponse resp,
-                                     std::chrono::steady_clock::time_point read_start,
+                                     const ConnState& conn,
                                      bool non_blocking_best_effort) {
+    const auto read_start = conn.read_start;
+    if (history_ && inference_target(conn.buffer)) history_->incomplete(resp.status_code, read_start);
     const std::string rid = generate_request_id();
     finalize_response(nullptr, resp, rid);
     if (log_format() == LogFormat::Json) {
@@ -1831,15 +1944,19 @@ void HttpServer::send_early_response(int fd,
     }
 }
 
-void HttpServer::reject_connection_503(int fd, std::string_view reason) {
+void HttpServer::reject_connection_503(int fd, std::string_view reason, const ConnState* conn) {
     requests_total_.fetch_add(1, std::memory_order_relaxed);
     requests_error_.fetch_add(1, std::memory_order_relaxed);
     requests_rejected_503_.fetch_add(1, std::memory_order_relaxed);
 
+    if (history_ && conn && inference_target(conn->buffer)) history_->incomplete(503, conn->read_start);
     char drain[1024];
     for (int i = 0; i < 4; ++i) {
         const ssize_t n = ::recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
         if (n <= 0) break;
+        if (history_ && !conn && i == 0 && inference_target({drain, static_cast<size_t>(n)})) {
+            history_->incomplete(503, std::chrono::steady_clock::now());
+        }
     }
 
     HttpResponse r = json_error(503, "Service Unavailable", reason);
@@ -1872,7 +1989,10 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
             ? std::string_view(req.body)
             : std::string_view(conn.buffer.data() + conn.body_start, conn.body_len);
 
+    const bool inference = inference_post(req);
+    RequestScope trace(inference ? history_.get() : nullptr, conn.read_start);
     const auto finish_or_keep_alive = [&](HttpResponse& resp) -> bool {
+        trace.status(resp.status_code);
         const bool bad_status = resp.status_code == 400 || resp.status_code == 408 ||
                                 resp.status_code == 413 || resp.status_code == 431 ||
                                 resp.status_code == 503;
@@ -1887,7 +2007,8 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
             cfg_.keep_alive_max_requests > (conn.reqs_served + 1)
                 ? (cfg_.keep_alive_max_requests - (conn.reqs_served + 1))
                 : 0u;
-        if (!send_all(fd, format_http_response(resp))) {
+        if (!send_all(fd, format_http_response(resp), &trace)) {
+            trace.transport_error(false);
             return false;
         }
         if (!keep) return false;
@@ -1902,8 +2023,7 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
     };
 
     // Single-pass JSON parse for completion endpoints (zero-copy view into rx buffer).
-    if (req.method == "POST" &&
-        (req.path == "/v1/completions" || req.path == "/v1/chat/completions")) {
+    if (inference) {
         const std::string request_id = resolve_request_id(req);
         if (!is_authorized(req)) {
             requests_total_.fetch_add(1, std::memory_order_relaxed);
@@ -1979,6 +2099,7 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
 
             const auto* sv = root.find("stream");
             const bool is_stream = (sv && sv->is_bool() && *sv->as_bool());
+            if (trace.progress() && (!sv || sv->is_bool())) trace.progress()->set_stream(is_stream);
             if (log_format() == LogFormat::Json) {
                 auto rec = request_log(req, request_id);
                 rec.event = "request_started";
@@ -1986,7 +2107,9 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
                 emit_log(rec);
             }
             if (is_stream) {
-                SseWriter sse([this, fd](std::string_view sv_data) { return send_all(fd, sv_data); },
+                SseWriter sse([this, fd, &trace](std::string_view sv_data) {
+                                  return send_all(fd, sv_data, &trace);
+                              },
                               true);
                 bool emit_vary = false;
                 const std::string cors_origin = resolve_cors_origin(&req, emit_vary);
@@ -2000,9 +2123,9 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
                 sse.add_header("X-Request-Id", request_id);
                 ScopedStreamErrorSlot stream_err;
                 if (req.path == "/v1/completions") {
-                    handle_completions_stream(req, sse, &root, fd, request_id);
+                    handle_completions_stream(req, trace, sse, &root, fd, request_id);
                 } else {
-                    handle_chat_completions_stream(req, sse, &root, fd, request_id);
+                    handle_chat_completions_stream(req, trace, sse, &root, fd, request_id);
                 }
                 if (!sse.headers_sent() && !force_cancel_.load(std::memory_order_acquire)) {
                     const int code =
@@ -2026,8 +2149,8 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
                 return false;
             }
             HttpResponse resp = (req.path == "/v1/completions")
-                                    ? handle_completions_sync(req, &root, fd, request_id)
-                                    : handle_chat_completions_sync(req, &root, fd, request_id);
+                                    ? handle_completions_sync(req, trace, &root, fd, request_id)
+                                    : handle_chat_completions_sync(req, trace, &root, fd, request_id);
             finalize_response(&req, resp, request_id);
             return finish_or_keep_alive(resp);
         }
@@ -2047,16 +2170,18 @@ void HttpServer::serve_connection(int fd) {
 void HttpServer::serve_connection_impl(int fd, int wake_fd) {
     int nodelay = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    if (cfg_.read_timeout_ms > 0) {
+    const uint32_t initial_read_timeout_ms = read_timeout_ms_.load(std::memory_order_relaxed);
+    if (initial_read_timeout_ms > 0) {
         timeval rtv{};
-        rtv.tv_sec = static_cast<time_t>(cfg_.read_timeout_ms / 1000);
-        rtv.tv_usec = static_cast<suseconds_t>((cfg_.read_timeout_ms % 1000) * 1000);
+        rtv.tv_sec = static_cast<time_t>(initial_read_timeout_ms / 1000);
+        rtv.tv_usec = static_cast<suseconds_t>((initial_read_timeout_ms % 1000) * 1000);
         (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     }
-    if (cfg_.write_timeout_ms > 0) {
+    const uint32_t initial_write_timeout_ms = write_timeout_ms_.load(std::memory_order_relaxed);
+    if (initial_write_timeout_ms > 0) {
         timeval wtv{};
-        wtv.tv_sec = static_cast<time_t>(cfg_.write_timeout_ms / 1000);
-        wtv.tv_usec = static_cast<suseconds_t>((cfg_.write_timeout_ms % 1000) * 1000);
+        wtv.tv_sec = static_cast<time_t>(initial_write_timeout_ms / 1000);
+        wtv.tv_usec = static_cast<suseconds_t>((initial_write_timeout_ms % 1000) * 1000);
         (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
     }
 
@@ -2071,8 +2196,10 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
     for (;;) {
         conn.read_start = std::chrono::steady_clock::now();
         const bool waiting_keep_alive = (conn.reqs_served > 0 && conn.buffer.empty());
+        const uint32_t cur_read_timeout_ms = read_timeout_ms_.load(std::memory_order_relaxed);
+        const size_t cur_max_body_bytes = max_body_bytes_.load(std::memory_order_relaxed);
         uint32_t active_timeout_ms =
-            waiting_keep_alive ? cfg_.keep_alive_timeout_ms : cfg_.read_timeout_ms;
+            waiting_keep_alive ? cfg_.keep_alive_timeout_ms : cur_read_timeout_ms;
         conn.has_deadline = active_timeout_ms > 0;
         conn.deadline = conn.read_start + std::chrono::milliseconds(active_timeout_ms);
         bool switched_from_keep_alive = !waiting_keep_alive;
@@ -2081,13 +2208,13 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
         if (!conn.buffer.empty()) {
             queue_guard.enter();
             const auto outcome =
-                conn.advance_parse(0, cfg_.max_header_bytes, cfg_.max_body_bytes);
+                conn.advance_parse(0, cfg_.max_header_bytes, cur_max_body_bytes);
             if (outcome.status == ReadStepStatus::Error) {
                 requests_total_.fetch_add(1, std::memory_order_relaxed);
                 requests_error_.fetch_add(1, std::memory_order_relaxed);
                 send_early_response(
                     fd, json_error(outcome.error_code, outcome.error_text, outcome.error_msg),
-                    conn.read_start, false);
+                    conn, false);
                 return;
             }
             if (outcome.status == ReadStepStatus::Ready) {
@@ -2104,7 +2231,7 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
                 r.extra_headers.emplace_back(
                     "Retry-After",
                     std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
-                send_early_response(fd, std::move(r), conn.read_start, false);
+                send_early_response(fd, std::move(r), conn, false);
                 return;
             }
             int poll_ms = 50;
@@ -2118,7 +2245,7 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
                     requests_error_.fetch_add(1, std::memory_order_relaxed);
                     send_early_response(
                         fd, json_error(408, "Request Timeout", "request read timed out"),
-                        conn.read_start, false);
+                        conn, false);
                     return;
                 }
                 const auto rem_ms =
@@ -2139,6 +2266,7 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
             const int prc = ::poll(pfds, nfds, poll_ms);
             if (prc < 0) {
                 if (errno == EINTR) continue;
+                record_aborted_read(conn);
                 return;
             }
             if (prc == 0) continue;
@@ -2152,11 +2280,12 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
                     r.extra_headers.emplace_back(
                         "Retry-After",
                         std::to_string(std::max<uint32_t>(1, cfg_.retry_after_seconds)));
-                    send_early_response(fd, std::move(r), conn.read_start, false);
+                    send_early_response(fd, std::move(r), conn, false);
                     return;
                 }
             }
-            if (pfds[0].revents & (POLLERR | POLLNVAL)) {
+            if ((pfds[0].revents & (POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) {
+                record_aborted_read(conn);
                 return;
             }
             if (!(pfds[0].revents & (POLLIN | POLLHUP))) {
@@ -2178,30 +2307,31 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                record_aborted_read(conn);
                 return;
             }
             if (n == 0) break;
             const size_t prev_size = conn.buffer.size();
             if (prev_size == 0) {
                 queue_guard.enter();
+                conn.read_start = std::chrono::steady_clock::now();
                 if (!switched_from_keep_alive) {
                     switched_from_keep_alive = true;
-                    conn.read_start = std::chrono::steady_clock::now();
-                    active_timeout_ms = cfg_.read_timeout_ms;
+                    active_timeout_ms = read_timeout_ms_.load(std::memory_order_relaxed);
                     conn.has_deadline = active_timeout_ms > 0;
                     conn.deadline =
                         conn.read_start + std::chrono::milliseconds(active_timeout_ms);
                 }
             }
             conn.buffer.append(rx_ptr, static_cast<size_t>(n));
-            const auto outcome =
-                conn.advance_parse(prev_size, cfg_.max_header_bytes, cfg_.max_body_bytes);
+            const auto outcome = conn.advance_parse(
+                prev_size, cfg_.max_header_bytes, max_body_bytes_.load(std::memory_order_relaxed));
             if (outcome.status == ReadStepStatus::Error) {
                 requests_total_.fetch_add(1, std::memory_order_relaxed);
                 requests_error_.fetch_add(1, std::memory_order_relaxed);
                 send_early_response(
                     fd, json_error(outcome.error_code, outcome.error_text, outcome.error_msg),
-                    conn.read_start, false);
+                    conn, false);
                 return;
             }
             if (outcome.status == ReadStepStatus::Ready) {
@@ -2218,7 +2348,7 @@ void HttpServer::serve_connection_impl(int fd, int wake_fd) {
                                   ? "incomplete HTTP header block"
                                   : (conn.scan.is_chunked ? "incomplete chunked request body"
                                                           : "incomplete HTTP body");
-            send_early_response(fd, json_error(400, "Bad Request", msg), conn.read_start, false);
+            send_early_response(fd, json_error(400, "Bad Request", msg), conn, false);
             return;
         }
 
@@ -2434,7 +2564,7 @@ void HttpServer::stop() {
             requests_queued_.fetch_sub(1, std::memory_order_relaxed);
         }
         if (conn->fd >= 0) {
-            reject_connection_503(conn->fd, "server is shutting down");
+            reject_connection_503(conn->fd, "server is shutting down", conn.get());
             ::close(conn->fd);
             conn->fd = -1;
             connections_active_.fetch_sub(1, std::memory_order_acq_rel);
@@ -2444,7 +2574,7 @@ void HttpServer::stop() {
     // Keep existing handlers and SSE writers live until the grace period expires.
     const auto drain_deadline =
         std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(cfg_.shutdown_drain_timeout_ms);
+        std::chrono::milliseconds(shutdown_drain_timeout_ms_.load(std::memory_order_relaxed));
     {
         std::unique_lock<std::mutex> lock(pool_mutex_);
         (void)pool_cv_.wait_until(
@@ -2482,7 +2612,7 @@ void HttpServer::stop() {
         }
         if (conn->fd >= 0) {
             if (!conn->buffer.empty()) {
-                reject_connection_503(conn->fd, "server is shutting down");
+                reject_connection_503(conn->fd, "server is shutting down", conn.get());
             }
             ::close(conn->fd);
             conn->fd = -1;
@@ -2660,13 +2790,13 @@ void HttpServer::accept_loop() {
         if (rejected_overload) {
             leave_queue(*conn);
             reject_connection_503(conn->fd,
-                                  "server overloaded: max concurrent connections reached");
+                                  "server overloaded: max concurrent connections reached", conn.get());
             ::close(conn->fd);
             conn->fd = -1;
             connections_active_.fetch_sub(1, std::memory_order_acq_rel);
         } else if (rejected_no_worker) {
             leave_queue(*conn);
-            reject_connection_503(conn->fd, "server overloaded: worker thread unavailable");
+            reject_connection_503(conn->fd, "server overloaded: worker thread unavailable", conn.get());
             ::close(conn->fd);
             conn->fd = -1;
             connections_active_.fetch_sub(1, std::memory_order_acq_rel);
@@ -2690,16 +2820,16 @@ void HttpServer::accept_loop() {
     auto arm_returned_conn = [&](std::unique_ptr<ConnState> conn) {
         if (!conn || conn->fd < 0) return;
         const auto now = std::chrono::steady_clock::now();
+        conn->read_start = now;
         if (shutting_down_.load(std::memory_order_acquire)) {
             if (!conn->buffer.empty()) {
-                reject_connection_503(conn->fd, "server is shutting down");
+                reject_connection_503(conn->fd, "server is shutting down", conn.get());
             }
             close_io_conn(std::move(conn), false);
             return;
         }
         if (conn->buffer.empty()) {
             conn->reading_started = false;
-            conn->read_start = now;
             conn->has_deadline = (cfg_.keep_alive_timeout_ms > 0);
             conn->deadline = now + std::chrono::milliseconds(cfg_.keep_alive_timeout_ms);
             add_to_epoll(std::move(conn));
@@ -2707,12 +2837,12 @@ void HttpServer::accept_loop() {
         }
         // Pipelined bytes already buffered from previous request: parse immediately!
         conn->reading_started = true;
-        conn->read_start = now;
         enter_queue(*conn);
-        conn->has_deadline = (cfg_.read_timeout_ms > 0);
-        conn->deadline = now + std::chrono::milliseconds(cfg_.read_timeout_ms);
-        const auto outcome =
-            conn->advance_parse(0, cfg_.max_header_bytes, cfg_.max_body_bytes);
+        const uint32_t read_timeout_ms = read_timeout_ms_.load(std::memory_order_relaxed);
+        conn->has_deadline = (read_timeout_ms > 0);
+        conn->deadline = now + std::chrono::milliseconds(read_timeout_ms);
+        const auto outcome = conn->advance_parse(
+            0, cfg_.max_header_bytes, max_body_bytes_.load(std::memory_order_relaxed));
         if (outcome.status == ReadStepStatus::Ready) {
             dispatch_ready_conn(std::move(conn));
         } else if (outcome.status == ReadStepStatus::Error) {
@@ -2720,7 +2850,7 @@ void HttpServer::accept_loop() {
             requests_error_.fetch_add(1, std::memory_order_relaxed);
             send_early_response(
                 conn->fd, json_error(outcome.error_code, outcome.error_text, outcome.error_msg),
-                conn->read_start, true);
+                *conn, true);
             close_io_conn(std::move(conn), false);
         } else {
             add_to_epoll(std::move(conn));
@@ -2746,14 +2876,16 @@ void HttpServer::accept_loop() {
         if ((ev_mask & (EPOLLERR | EPOLLHUP)) != 0 && (ev_mask & EPOLLIN) == 0) {
             auto owned = std::move(it->second);
             io_conns.erase(it);
-            if (!owned->buffer.empty()) {
+            if (ev_mask & EPOLLERR) {
+                record_aborted_read(*owned);
+            } else if (!owned->buffer.empty()) {
                 requests_total_.fetch_add(1, std::memory_order_relaxed);
                 requests_error_.fetch_add(1, std::memory_order_relaxed);
                 const char* msg = (owned->header_end == std::string::npos)
                                       ? "incomplete HTTP header block"
                                       : (owned->scan.is_chunked ? "incomplete chunked request body"
                                                                 : "incomplete HTTP body");
-                send_early_response(fd, json_error(400, "Bad Request", msg), owned->read_start,
+                send_early_response(fd, json_error(400, "Bad Request", msg), *owned,
                                     true);
             }
             close_io_conn(std::move(owned), true);
@@ -2780,13 +2912,16 @@ void HttpServer::accept_loop() {
                     conn.read_start = std::chrono::steady_clock::now();
                     enter_queue(conn);
                     // Switch from keep_alive_timeout_ms to read_timeout_ms once first byte arrives.
-                    conn.has_deadline = (cfg_.read_timeout_ms > 0);
+                    const uint32_t read_timeout_ms =
+                        read_timeout_ms_.load(std::memory_order_relaxed);
+                    conn.has_deadline = (read_timeout_ms > 0);
                     conn.deadline =
-                        conn.read_start + std::chrono::milliseconds(cfg_.read_timeout_ms);
+                        conn.read_start + std::chrono::milliseconds(read_timeout_ms);
                 }
                 conn.buffer.append(rx_ptr, static_cast<size_t>(n));
-                const auto outcome =
-                    conn.advance_parse(prev_size, cfg_.max_header_bytes, cfg_.max_body_bytes);
+                const auto outcome = conn.advance_parse(
+                    prev_size, cfg_.max_header_bytes,
+                    max_body_bytes_.load(std::memory_order_relaxed));
                 if (outcome.status == ReadStepStatus::Ready) {
                     auto owned = std::move(it->second);
                     io_conns.erase(it);
@@ -2801,7 +2936,7 @@ void HttpServer::accept_loop() {
                     requests_error_.fetch_add(1, std::memory_order_relaxed);
                     send_early_response(
                         fd, json_error(outcome.error_code, outcome.error_text, outcome.error_msg),
-                        owned->read_start, true);
+                        *owned, true);
                     close_io_conn(std::move(owned), true);
                     return;
                 }
@@ -2818,7 +2953,7 @@ void HttpServer::accept_loop() {
                                           : (owned->scan.is_chunked
                                                  ? "incomplete chunked request body"
                                                  : "incomplete HTTP body");
-                    send_early_response(fd, json_error(400, "Bad Request", msg), owned->read_start,
+                    send_early_response(fd, json_error(400, "Bad Request", msg), *owned,
                                         true);
                 }
                 close_io_conn(std::move(owned), true);
@@ -2828,6 +2963,7 @@ void HttpServer::accept_loop() {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             auto owned = std::move(it->second);
             io_conns.erase(it);
+            record_aborted_read(*owned);
             close_io_conn(std::move(owned), true);
             return;
         }
@@ -2906,9 +3042,11 @@ void HttpServer::accept_loop() {
                     conn->fd = client_fd;
                     conn->buffer.reserve(4096);
                     conn->read_start = std::chrono::steady_clock::now();
-                    conn->has_deadline = (cfg_.read_timeout_ms > 0);
+                    const uint32_t read_timeout_ms =
+                        read_timeout_ms_.load(std::memory_order_relaxed);
+                    conn->has_deadline = (read_timeout_ms > 0);
                     conn->deadline =
-                        conn->read_start + std::chrono::milliseconds(cfg_.read_timeout_ms);
+                        conn->read_start + std::chrono::milliseconds(read_timeout_ms);
                     add_to_epoll(std::move(conn));
                 }
                 continue;
@@ -2937,7 +3075,7 @@ void HttpServer::accept_loop() {
                     requests_error_.fetch_add(1, std::memory_order_relaxed);
                     send_early_response(
                         fd, json_error(408, "Request Timeout", "request read timed out"),
-                        owned->read_start, true);
+                        *owned, true);
                 }
                 // RFC 9112 §9.8: 0-byte preconnect or idle keep-alive closes silently without 408.
                 close_io_conn(std::move(owned), true);
@@ -2952,7 +3090,7 @@ void HttpServer::accept_loop() {
         (void)fd;
         if (!conn) continue;
         if (!conn->buffer.empty()) {
-            reject_connection_503(conn->fd, "server is shutting down");
+            reject_connection_503(conn->fd, "server is shutting down", conn.get());
         }
         close_io_conn(std::move(conn), true);
     }

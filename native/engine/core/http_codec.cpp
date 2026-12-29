@@ -216,11 +216,21 @@ bool parse_max_tokens_field(const json::Value& root,
     return true;
 }
 
-bool parse_stream_options(const json::Value& root, bool& include_usage, std::string& err) {
+bool parse_stream_options(const json::Value& root, bool& include_usage, std::string& err,
+                          bool* continuous_usage_stats = nullptr) {
     if (const auto* so = root.find("stream_options"); so && !so->is_null()) {
         if (!so->is_object()) {
             err = "'stream_options' must be an object";
             return false;
+        }
+        if (continuous_usage_stats) {
+            if (const auto* v = so->find("continuous_usage_stats"); v && !v->is_null()) {
+                if (!v->is_bool()) {
+                    err = "'stream_options.continuous_usage_stats' must be a boolean";
+                    return false;
+                }
+                *continuous_usage_stats = *v->as_bool();
+            }
         }
         if (const auto* iu = so->find("include_usage"); iu && !iu->is_null()) {
             if (const auto* b = iu->as_bool()) {
@@ -1011,6 +1021,9 @@ int parse_http_headers_strict(std::string_view head,
             }
             saw_auth = true;
             out.headers[std::move(k)] = std::string(raw_val);
+        } else if ((k == "x-q4-run-id" || k == "x-q4-revision") && out.headers.contains(k)) {
+            error = "duplicate configuration condition";
+            return 400;
         } else if (k == "content-length") {
             size_t parsed_cl = 0;
             auto [p, ec] = std::from_chars(raw_val.data(), raw_val.data() + raw_val.size(), parsed_cl);
@@ -1520,7 +1533,9 @@ bool parse_chat_root(json::Value& root,
             return fail422();
         }
     }
-    if (!parse_stream_options(root, req.include_usage, err)) return fail422();
+    if (!parse_stream_options(root, req.include_usage, err, &req.continuous_usage_stats)) {
+        return fail422();
+    }
     if (const auto* re = root.find("reasoning_effort"); re && !re->is_null()) {
         if (re->is_string()) {
             req.reasoning_effort = ascii_to_lower(*re->as_string());
@@ -1712,7 +1727,8 @@ void append_usage_chunk_into(std::string& out,
                              int64_t created,
                              std::string_view model,
                              size_t prompt_tokens,
-                             size_t completion_tokens) {
+                             size_t completion_tokens,
+                             std::optional<double> decode_ms) {
     const size_t total = prompt_tokens + completion_tokens;
     out.clear();
     out.append("{\"id\":\"");
@@ -1729,6 +1745,10 @@ void append_usage_chunk_into(std::string& out,
     append_u64(out, completion_tokens);
     out.append(",\"total_tokens\":");
     append_u64(out, total);
+    if (decode_ms) {
+        bool first = false;
+        append_json_kv_ms(out, first, "decode_ms", *decode_ms);
+    }
     out.append("}}");
 }
 

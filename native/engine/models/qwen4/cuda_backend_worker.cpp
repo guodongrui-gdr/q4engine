@@ -779,6 +779,10 @@ void Q4EngineBackend::worker_admit_request(
     const PrefixMatch* cached_match,
     uint64_t cached_epoch,
     SessionId cached_preferred) {
+    if (rs->req.progress) {
+        rs->summary.queue_wait_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - rs->t0).count();
+    }
     SessionPool& pool = engine_->sessions();
     SessionId preferred = kInvalidSession;
     {
@@ -1018,6 +1022,7 @@ void Q4EngineBackend::worker_admit_request(
     rs->summary.prefill_recompute_tokens = match.recompute_tokens;
     rs->summary.aligned_vllm_recompute_tokens = match.aligned_vllm_recompute_tokens;
     rs->summary.resident_tail_saved_tokens = match.resident_tail_saved_tokens;
+    trace_admission(rs->req, rs->summary);
 
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -1083,7 +1088,8 @@ void Q4EngineBackend::worker_admit_request(
 
     auto enqueue_and_track = [&](size_t rem_new) {
         if (ctx.sched.enqueue(rs->request_id, sid, rs->req.prompt_ids, rem_new,
-                          precomputed, 0) != ScheduleStatus::Ok) {
+                              precomputed, 0, RequestPriority::Normal, 0,
+                              rs->req.progress) != ScheduleStatus::Ok) {
             throw std::runtime_error("Q4EngineBackend: scheduler enqueue failed");
         }
         try {

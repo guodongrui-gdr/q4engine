@@ -6399,7 +6399,10 @@ void Hy41Engine::rebuild_runtime(Hy41EngineConfig cfg) {
 void Hy41Engine::update_decode_options(const Hy41EngineConfig& cfg) {
     Q4_CHECK(cudaStreamSynchronize(impl_->primary_stream.get()));
     if (!cfg.enable_cuda_graph) impl_->destroy_decode_graphs();
-    if (!cfg.enable_dfly2_graph || !cfg.enable_dfly2_spec) impl_->destroy_dfly2_graphs();
+    if (!cfg.enable_dfly2_graph || !cfg.enable_dfly2_spec ||
+        cfg.dfly2_draft_slots != impl_->cfg.dfly2_draft_slots) {
+        impl_->destroy_dfly2_graphs();
+    }
     impl_->cfg = cfg;
     impl_->graph_enabled = cfg.enable_cuda_graph;
     impl_->dfly2_graph_enabled = cfg.enable_cuda_graph && cfg.enable_dfly2_graph;

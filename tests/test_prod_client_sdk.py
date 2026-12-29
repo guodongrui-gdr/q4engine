@@ -2062,6 +2062,8 @@ def test_real_q4_serve_dry_run_contract() -> None:
             str(model_dir),
             "--max-kv-pages",
             "16",
+            "--max-batch-size",
+            "4",
             "--max-resident-states",
             "4",
         ],

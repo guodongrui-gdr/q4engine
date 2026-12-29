@@ -1,4 +1,5 @@
 #include "engine/core/scheduler.hpp"
+#include "engine/core/request_trace.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -363,7 +364,8 @@ ScheduleStatus Scheduler::enqueue(uint64_t request_id,
                                   size_t precomputed_prefix_tokens,
                                   std::optional<size_t> mtp_depth_override,
                                   RequestPriority priority,
-                                  size_t deadline_steps) {
+                                  size_t deadline_steps,
+                                  std::shared_ptr<RequestProgress> progress) {
     if (request_id == 0 || prompt_tokens.empty()) {
         return ScheduleStatus::InvalidRequest;
     }
@@ -404,6 +406,7 @@ ScheduleStatus Scheduler::enqueue(uint64_t request_id,
     req.arrival_step = step_index_;
     req.priority = priority;
     req.deadline_steps = deadline_steps;
+    req.progress = std::move(progress);
     req.mtp.reset(precomputed_prefix_tokens);
 
     const bool is_decode = (req.remaining_prefill() == 0);
@@ -500,6 +503,7 @@ void Scheduler::schedule_step(ScheduleOutput& out) {
         if (chunk == 0) return false;
         const bool was_deadline_aged = is_deadline_aged(r, /*is_prefill=*/true);
         r.state = RequestState::Prefilling;
+        if (r.progress) r.progress->prefill_started();
         r.wait_steps = 0;
         ScheduledItem item;
         item.request_id = entry.id;
@@ -927,6 +931,7 @@ bool Scheduler::on_step_complete(uint64_t request_id,
         }
 
         r.computed_tokens += advance;
+        if (r.progress) r.progress->prefill_processed(advance, rem_after == 0);
         stats_.total_prefill_tokens += advance;
         r.mtp.reset(r.computed_tokens);
         if (reached_eos || rem_after == 0) {

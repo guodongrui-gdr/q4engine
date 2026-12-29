@@ -12,11 +12,13 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -24,13 +26,50 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
 namespace q4::engine::serve {
 
 #ifndef Q4_SERVE_NO_MAIN
+// The local process manager passes a fresh file descriptor at launch. Never
+// accept a destination path over HTTP or wait on a pipe during shutdown.
+static int request_trace_fd(const BackendConfig& backend, bool admin_enabled) {
+    const auto value = runtime_env("Q4_REQUEST_TRACE_FD");
+    if (value.empty()) return -1;
+    int fd = -1;
+    const auto last = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), last, fd);
+    struct stat info {};
+    const int flags = fd >= 3 ? ::fcntl(fd, F_GETFL) : -1;
+    if (!admin_enabled || ec != std::errc{} || ptr != last || fd < 3 ||
+        ::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size || info.st_nlink > 1 ||
+        flags < 0 || (flags & O_ACCMODE) == O_RDONLY ||
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        throw std::invalid_argument(
+            "Q4_REQUEST_TRACE_FD requires Q4_ADMIN_KEY and an empty writable regular file");
+    }
+    namespace fs = std::filesystem;
+    const auto target = fs::read_symlink("/proc/self/fd/" + value);
+    require_outside_models(fs::weakly_canonical(fs::absolute(target)), backend);
+    return fd;
+}
+
+static bool save_request_trace(int fd, const HttpServer& server) {
+    const auto snapshot = server.shutdown_request_snapshot();
+    size_t pos = 0;
+    while (pos < snapshot.size()) {
+        const auto n = ::pwrite(fd, snapshot.data() + pos, snapshot.size() - pos, pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += static_cast<size_t>(n);
+    }
+    return ::fsync(fd) == 0;
+}
+
 struct ServeOptions {
     std::string host = "127.0.0.1";
     bool host_from_cli = false;
@@ -492,6 +531,7 @@ static void print_usage(std::ostream& os) {
        << "  Q4_LOAD_PROFILE=1                        Log weight transfer timing\n"
        << "  Q4_KV_MODEL_REVISION          Optional cache-isolation revision id for weight updates\n"
        << "  Q4_ADMIN_KEY                  Separate bearer key for loopback /admin/ routes (off by default)\n"
+       << "  Q4_REQUEST_TRACE_FD           Inherited file for final request metrics (requires Q4_ADMIN_KEY)\n"
        << "  Q4_RUNTIME_CONFIG             Optional JSON override file outside model directories\n";
 }
 #endif // Q4_SERVE_NO_MAIN
@@ -594,8 +634,10 @@ static void log_request_summary(std::string_view id,
     line.append(" tool_parse_fail=").append(std::to_string(tool_parse_fail));
     line.append(" unclosed_tool=").append(unclosed_tool ? "1" : "0");
     line.append(" client_abort=").append(client_abort ? "1" : "0");
-    line.append(" last_ids=");
-    last_ids.append_to(line);
+    if (last_ids.count != 0) {
+        line.append(" last_ids=");
+        last_ids.append_to(line);
+    }
     line.append(" prefix_hit=").append(std::to_string(prefix_hit));
     if (prefill_recompute_tokens.has_value()) {
         line.append(" recompute=").append(std::to_string(*prefill_recompute_tokens));
@@ -917,7 +959,7 @@ inline GenerationResult run_completion_shared(HttpServer& server,
     const double tokenize_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
             .count();
-    check_serve_prompt(backend, req, prompt_ids.size());
+    check_serve_prompt(backend, req, prompt_ids.size(), tokenize_ms);
     GenerationRequest greq = build_generation_request(
         std::move(prompt_ids), default_stop_ids, req.max_tokens, sampling, backend, is_cancelled);
 
@@ -946,8 +988,8 @@ inline GenerationResult run_completion_shared(HttpServer& server,
         sum.prompt_tokens = greq.prompt_ids.size();
         sum.finish_reason = "cancelled";
     } else {
-        sum = backend.generate(
-            greq,
+        sum = generate_for_server(
+            backend, greq, req.progress,
             [&](const GenerationToken& tok) -> bool {
                 if (!saw_first_tok) {
                     saw_first_tok = true;
@@ -957,7 +999,7 @@ inline GenerationResult run_completion_shared(HttpServer& server,
                     client_abort = true;
                     return false;
                 }
-                last_ids.push(tok.token_id);
+                if (!req.progress) last_ids.push(tok.token_id);
                 if (is_stop_tok(tok)) {
                     if (!stream_flushed) {
                         stream_flushed = true;
@@ -1426,7 +1468,7 @@ inline void wire_tokenized_handlers(HttpServer& server,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
                 .count();
 
-        check_serve_prompt(backend, req, prompt_ids.size());
+        check_serve_prompt(backend, req, prompt_ids.size(), tokenize_ms);
         GenerationRequest greq = build_generation_request(
             std::move(prompt_ids), default_stop_ids, req.max_tokens, req.sampling, backend,
             req.is_cancelled);
@@ -1647,8 +1689,8 @@ inline void wire_tokenized_handlers(HttpServer& server,
             sum.prompt_tokens = greq.prompt_ids.size();
             sum.finish_reason = "cancelled";
         } else {
-            sum = backend.generate(
-                greq,
+            sum = generate_for_server(
+                backend, greq, req.progress,
                 [&](const GenerationToken& tok) -> bool {
                     if (!saw_first_tok) {
                         saw_first_tok = true;
@@ -1658,7 +1700,7 @@ inline void wire_tokenized_handlers(HttpServer& server,
                         client_abort = true;
                         return false;
                     }
-                    last_ids.push(tok.token_id);
+                    if (!req.progress) last_ids.push(tok.token_id);
                     if (is_stop_tok(tok)) {
                         flush_active_stream();
                         return true;
@@ -1761,7 +1803,7 @@ inline void wire_tokenized_handlers(HttpServer& server,
                         return feed_content_or_raw_tool(piece, /*flush_all=*/false);
                     }
                     return true;
-                });
+                }, req.on_generated_token);
         }
 
         if (sum.finish_reason == "cancelled" && !content_filter.stopped()) client_abort = true;
@@ -1925,7 +1967,7 @@ inline void wire_adapter_handlers(HttpServer& server,
         const double tokenize_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tok_t0)
                 .count();
-        check_serve_prompt(backend, req, prompt_ids.size());
+        check_serve_prompt(backend, req, prompt_ids.size(), tokenize_ms);
         GenerationRequest greq = build_generation_request(
             std::move(prompt_ids), default_stop_ids, req.max_tokens, req.sampling, backend,
             req.is_cancelled);
@@ -1981,8 +2023,8 @@ inline void wire_adapter_handlers(HttpServer& server,
             sum.prompt_tokens = greq.prompt_ids.size();
             sum.finish_reason = "cancelled";
         } else {
-            sum = backend.generate(
-                greq,
+            sum = generate_for_server(
+                backend, greq, req.progress,
                 [&](const GenerationToken& tok) -> bool {
                     if (!saw_first_tok) {
                         saw_first_tok = true;
@@ -1992,7 +2034,7 @@ inline void wire_adapter_handlers(HttpServer& server,
                         client_abort = true;
                         return false;
                     }
-                    last_ids.push(tok.token_id);
+                    if (!req.progress) last_ids.push(tok.token_id);
                     if (is_stop_tok(tok)) {
                         if (!parser_flushed) {
                             parser_flushed = true;
@@ -2001,7 +2043,7 @@ inline void wire_adapter_handlers(HttpServer& server,
                         return true;
                     }
                     return parser->push_token(tok.token_id, on_parser_event);
-                });
+                }, req.on_generated_token);
         }
         if (sum.finish_reason == "cancelled" && !content_filter.stopped()) client_abort = true;
         if (!client_abort && !content_filter.stopped()) {
@@ -2371,27 +2413,48 @@ int main(int argc, char** argv) {
 
     const auto admin_key = serve::runtime_env("Q4_ADMIN_KEY");
     std::optional<serve::RuntimeFile> runtime_file;
+    int trace_fd = -1;
     try {
         if (!admin_key.empty() && (admin_key == opts.api_key ||
                                    admin_key.find_first_of(" \t\r\n") != std::string::npos)) {
             throw std::invalid_argument("Q4_ADMIN_KEY must be separate from the API key without whitespace");
         }
+        trace_fd = serve::request_trace_fd(bcfg, !admin_key.empty());
         runtime_file.emplace(serve::runtime_env("Q4_RUNTIME_CONFIG"), bcfg, spec);
         if (spec.arch == ModelArchitecture::MuseGlimmer && !opts.watermark_explicit) {
             // Preserve Muse's on-demand allocation until admission control is requested.
             bcfg.kv_admission_watermark = 0;
         }
-        serve::RuntimeConfig initial{bcfg, defaults, opts.log_format};
+        serve::RuntimeConfig initial{
+            bcfg, defaults, opts.log_format,
+            HttpRuntimeOptions{opts.cors_origin, opts.max_body_bytes, opts.read_timeout_ms,
+                               opts.write_timeout_ms, opts.shutdown_timeout_ms}};
         initial.patch(runtime_file->settings(), spec.arch);
         bcfg = std::move(initial.backend);
         defaults = std::move(initial.sampling);
         opts.log_format = initial.format;
+        opts.cors_origin = std::move(initial.http.cors_origin);
+        opts.max_body_bytes = initial.http.max_body_bytes;
+        opts.read_timeout_ms = initial.http.read_timeout_ms;
+        opts.write_timeout_ms = initial.http.write_timeout_ms;
+        opts.shutdown_timeout_ms = initial.http.shutdown_timeout_ms;
         opts.max_batch_size = bcfg.max_batch_size;
         opts.max_prefill_chunk = bcfg.max_prefill_chunk;
         opts.max_prefill_chunk_with_decode = bcfg.max_prefill_chunk_with_decode;
         opts.decode_steps_per_prefill = bcfg.decode_steps_per_prefill_chunk;
+        opts.decode_recent_grace_steps = bcfg.decode_recent_grace_steps;
+        opts.short_prefill_fast_tokens = bcfg.short_prefill_fast_tokens;
         opts.short_prefill_first = bcfg.short_prefill_first;
         opts.enable_mixed_batch = bcfg.enable_mixed_batch;
+        opts.prewarm_small_graphs = bcfg.prewarm_small_graphs;
+        opts.enable_lpm_admission = bcfg.enable_lpm_admission;
+        opts.prefix_coalesce_min_tokens = bcfg.prefix_coalesce_min_tokens;
+        opts.enable_tree_mtp = bcfg.enable_tree_mtp;
+        opts.enable_mixed_mtp = bcfg.enable_mixed_mtp;
+        opts.enable_tool_spec = bcfg.enable_tool_spec;
+        opts.max_resident_states = bcfg.max_resident_states;
+        opts.scratch_bytes = bcfg.scratch_arena_bytes;
+        opts.dflash_block_size = bcfg.dflash_block_size;
         opts.kv_admission_watermark = bcfg.kv_admission_watermark;
         opts.gpu_memory_utilization = bcfg.gpu_memory_utilization;
         if (!admin_key.empty() || runtime_file->settings().contains("kv_admission_watermark") ||
@@ -2639,6 +2702,17 @@ int main(int argc, char** argv) {
                    "q4_serve received signal " + std::to_string(stop_sig) +
                        ", draining in-flight requests...");
     server.stop();
+    if (trace_fd >= 0) {
+        bool saved = false;
+        try {
+            saved = serve::save_request_trace(trace_fd, server);
+        } catch (const std::exception&) {
+            // The managed process can still exit normally if collection failed.
+        }
+        if (::close(trace_fd) != 0 || !saved) {
+            emit_lifecycle(stderr, "warn", "request_trace_error", "Could not save final request metrics");
+        }
+    }
     emit_lifecycle(stdout, "info", "server_stopped", "q4_serve stopped cleanly.");
     return 0;
 }

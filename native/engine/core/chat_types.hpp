@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace q4::engine {
+
+class RequestProgress;
 
 struct ToolCall {
     std::string id;
@@ -66,6 +69,7 @@ struct CompletionRequest {
     std::function<bool()> is_cancelled;
     // Populated by the tokenizer even when generation fails before returning usage.
     mutable std::optional<size_t> log_prompt_tokens{};
+    std::shared_ptr<RequestProgress> progress{};
 };
 
 struct ResponseFormat {
@@ -84,6 +88,7 @@ struct ChatCompletionRequest {
     size_t max_tokens = 128;
     bool stream = false;
     bool include_usage = true;
+    bool continuous_usage_stats = false;
     bool enable_thinking = true;
     std::string reasoning_effort; // optional: "xhigh", "high", "low", "off"
     std::vector<ToolDefinition> tools;
@@ -95,6 +100,9 @@ struct ChatCompletionRequest {
     std::function<bool()> is_cancelled;
     // Populated by the tokenizer even when generation fails before returning usage.
     mutable std::optional<size_t> log_prompt_tokens{};
+    std::shared_ptr<RequestProgress> progress{};
+    // Called for each backend token, including tokens buffered by the chat parser.
+    std::function<bool()> on_generated_token{};
 };
 
 struct GenerationResult {

@@ -620,8 +620,8 @@ void MuseEngineBackend::start_worker() {
 
 void MuseEngineBackend::reconfigure(const BackendConfig& next) {
     if (next.model_dir != cfg_.model_dir || next.dflash_model_dir != cfg_.dflash_model_dir ||
-        next.dflash_block_size != cfg_.dflash_block_size || next.dry_run ||
-        (next.speculation_enabled && !engine_->has_dflash2())) {
+        next.dry_run || (next.speculation_enabled && !engine_->has_dflash2()) ||
+        (!engine_->has_dflash2() && next.dflash_block_size != cfg_.dflash_block_size)) {
         throw std::invalid_argument("Muse update requires the same resident model and draft");
     }
     const BackendConfig previous = cfg_;
@@ -634,6 +634,14 @@ void MuseEngineBackend::reconfigure(const BackendConfig& next) {
     updated.enable_cuda_graphs = next.enable_cuda_graphs;
     updated.gpu_memory_utilization = next.gpu_memory_utilization;
     updated.max_kv_pages_explicit = next.max_kv_pages_explicit;
+    updated.scratch_bytes =
+        (next.scratch_arena_bytes == kDefaultScratchArenaBytes) ? 0u : next.scratch_arena_bytes;
+    updated.dflash_block_size =
+        next.dflash_block_size > 0 ? next.dflash_block_size : kMuseDFlashMaxBlockSize;
+    if (engine_->has_dflash2() &&
+        (updated.dflash_block_size < 2u || updated.dflash_block_size > kMuseDFlashMaxBlockSize)) {
+        throw std::invalid_argument("Muse dflash_block_size is out of range");
+    }
     if (!updated.max_batch_size || updated.max_batch_size > 64u || updated.max_kv_pages < 2u ||
         updated.max_kv_pages > updated.vram_capacity_bytes / muse_global_kv_page_bytes(updated.global_kv_dtype)) {
         throw std::invalid_argument("Muse batch size or KV capacity is out of range");
@@ -644,6 +652,8 @@ void MuseEngineBackend::reconfigure(const BackendConfig& next) {
                          updated.max_kv_pages != previous_engine.max_kv_pages ||
                          updated.global_kv_dtype != previous_engine.global_kv_dtype ||
                          updated.enable_cuda_graphs != previous_engine.enable_cuda_graphs ||
+                         updated.scratch_bytes != previous_engine.scratch_bytes ||
+                         updated.dflash_block_size != previous_engine.dflash_block_size ||
                          next.speculation_enabled != previous.speculation_enabled ||
                          next.max_seq_len != previous.max_seq_len;
     if (rebuild) {
@@ -1681,8 +1691,10 @@ bool MuseEngineBackend::admit_single_request(WorkerContext& ctx,
     }
 
     const size_t sched_max_new = std::max<size_t>(rs->req.max_tokens, 1u);
+    trace_admission(rs->req, rs->summary);
     const ScheduleStatus st = ctx.sched.enqueue(
-        rs->request_id, sid, rs->req.prompt_ids, sched_max_new, precomputed, size_t{0});
+        rs->request_id, sid, rs->req.prompt_ids, sched_max_new, precomputed,
+        size_t{0}, RequestPriority::Normal, 0, rs->req.progress);
     if (st != ScheduleStatus::Ok) {
         throw std::runtime_error("MuseEngineBackend: Scheduler::enqueue rejected request");
     }
@@ -3211,6 +3223,7 @@ void MuseEngineBackend::run_dflash_verify_step(
         rs->summary.mtp_drafted_tokens += K;
         rs->summary.mtp_accepted_tokens += accepted;
         rs->summary.mtp_rejected_tokens += (K - accepted);
+        trace_verification(rs->req, rs->summary);
         {
             std::lock_guard<std::mutex> lock(mu_);
             metrics_.dflash_drafted_tokens_total += K;

@@ -3,6 +3,7 @@
 #include "engine/core/kv_tier/types.hpp"
 #include "engine/core/model_registry.hpp"
 #include "engine/core/model_spec.hpp"
+#include "engine/core/request_trace.hpp"
 #include "engine/core/scheduler.hpp"
 #include "engine/core/server.hpp"
 #include "engine/core/session.hpp"
@@ -443,6 +444,7 @@ struct GenerationRequest {
     // serially with on_token and only during generate() (HTTP request lifetime).
     std::function<bool()> is_cancelled{};
     std::vector<MultimodalImageInput> images{};
+    std::shared_ptr<RequestProgress> progress{};
 };
 
 inline bool is_generation_stop_token(const GenerationRequest& req,
@@ -498,6 +500,21 @@ struct GenerationSummary {
     size_t indexpool_score_rounds = 0;
     size_t scratch_peak_bytes = 0;
 };
+
+inline void trace_admission(const GenerationRequest& req, const GenerationSummary& sum) {
+    if (req.progress) {
+        req.progress->admitted(sum.queue_wait_ms.value_or(0), sum.prefix_matched_tokens,
+                               sum.prefill_recompute_tokens);
+    }
+}
+
+inline void trace_verification(const GenerationRequest& req, const GenerationSummary& sum) {
+    if (req.progress) {
+        // Some backends also include DFlash2 in their MTP counters.
+        req.progress->verified(std::max(sum.mtp_drafted_tokens, sum.dflash_drafted_tokens),
+                               std::max(sum.mtp_accepted_tokens, sum.dflash_accepted_tokens));
+    }
+}
 
 struct BackendMetrics {
     uint64_t requests_total = 0;
@@ -679,8 +696,9 @@ inline size_t hy41_serving_context_limit(const IEngineBackend& backend) {
 
 template <typename Request>
 inline void check_serve_prompt(const IEngineBackend& backend, const Request& req,
-                               size_t prompt_tokens) {
+                               size_t prompt_tokens, std::optional<double> tokenize_ms = {}) {
     req.log_prompt_tokens = prompt_tokens;
+    if (req.progress) req.progress->tokenized(prompt_tokens, tokenize_ms);
     if (backend.model_spec().arch != ModelArchitecture::Hy41Flash) return;
     const size_t limit = hy41_serving_context_limit(backend);
     if (prompt_tokens > limit || req.max_tokens > limit - prompt_tokens) {
@@ -690,6 +708,23 @@ inline void check_serve_prompt(const IEngineBackend& backend, const Request& req
             " tokens and max_tokens is " + std::to_string(req.max_tokens) +
             ". Shorten the prompt or reduce max_tokens.");
     }
+}
+
+// Count tokens at the backend callback, before the tokenizer can merge pieces
+// into a single SSE event. The final result accounts for interrupted delivery.
+inline GenerationSummary generate_for_server(
+    IEngineBackend& backend, GenerationRequest& req,
+    const std::shared_ptr<RequestProgress>& progress,
+    const IEngineBackend::TokenCallback& callback,
+    const std::function<bool()>& on_generated_token = {}) {
+    if (!progress && !on_generated_token) return backend.generate(req, callback);
+    req.progress = progress;
+    if (progress) progress->submitted();
+    return backend.generate(req, [&](const GenerationToken& token) {
+        if (progress) progress->token();
+        if (on_generated_token && !on_generated_token()) return false;
+        return !callback || callback(token);
+    });
 }
 
 // Deterministic CPU-only backend simulating exact WeightBudget + SessionPool +
@@ -878,6 +913,10 @@ public:
         GenerationSummary summary{};
         summary.request_id = rid;
         summary.prompt_tokens = req.prompt_ids.size();
+        if (req.progress) {
+            summary.queue_wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        }
         if (cancelled()) {
             summary.finish_reason = "cancelled";
             return summary;
@@ -892,6 +931,7 @@ public:
         summary.prefill_recompute_tokens = match.recompute_tokens;
         summary.aligned_vllm_recompute_tokens = match.aligned_vllm_recompute_tokens;
         summary.resident_tail_saved_tokens = match.resident_tail_saved_tokens;
+        trace_admission(req, summary);
 
         metrics_.prompt_tokens_total += summary.prompt_tokens;
         metrics_.prefix_hit_tokens_total += match.matched_tokens;
@@ -965,7 +1005,8 @@ public:
 
         if (req.max_tokens > 0 || !prefill_done) {
             const ScheduleStatus st = scheduler_.enqueue(
-                rid, sid, req.prompt_ids, req.max_tokens, precomputed, mtp_depth);
+                rid, sid, req.prompt_ids, req.max_tokens, precomputed, mtp_depth,
+                RequestPriority::Normal, 0, req.progress);
             if (st != ScheduleStatus::Ok) {
                 throw std::runtime_error("DryRunBackend: scheduler enqueue rejected request");
             }
@@ -1021,6 +1062,7 @@ public:
                     summary.mtp_drafted_tokens += dflash_draft_count;
                     summary.mtp_accepted_tokens += accepted;
                     summary.mtp_rejected_tokens += rejected;
+                    trace_verification(req, summary);
                     metrics_.dflash_drafted_tokens_total += dflash_draft_count;
                     metrics_.dflash_accepted_tokens_total += accepted;
                     metrics_.dflash_verify_steps_total += 1u;
@@ -1101,6 +1143,7 @@ public:
                     summary.mtp_drafted_tokens += vr->drafted;
                     summary.mtp_accepted_tokens += vr->accepted;
                     summary.mtp_rejected_tokens += vr->rejected;
+                    trace_verification(req, summary);
                     metrics_.mtp_drafted_tokens_total += vr->drafted;
                     metrics_.mtp_accepted_tokens_total += vr->accepted;
                     metrics_.mtp_rejected_tokens_total += vr->rejected;
@@ -1543,8 +1586,8 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
                 sum.prompt_tokens = greq.prompt_ids.size();
                 sum.finish_reason = "cancelled";
             } else {
-                sum = backend.generate(
-                    greq,
+                sum = generate_for_server(
+                    backend, greq, req.progress,
                     on_delta ? IEngineBackend::TokenCallback(
                                    [&req, &on_delta](const GenerationToken& tok) -> bool {
                                        if (req.is_cancelled && req.is_cancelled()) {
@@ -1607,8 +1650,8 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
                 sum.prompt_tokens = greq.prompt_ids.size();
                 sum.finish_reason = "cancelled";
             } else {
-                sum = backend.generate(
-                    greq,
+                sum = generate_for_server(
+                    backend, greq, req.progress,
                     on_delta ? IEngineBackend::TokenCallback(
                                    [&req, &on_delta](const GenerationToken& tok) -> bool {
                                        if (req.is_cancelled && req.is_cancelled()) {
@@ -1621,7 +1664,8 @@ inline void wire_serve_handlers(HttpServer& server, IEngineBackend& backend) {
                                           [&req](const GenerationToken&) -> bool {
                                               return !req.is_cancelled();
                                           })
-                                    : IEngineBackend::TokenCallback{}));
+                                    : IEngineBackend::TokenCallback{}),
+                    req.on_generated_token);
             }
 
             server.record_prefix_hits(

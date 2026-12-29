@@ -66,6 +66,27 @@ python3 -m pytest -q tests/test_prod_client_sdk.py
 
 在 `/metrics` 中，`q4engine_admission_waiting_requests` 表示等待准入的请求数，`q4engine_scheduler_active_requests` 包含已进入 Prefill 或 Decode 的请求。日志中的 `queue_wait_ms` 统计请求提交给后端后等待准入或取消的时间，TTFT 包含这段时间。若 CUDA 严重错误导致上下文失效，健康检查和新推理请求将返回 HTTP 503，需要重启服务。
 
+## 本机管理后台
+
+[Q4Engine Console](console/README.md) 可连接现有推理服务，也可在空闲端口托管一个新实例。后台提供模型启停与切换、逐请求跟踪、GPU 和 KV Cache 监控、配置预检、热更新及流式对话。逐请求记录只包含计数、耗时和状态，不保存输入输出文本。历史数据存入 SQLite，也可查询 Prometheus 聚合曲线。
+
+在仓库根目录使用 Node.js 22.12 或更高版本、npm 和 uv 打包。安装后运行后台无需 Node.js。下面的命令连接已有的本机服务。
+
+```bash
+./scripts/build_console.sh
+uv venv --python 3.13 .local/console-env
+uv pip install --python .local/console-env/bin/python .local/console-wheels/*.whl nvidia-ml-py
+.local/console-env/bin/q4_console --engine-url http://127.0.0.1:31004
+```
+
+后台默认只监听本机回环地址。打开 [http://127.0.0.1:31005](http://127.0.0.1:31005)，使用终端打印的一次性口令登录。长期使用可运行 `.local/console-env/bin/q4_console --hash-password` 生成密码哈希，并通过 `Q4_CONSOLE_PASSWORD_HASH` 配置。推理和管理密钥分别通过 `Q4_API_KEY`、`Q4_ADMIN_KEY` 传入，取值需与引擎一致。
+
+需要从受信网络内的其他设备访问时，在启动后台的命令中添加 `--host 0.0.0.0`，监听所有 IPv4 网卡。浏览器使用 `http://<服务器实际 IPv4 地址>:31005` 访问。若修改了 `--port`，请使用对应的后台端口。浏览器写操作要求 `Host` 与 `Origin` 同源。HTTP 流量未经加密，仅在受信网络使用。后台仍通过本机回环地址连接 `q4_serve`，禁止转发引擎的 `/admin/` 路径。
+
+需要启动、停止和切换模型时，在后台命令中添加 `--server-bin ./build/q4_serve --model-root /var/models`，并为受管实例选择未占用的引擎端口。后台不会接管外部进程。切换模型会中断服务，旧进程退出后才会加载新模型。后台退出时受管引擎继续运行。
+
+新版引擎启用 `Q4_ADMIN_KEY` 后，通过 `GET /admin/requests?after=0&limit=256` 提供活跃请求和最近 4096 条完成记录。后台按游标补读短请求。旧版引擎仍可查看聚合指标，需在维护窗口重启至新版才能使用逐请求跟踪。配置重载和缓存重置可同时发送 `X-Q4-Run-Id` 与 `X-Q4-Revision`，运行标识或配置版本已变化时引擎返回 HTTP 409。
+
 ## 三个模型共用的配置热更新
 
 Qwen4、Muse-Glimmer 和 Hy4.1 共用同一组管理接口。默认关闭，启动新版服务时需单独设置 `Q4_ADMIN_KEY`，与推理密钥分开。管理请求使用 Bearer 鉴权，只允许本机回环连接。反向代理和隧道也可能从回环地址连接，部署时应禁止转发 `/admin/`。
@@ -80,9 +101,9 @@ curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type:
 
 | 预检结果 | 可修改的字段 | 生效方式 |
 |---|---|---|
-| `online` | `temperature`、`top_p`、`top_k`、`log_format`、`kv_admission_watermark` | 新请求使用新的采样默认值，下一次准入判断使用新水位，0 表示关闭。 |
-| `drain` | `enable_mixed_batch`、`max_prefill_chunk`、`max_prefill_chunk_with_decode`、`decode_steps_per_prefill_chunk`、`short_prefill_first` | 等现有请求结束后更换调度策略。Hy4.1 的 Prefill 单块仍受 1536 token 安全上限约束。 |
-| `rebuild` | `max_batch_size`、`max_kv_pages`、`kv_cache_dtype`、`enable_cuda_graphs`、`speculation_enabled` | 排空请求后按需重建资源，保留模型权重，可能清空前缀缓存和 CUDA Graph。 |
+| `online` | `temperature`、`top_p`、`top_k`、`log_format`、`kv_admission_watermark`、`cors_origin`、`max_body_bytes`、`read_timeout_ms`、`write_timeout_ms`、`shutdown_timeout_ms` | 无需排空，立即对新请求、响应头、超时和下一次准入判断生效；`max_body_bytes` 下限为 16 KiB，防止管理接口被自身锁死。 |
+| `drain` | `enable_mixed_batch`、`max_prefill_chunk`、`max_prefill_chunk_with_decode`、`decode_steps_per_prefill_chunk`、`decode_recent_grace_steps`、`short_prefill_fast_tokens`、`short_prefill_first`、`prewarm_small_graphs`；Qwen4 另支持 `enable_lpm_admission`、`prefix_coalesce_min_tokens`、`enable_tree_mtp`、`enable_mixed_mtp`、`enable_tool_spec` | 等现有请求结束后更换调度或解码策略，保留模型权重与 KV 缓存。Hy4.1 的 Prefill 单块仍受 1536 token 安全上限约束。 |
+| `rebuild` | `max_batch_size`、`max_kv_pages`、`kv_cache_dtype`、`scratch_bytes`、`dflash_block_size`、`enable_cuda_graphs`、`speculation_enabled`；Qwen4 另支持 `max_resident_states` | 排空请求后按需重建资源，保留模型权重，可能清空前缀缓存和 CUDA Graph。`scratch_bytes` 设为 `0` 表示自动规划，显式值低于模型最低需求时会自动向上钳位。 |
 
 Qwen4 固定使用 NVFP4 QSA 和 FP8 索引。Muse 支持 `bf16`、`nvfp4`，Hy4.1 支持 `bf16`、`fp8`。Muse 默认按需分配，启用水位后会按输入与最大输出预留 KV 页，可能降低并发度。投机解码只能启用已加载的草稿模型，关闭后仍保留草稿权重。
 
