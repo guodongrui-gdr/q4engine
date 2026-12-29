@@ -849,11 +849,12 @@ public:
         }
 
         if (body_mode_ == BodyMode::ToolCall) {
-            if (!tool_buf_.empty()) {
+            if (!trim_ascii_ws(tool_buf_).empty()) {
                 const bool closed = (tool_buf_.find(kMgAtemClose) != std::string::npos);
                 if (!closed) unclosed_tool_ = true;
                 (void)finalize_tool_buf(closed, emit);
             }
+            tool_buf_.clear();
         } else if (in_raw_atem_) {
             in_raw_atem_ = false;
             unclosed_tool_ = true;
@@ -913,7 +914,7 @@ private:
             } else if (body_mode_ == BodyMode::Content && tools_enabled_ && !raw_buf_.empty()) {
                 if (!feed_content("", /*flush_all=*/true, emit)) return false;
             }
-            if (body_mode_ == BodyMode::ToolCall && !tool_buf_.empty()) {
+            if (body_mode_ == BodyMode::ToolCall && !trim_ascii_ws(tool_buf_).empty()) {
                 const bool closed = (tool_buf_.find(kMgAtemClose) != std::string::npos);
                 if (!closed) unclosed_tool_ = true;
                 if (!finalize_tool_buf(closed, emit)) return false;
@@ -1050,7 +1051,7 @@ private:
                 std::string tail = tool_buf_.substr(after);
                 tool_buf_ = std::move(block);
                 if (!finalize_tool_buf(/*has_close_tag=*/true, emit)) return false;
-                if (!tail.empty()) {
+                if (!tail.empty() && !trim_ascii_ws(tail).empty()) {
                     tool_buf_ = std::move(tail);
                 }
             }
@@ -1982,7 +1983,7 @@ bool hy41_format_tool_json(const ToolDefinition& tool, std::string& out) {
         if (!first) out.append(", ");
         first = false;
         out.push_back('"');
-        out.append(k);
+        json::escape_string_into(out, k);
         out.append("\": ");
         json::dump_into(v, out, /*spaced=*/true);
     }
@@ -2485,9 +2486,10 @@ public:
                     tool_buf_.append(kHy41ToolCallEndTok);
                     if (in_bare_tool_call_) {
                         in_tool_calls_ = false;
-                        in_bare_tool_call_ = false;
                         in_raw_tool_ = false;
-                        return finalize_tool_buf(/*has_close_tag=*/true, emit);
+                        const bool ok = finalize_tool_buf(/*has_close_tag=*/true, emit);
+                        in_bare_tool_call_ = false;
+                        return ok;
                     }
                 }
                 return true;
