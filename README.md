@@ -1,3 +1,5 @@
+<img src="console/web/public/q4.svg" align="right" width="80" height="80" alt="">
+
 # Q4Engine
 
 **English** | [简体中文](README_zh.md)
