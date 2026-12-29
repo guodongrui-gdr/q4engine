@@ -50,7 +50,7 @@ flowchart TD
    - Without an index, it checks `model.safetensors` first, otherwise loading sorted `*.safetensors` shards. No `weights.tsv` is required.
    - Parses shard headers in parallel using 8 threads via `q4::read_safetensors_header()`, recording exact byte offsets and sizes (exposed via `scan_ms()`).
 2. **Read-only `mmap` and asynchronous prefetch (`MmapShardPool`)**
-   - Wraps an arbitrary number of read-only memory-mapped shards with automatic RAII unmapping and no fixed shard-count cap.
+   - Wraps an arbitrary number of read-only memory-mapped shards with automatic scope-based unmapping and no fixed shard-count cap.
    - On Linux, sets `MADV_SEQUENTIAL` and `posix_fadvise(POSIX_FADV_SEQUENTIAL)` and issues page-aligned async `madvise(MADV_WILLNEED)` hints per slice to overlap disk reads with host-to-device (H2D) copies.
 3. **Transparent Huge Pages + AVX2 non-temporal copies + multi-stream H2D (`ThpPinnedBuffer` & `stream_shards_to_device`)**
    - `ThpPinnedBuffer` allocates `mmap(MAP_ANONYMOUS)` memory with `MADV_HUGEPAGE`, `MADV_WILLNEED`, and `cudaHostRegister` (falling back to `cudaHostAlloc` if registration fails) to avoid small 4 KiB page overhead.

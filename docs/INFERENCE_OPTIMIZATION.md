@@ -97,6 +97,23 @@ The flags below default to enabled. To test one in isolation, set it to `0` befo
 | `Q4_DFLASH_MIXED_AR` | Reuse AR decode CUDA Graphs for mixed-temperature batches (requires CUDA Graphs and mixed-temperature batching). |
 | `Q4_DFLASH_GREEDY_BATCH_GATE` | Gate drafting and verification on predicted gain for greedy batches. |
 | `Q4_DFLASH_STOCH_BATCH_GATE` | Gate drafting and verification on predicted gain for sampled batches. |
+| `Q4_HY41_BATCH_PREFILL` | Batch eligible Hy4.1 prefill items in a single scheduler step (default enabled; set to `0`, `false`, or `off` to disable). |
+| `Q4_HY41_ADAPTIVE_DFLY2` | Enable adaptive Hy4.1 DFly2.1 verification width adjustment (default enabled; set to `0`, `false`, or `off` to disable). |
+| `Q4_HY41_MIXED_BATCH` | Piggyback eligible autoregressive decode items into Hy4.1 prefill batches (default enabled; set to `0`, `false`, or `off` to disable). |
+| `Q4_QWEN4_MIXED_FOLD_N1` | Fold 1-token warm prefix-hit prefill items into Qwen4 decode CUDA Graphs (default enabled; set to `0` to disable). |
+| `Q4_QSA_TOPK_SPLIT_CTA` | Use 3-stage PDL (programmatic dependent launch) split-CTA Top-512 selection for Qwen4 long contexts `>= 256K` (default enabled; set to `0` to disable). |
+| `Q4_MUSE_MIXED_TOPK` | Enable stochastic sampled requests in Muse mixed prefill+decode batches (default enabled; set to `0` to disable). |
+
+Tuning controls for Qwen4 DFlash2 and Hy4.1 IndexPool:
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `Q4_DFLASH_STOCH_GATE_MODE` | `b3` | Stochastic batch fallback gate mode: `legacy` (`0`) or `b3` / `include_b3` (`1`). Retired `cost` / `cost_aware` (`2`) values fall back to `b3`. |
+| `Q4_DFLASH_STOCH_GATE_MIN_B` | `3` (`4` in `legacy`) | Minimum batch size for stochastic batch gating; accepts integers in `[2, 8]`. |
+| `Q4_DFLASH_PROBE_INTERVAL` | `8` | Regular decode steps between bypass probes; accepts integers in `[1, 1024]`. |
+| `Q4_HY41_INDEXPOOL_SCORE_CAP_MIB` | Adaptive (`32` / `128` MiB) | Explicit cap in MiB for the Hy4.1 IndexPool scoring buffer. When unset, uses `32 MiB` up to 128K context and `128 MiB` above 128K context. |
+
+For custom prefill sweeps in `q4_bench`, pass `--cold-lens <csv>` to override cold prefill prompt lengths (for example, `132096,175104,147456`; supports `K`/`M` suffixes) and `--inc-cases <csv>` to pass explicit `history+append` pairs for incremental prefill (for example, `128K+1K,174080+1K`). `--inc-cases` is mutually exclusive with `--inc-history-lens` and `--inc-append-lens`.
 
 The flags below default to disabled. Benchmark them on your target request distribution before enabling.
 

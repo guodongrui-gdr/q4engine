@@ -81,7 +81,7 @@ Inspect any skipped items in the CTest report. Tests skipped due to missing hard
 | `--mtp-depth <0..5>` | `0` | MTP speculative draft depth (`3` recommended for interactive workloads; mutually exclusive with `--dflash-model`) |
 | `--dflash-model <dir>` | Empty | DFlash2 speculative draft model directory (mutually exclusive with `--mtp-depth > 0`) |
 | `--dflash-block-size <2..16>` | `8` | DFlash2 speculative verification block size (`16` recommended for Muse Glimmer) |
-| `--kv-cache-dtype <bf16\|nvfp4>` | `bf16` | Global KV Cache precision option (for Muse Glimmer; supported by `q4_serve`, `q4_cli`, and `q4_bench`; `nvfp4` reduces KV VRAM by `3.56×`) |
+| `--kv-cache-dtype <bf16\|nvfp4\|fp8>` | `bf16` | Global KV Cache precision option (`nvfp4` for Muse Glimmer, reducing KV VRAM by `3.56×`; `fp8` for Hy4.1; supported by `q4_serve`, `q4_cli`, and `q4_bench`) |
 | `--max-batch-size <n>` | `32` | Maximum concurrent decode requests |
 | `--max-kv-pages <n>` | `512` | Maximum KV Cache pages (`2,112` tokens per page); acts as an upper bound when combined with `--gpu-memory-utilization` |
 | `--gpu-memory-utilization <ratio>` | Disabled | vLLM-style automatic VRAM sizing (`0.10..0.98`, also via `Q4_GPU_MEMORY_UTILIZATION`), reserving `1.5 GiB` headroom; automatically offloads PLE to host RAM if fewer than 64 pages would fit |
@@ -93,8 +93,8 @@ Inspect any skipped items in the CTest report. Tests skipped due to missing hard
 | `--max-prefill-chunk <tokens>` | `4096` | Maximum prefill chunk size per step (`>= 1`) |
 | `--decode-grace-steps <steps>` | `2` | Grace steps after the decode queue drains before admitting a large prefill (`0` disables) |
 | `--prewarm-graphs` / `--no-prewarm-graphs` | Enabled | Pre-capture CUDA Graphs for common small batch sizes at startup |
-| `--max-prefill-chunk-with-decode <tokens>` | `1024` | Prefill chunk cap for non-short requests while decode requests are active (`0` disables) |
-| `--decode-steps-per-prefill <steps>` | `2` | Number of decode-only steps run after each long prefill chunk to protect active streaming latency (`0` disables) |
+| `--max-prefill-chunk-with-decode <tokens>` | `1024` (Hy4.1: `512`) | Prefill chunk cap for non-short requests while decode requests are active (`0` disables) |
+| `--decode-steps-per-prefill <steps>` | `2` (Hy4.1: `3`) | Number of decode-only steps run after each long prefill chunk to protect active streaming latency (`0` disables) |
 | `--short-prefill-fast-tokens <tokens>` | `512` | Requests with remaining prompt tokens at or below this threshold are treated as short and prioritized |
 | `--no-short-prefill-first` | `false` | Disable short-prefill-first scheduling |
 | `--no-lpm-admission` | `false` | Disable longest-prefix-match (LPM) admission ordering |
@@ -113,7 +113,7 @@ Inspect any skipped items in the CTest report. Tests skipped due to missing hard
 | `--read-timeout-ms <ms>` | `30000` | Request read timeout to protect against slow clients (returns `408`) |
 | `--write-timeout-ms <ms>` | `30000` | Response write timeout |
 | `--shutdown-timeout-ms <ms>` | `5000` | Maximum wait time for in-flight requests to finish after receiving a shutdown signal |
-| `--api-key <secret>` | Empty (auth off) | Enables `Authorization: Bearer <secret>` authentication (also via `Q4_API_KEY`); **only** `/health`, `/ready` (`GET`/`HEAD`), and `OPTIONS` preflight requests are exempt. `/ping`, `/metrics`, and `/version` require the Bearer token |
+| `--api-key <secret>` | Empty (auth off) | Enables `Authorization: Bearer <secret>` authentication (also via `Q4_API_KEY`); **only** `/health`, `/ping`, `/ready` (`GET`/`HEAD`), and `OPTIONS` preflight requests are exempt. `/metrics` and `/version` require the Bearer token |
 | `--cors-origin <origin>` | `*` | Allowed CORS origin (`*`, single origin, comma-separated list, or empty to disable) |
 | `--log-format <text\|json>` | `text` | Log output format; `json` emits single-line JSON and omits API keys, prompts, completions, and tool arguments |
 | `--dry-run` | `false` | CPU-only simulation mode (0 VRAM) for integration tests |
@@ -170,7 +170,7 @@ Common API extensions:
 - **`stream_options.include_usage`**: When `true`, appends a token usage chunk at the end of the SSE stream.
 - **`response_format={"type":"json_object"}`**: Validates that the output is a valid JSON object without rewriting the user prompt, returning `X-Response-Format-Valid: true|false` in the response headers.
 - **Request tracing and proxy compatibility**: Every response echoes a valid `X-Request-Id` (auto-generating `req-*` if omitted). Streaming responses include `X-Accel-Buffering: no` to prevent reverse proxies such as nginx from buffering SSE chunks.
-- **Authentication and CORS**: When `--api-key` is set, unauthorized requests return `401` (`/health`, `/ready`, and `OPTIONS` preflight requests are exempt; `/ping`, `/metrics`, and `/version` require `Authorization: Bearer <secret>`). When `--cors-origin` is set, browser `OPTIONS` preflight requests are handled automatically.
+- **Authentication and CORS**: When `--api-key` is set, unauthorized requests return `401` (`/health`, `/ping`, `/ready` for `GET`/`HEAD`, and `OPTIONS` preflight requests are exempt; `/metrics` and `/version` require `Authorization: Bearer <secret>`). When `--cors-origin` is set, browser `OPTIONS` preflight requests are handled automatically.
 
 **Cancellation and disconnects:** During queueing, prefill, and decode, both Qwen4 and Muse poll the cancellation flag roughly every 10 ms while the caller thread waits for the next token. SSE socket probes are throttled separately at 25 ms. Worker threads reclaim cancelled requests at scheduler boundaries; already-submitted GPU kernels and in-flight I/O still run to completion. Half-closing only the client write side still permits reading the response, so a bare TCP FIN is not guaranteed to trigger early cancellation. Confirmed connection errors or server-initiated cancellation can take effect before the first token.
 
@@ -369,6 +369,8 @@ Pages per sequence = `ceil(length / 2,112)`:
 | `q4engine_requests_cancelled_total` | counter | Requests cancelled by client disconnect or server shutdown |
 | `q4engine_requests_rejected_503_total` | counter | Requests rejected with HTTP `503` due to connection limits or shutdown |
 | `q4engine_connections_active` / `_max` | gauge | Active TCP connections and configured connection limit |
+| `q4engine_prompt_tokens_total` | counter | Total prompt tokens processed |
+| `q4engine_completion_tokens_total` | counter | Total completion tokens committed |
 | `q4engine_prefill_tokens_total`, `q4engine_decode_tokens_total` | counter | Prompt and output tokens tallied at request completion (prompt count includes cache hits) |
 | `q4engine_backend_prefill_tokens_total`, `q4engine_backend_decode_tokens_total` | counter | Backend prefill and decode progress per step, used to detect stalled long requests |
 | `q4engine_prefix_hit_tokens_total`, `q4engine_resident_tail_hits_total` | counter | Prefix cache hit tokens and exact resident tail-state hits |
@@ -404,6 +406,12 @@ Pages per sequence = `ceil(length / 2,112)`:
 | `q4engine_session_idle_page_evictions_total` | counter | Idle KV Cache pages evicted |
 | `q4engine_scheduler_deadline_aging_promotions_total` | counter | Priority promotions performed to prevent request starvation |
 | `q4engine_scheduler_rejected_backpressure_total` | counter | Requests rejected when the waiting queue hit its soft cap |
+| `q4engine_hy41_scheduler_prefill_steps_total` | counter | Scheduler steps executing at least one Hy4.1 prefill item |
+| `q4engine_hy41_scheduler_multi_prefill_steps_total` | counter | Scheduler steps executing two or more Hy4.1 prefill items |
+| `q4engine_hy41_scheduler_prefill_items_total` | counter | Total Hy4.1 prefill items executed across scheduler steps |
+| `q4engine_hy41_scheduler_mixed_prefill_decode_steps_total` | counter | Scheduler steps executing mixed Hy4.1 prefill and autoregressive decode items in one forward batch |
+| `q4engine_hy41_dfly2_wanted_verify_rows_total` | counter | Total DFly2.1 verification rows requested by active items |
+| `q4engine_hy41_dfly2_actual_verify_rows_total` | counter | Total DFly2.1 verification rows executed including uniform padding |
 | `q4engine_uptime_seconds` | gauge | Process uptime in seconds |
 
 ### 4.2 Alert Rules (Single Source of Truth: [ops/prometheus_alerts.yml](../ops/prometheus_alerts.yml))
