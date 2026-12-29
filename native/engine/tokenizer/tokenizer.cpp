@@ -2248,11 +2248,20 @@ public:
         if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
             throw std::runtime_error("expected integer in JSON at offset " + std::to_string(start));
         }
+        constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        const uint64_t limit = neg ? (kMaxPos + 1u) : kMaxPos;
         uint64_t val = 0;
         while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
-            val = val * 10u + static_cast<uint64_t>(src_[pos_++] - '0');
+            const uint64_t digit = static_cast<uint64_t>(src_[pos_++] - '0');
+            if (val > (limit - digit) / 10u) {
+                throw std::runtime_error("integer overflow in JSON at offset " + std::to_string(start));
+            }
+            val = val * 10u + digit;
         }
         if (neg) {
+            if (val == kMaxPos + 1u) {
+                return std::numeric_limits<int64_t>::min();
+            }
             return -static_cast<int64_t>(val);
         }
         return static_cast<int64_t>(val);
