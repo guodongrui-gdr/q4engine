@@ -13,6 +13,7 @@ Q4Engine distributes engine code. Obtain weights, tokenizers and configuration f
 | Muse target, about 17.4 GB total files (15.67 GB text weights; +1.87 GB with DFlash2-16 assistant) | [meta-models/Muse-Glimmer-1.5-30B-NVFP4 · 10be8b0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/tree/10be8b0abc62ea899ac715f7d9ad29517b203604) | Apache 2.0 and publisher usage policy |
 | Optional Muse DFlash2, about 1.87 GB | [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant · 29586ef](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) | Apache 2.0 and publisher usage policy |
 | Hy4.1 target, about 215 GB | [tencent/Hy4.1-flash-INT4 · 511b370](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) | Tencent Hy License 1.0 |
+| gpt-oss-120b target, about 61 GB | [openai/gpt-oss-120b · b5c939d](https://huggingface.co/openai/gpt-oss-120b/tree/b5c939de8f754692c1647ca79fbf85e8c1e70f8a) | Apache 2.0 and publisher usage policy |
 
 For a different model, use its repository ID and the full revision from its link in the download command below. Keep each snapshot in its own directory. Pass a target directory to `--model` and a matching optional draft directory to `--dflash-model`. Use `--dflash-block-size 8` for Qwen4 or `16` for Muse. Qwen4 MTP uses the target checkpoint alone.
 
@@ -92,3 +93,4 @@ Run `sha256sum "$Q4_MODEL_DIR/config.json"` and compare the result with the refe
 | Muse | `9d3946613433099a0ef754071e75d04ffec69cc844d839bd2c91602bc9fa869e` |
 | Muse DFlash2 | `f9fc7c8777e92da5c9802b34b0940f57500080cb78f413ac59a867b2c6e45b53` |
 | Hy4.1 | `2b8f40a51f6e9aae56e5671d1d53a2728609e44a147ab1ed74e885b19b8af001` |
+| gpt-oss-120b | `933aeb666a3fd851133ddd7686414f369bc564c4185fb5704416550879f10566` |

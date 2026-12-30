@@ -8,7 +8,7 @@
 
 面向 **NVIDIA Blackwell（SM120）** 单卡优化的原生 C++20/CUDA 大模型推理引擎，**除 CUDA 与 OpenSSL 外零第三方运行时依赖**。
 
-专为 **NVIDIA RTX PRO 6000 Blackwell Workstation Edition**（SM120 架构，188 个流多处理器，96 GiB GDDR7 显存，标称带宽 1,792 GB/s）优化，当前内置三套开源模型插件：**Qwen4-35B-A3B-FP8**、**Muse-Glimmer-1.5-30B-NVFP4**（含 **DFlash2-16**）与多模态模型 **Hy4.1-flash-INT4**（含 **SigLIP2** 视觉编码器与 **DFly2.1** 投机草稿模型）。
+专为 **NVIDIA RTX PRO 6000 Blackwell Workstation Edition**（SM120 架构，188 个流多处理器，96 GiB GDDR7 显存，标称带宽 1,792 GB/s）优化，当前内置四套开源模型插件：**Qwen4-35B-A3B-FP8**、**Muse-Glimmer-1.5-30B-NVFP4**（含 **DFlash2-16**）、多模态模型 **Hy4.1-flash-INT4**（含 **SigLIP2** 视觉编码器与 **DFly2.1** 投机草稿模型）以及 **gpt-oss-120b**（MXFP4 MoE 与 Harmony 协议）。
 
 ## 支持的模型
 
@@ -17,6 +17,7 @@
 | **Qwen4-35B-A3B-FP8** | 40 层混合（30 层 GDN + 10 层 QSA），4 路多路残差（HC），256 个路由专家 + 1 个共享专家（每次激活 8 个） | 路由专家原生 FP8 E4M3 + 原始 **FP32 `128×128` 缩放系数**；GDN 递归状态保持 FP32；稠密层与主输出头为 BF16/FP32 | **1M（`1,048,576`）** token；QSA 采用 NVFP4 主缓存 + FP8 索引缓存（每步选前 512 块，压缩比 4） | **MTP** 与 **DFlash2**（使用主 BF16 输出头无损校验） | 可选 `--ple-on-cpu` 将约 19.07 GiB 的第 1 层查表放到主机内存，多腾出约 1,450 个 KV Cache 页 |
 | **Muse-Glimmer-1.5-30B-NVFP4 + DFlash2-16** | 52 层稠密混合注意力（39 层 2,048 局部窗口 + 13 层全局无位置编码），GQA `Q=32 / KV=2`（`D=128`） | NVFP4 主权重；BF16 或 NVFP4 分页 KV Cache（开启 `--kv-cache-dtype nvfp4` 可省 **3.56×** KV 显存） | **1M（`1,048,576`）** token；无循环状态 | **DFlash2-16**（5 层，16 token 并行草稿块，无损校验） | 使用配套草稿模型时设置 `--dflash-block-size 16` |
 | **Hy4.1-flash-INT4**（多模态） | 42 层 4 路恒等超连接（iHC），1 层稠密 + 41 层 LatentMoE（512 个路由专家 + 1 个共享专家，每次激活 16 个），27 层 SigLIP2 视觉编码器 + 2×2 感知适配层 | 对称 **INT4** LatentMoE（`group_size=128`）、FP8 E4M3 `128×128` 分块线性层、BF16/FP8 MLA 缓存、原生 16 位 BF16 内存映射（mmap）**Engram** N-gram 查表（层 `{1, 11, 21, 31}`） | **1M（`1,048,576`）** token；**30** 层 SWA-512 滑动窗口 + **12** 层 IndexPool 稀疏 MLA（压缩比 4，选前 512 组 / 2,048 候选） | **DFly2.1**（5 层，块长 8：1 个锚点 + 7 个草稿槽，复用稀疏层 KV 与索引） | `q4_cli` 支持可重复传入 `--image <path>`；配套 `q4_bench --mode hy41` 文本与多模态基准测试 |
+| **gpt-oss-120b** | 36 层交替注意力（18 层 128 局部滑动窗口 + 18 层全局），GQA `Q=64 / KV=8`（`D=64`，带可学习 `attn_sinks`），128 个路由专家（每次激活 4 个） | 原生 **MXFP4** 路由专家（OCP FP4 E2M1 + UE8M0 32 元素块缩放）；注意力、路由、词嵌入与主输出头为 BF16/FP32；BF16 KV Cache | **128K（`131,072`）** token（YaRN RoPE）；256 槽滑动窗口环 + 分页全局 KV（每页 `9 MiB`） | — | 内置 O200k Harmony 对话、流式思考与工具调用适配；配套 `q4_bench --mode gptoss` 基准测试 |
 
 ## 硬件与环境要求
 
@@ -59,6 +60,7 @@ python3 -m pytest -q tests/test_prod_client_sdk.py
 - 推理优化与复测方法：[docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md)
 - 离线回归对比：[docs/BENCH_REGRESSION.md](docs/BENCH_REGRESSION.md)（介绍如何核对两组基准的配置、贪心输出和性能中位数）
 - 生产部署、监控与故障排查手册：[docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
+- gpt-oss-120b 架构、MXFP4 算子与运行指南：[docs/GPTOSS_SM120.md](docs/GPTOSS_SM120.md)
 
 ## Hy4.1 并发与请求来源
 
@@ -89,9 +91,9 @@ uv pip install --python .local/console-env/bin/python .local/console-wheels/*.wh
 
 新版引擎启用 `Q4_ADMIN_KEY` 后，通过 `GET /admin/requests?after=0&limit=256` 提供活跃请求和最近 4096 条完成记录。后台按游标补读短请求。旧版引擎仍可查看聚合指标，需在维护窗口重启至新版才能使用逐请求跟踪。配置重载和缓存重置可同时发送 `X-Q4-Run-Id` 与 `X-Q4-Revision`，运行标识或配置版本已变化时引擎返回 HTTP 409。
 
-## 三个模型共用的配置热更新
+## 四个模型共用的配置热更新
 
-Qwen4、Muse-Glimmer 和 Hy4.1 共用同一组管理接口。默认关闭，启动新版服务时需单独设置 `Q4_ADMIN_KEY`，与推理密钥分开。管理请求使用 Bearer 鉴权，只允许本机回环连接。反向代理和隧道也可能从回环地址连接，部署时应禁止转发 `/admin/`。
+Qwen4、Muse-Glimmer、Hy4.1 和 gpt-oss-120b 共用同一组管理接口。默认关闭，启动新版服务时需单独设置 `Q4_ADMIN_KEY`，与推理密钥分开。管理请求使用 Bearer 鉴权，只允许本机回环连接。反向代理和隧道也可能从回环地址连接，部署时应禁止转发 `/admin/`。
 
 用 `GET /admin/config` 查询配置、预估显存和当前进程的配置版本。先向 `POST /admin/config/validate` 发送要修改的字段，确认结果后再向 `POST /admin/config/reload` 发送相同的 JSON。预检不会预留显存。下面的命令只预检 Hy4.1 的 BF16 512K、16 并发配置。
 
@@ -107,7 +109,7 @@ curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type:
 | `drain` | `enable_mixed_batch`、`max_prefill_chunk`、`max_prefill_chunk_with_decode`、`decode_steps_per_prefill_chunk`、`decode_recent_grace_steps`、`short_prefill_fast_tokens`、`short_prefill_first`、`prewarm_small_graphs`；Qwen4 另支持 `enable_lpm_admission`、`prefix_coalesce_min_tokens`、`enable_tree_mtp`、`enable_mixed_mtp`、`enable_tool_spec` | 等现有请求结束后更换调度或解码策略，保留模型权重与 KV 缓存。Hy4.1 的 Prefill 单块仍受 1536 token 安全上限约束。 |
 | `rebuild` | `max_batch_size`、`max_kv_pages`、`kv_cache_dtype`、`scratch_bytes`、`dflash_block_size`、`enable_cuda_graphs`、`speculation_enabled`；Qwen4 另支持 `max_resident_states` | 排空请求后按需重建资源，保留模型权重，可能清空前缀缓存和 CUDA Graph。`scratch_bytes` 设为 `0` 表示自动规划，显式值低于模型最低需求时会自动向上钳位。 |
 
-Qwen4 固定使用 NVFP4 QSA 和 FP8 索引。Muse 支持 `bf16`、`nvfp4`，Hy4.1 支持 `bf16`、`fp8`。Muse 默认按需分配，启用水位后会按输入与最大输出预留 KV 页，可能降低并发度。投机解码只能启用已加载的草稿模型，关闭后仍保留草稿权重。
+Qwen4 固定使用 NVFP4 QSA 和 FP8 索引。Muse 支持 `bf16`、`nvfp4`，Hy4.1 支持 `bf16`、`fp8`。gpt-oss-120b 使用 BF16 KV Cache（单请求上限 131,072 token）。Muse 默认按需分配，启用水位后会按输入与最大输出预留 KV 页，可能降低并发度。投机解码只能启用已加载的草稿模型，关闭后仍保留草稿权重。
 
 排空时新推理请求和健康检查返回 HTTP 503 和 `Retry-After`，重复提交更新返回 409。可用 `GET /admin/config/status` 查看进度。更新失败时尝试恢复原配置，回滚失败或 CUDA 上下文失效时需要重启。向 `POST /admin/cache/reset` 发送 `{}` 可排空请求并重置会话缓存。更换主模型、草稿权重、加载参数、监听地址或程序版本仍需重启。
 
@@ -173,11 +175,12 @@ CUDA_VISIBLE_DEVICES='' ./build/q4_weight_io --model "$Q4_MODEL_DIR" --threads 1
 | CMake 模块 | 构建目标 | 职责说明 | 对应测试 |
 |---|---|---|---|
 | `cmake/core.cmake` | `q4_engine_core`（含兼容别名 `q4_engine_runtime`） | 模型规格解析（`model_spec`）、后端注册中心（`model_registry`）、并行加载权重（`fast_loader`）、图片解码（`image_decode`）、分页会话池、KV 分层缓存、连续批调度器与 HTTP/SSE 服务 | `engine_runtime_test`、`engine_kv_tier_test`、`engine_core_utils_test` |
-| `cmake/ops.cmake` | `q4_engine_ops` | 跨模型共享的 SM120 基础算子（矩阵乘法 `gemm`、NVFP4 `nvfp4_gemm`、混合注意力 `paged_gqa_attn`、无损采样器 `sampler`） | `engine_nvfp4_test`、`engine_nvfp4_gpu_test`、`engine_gqa_test`、`engine_gqa_gpu_test` |
-| `cmake/tokenizer.cmake` | `q4_engine_tokenizer` | 通用 C++20 `BpeTokenizer`（支持 Qwen4 与 O200k 预分词）、`IChatTokenizerAdapter`（含 `MuseGlimmerChatAdapter` / `<atem:function_calls>`）与 `ChatAdapterRegistry` | `engine_tokenizer_test` |
+| `cmake/ops.cmake` | `q4_engine_ops` | 跨模型共享的 SM120 基础算子（矩阵乘法 `gemm`、NVFP4 `nvfp4_gemm`、混合注意力 `paged_gqa_attn`（含 `D=64` YaRN 与 `attn_sinks`）、`moe_routing`、`mxfp4_moe`、无损采样器 `sampler`） | `engine_nvfp4_test`、`engine_nvfp4_gpu_test`、`engine_gqa_test`、`engine_gqa_gpu_test`、`engine_moe_routing_test`、`engine_mxfp4_moe_test` |
+| `cmake/tokenizer.cmake` | `q4_engine_tokenizer` | 通用 C++20 `BpeTokenizer`（支持 Qwen4 与 O200k 预分词）、`IChatTokenizerAdapter`（含 `MuseGlimmerChatAdapter` / `<atem:function_calls>` 与 `HarmonyChatAdapter`）与 `ChatAdapterRegistry` | `engine_tokenizer_test` |
 | `cmake/models.cmake` → `models/qwen4/CMakeLists.txt` | `q4_engine_weights`、`q4_engine_hc_gemm`、`q4_engine_moe`、`q4_engine_gdn`、`q4_engine_qsa`、`q4_engine_mtp`、`q4_engine_dflash2`、`q4_engine`、`q4_engine_cuda_backend` | 隔离的 Qwen4 架构插件（40 层整机推理、FP8 MoE、FP32 GDN、NVFP4 QSA、MTP/DFlash2 投机与 CUDA 后端注册） | `engine_weights_test`、`engine_hc_gemm_test`、`engine_moe_test`、`engine_moe_gpu_test`、`engine_gdn_test`、`engine_gdn_gpu_test`、`engine_qsa_test`、`engine_hc_gpu_test`、`engine_qsa_gpu_test`、`engine_mtp_test`、`engine_mtp_gpu_test`、`engine_dflash2_test`、`engine_dflash2_gpu_test`、`engine_e2e_test`、`engine_cuda_backend_test` |
 | `cmake/models.cmake` → `models/muse/CMakeLists.txt` | `q4_engine_muse_weights`、`q4_engine_muse_dflash2`、`q4_engine_muse`、`q4_engine_muse_backend` | 完整的 Muse Glimmer 1.5 30B NVFP4 架构插件（52 层稠密混合注意力、BF16/NVFP4 分页 KV、DFlash2-16 无损投机与 CUDA 后端注册，见 [docs/MUSE_GLIMMER_SM120.md](docs/MUSE_GLIMMER_SM120.md)） | `engine_muse_weights_test`、`engine_muse_weights_gpu_test`、`engine_muse_dflash2_test`、`engine_muse_dflash2_gpu_test`、`engine_muse_test`、`engine_muse_backend_test`、`engine_muse_gpu_test`、`engine_extensibility_test` |
 | `cmake/models.cmake` → `models/hy41/CMakeLists.txt` | `q4_engine_hy41_weights`、`q4_engine_hy41_ops`、`q4_engine_hy41_engram`、`q4_engine_hy41_vision`、`q4_engine_hy41_dfly2`、`q4_engine_hy41`、`q4_engine_hy41_backend` | 隔离的 Hy4.1-flash-INT4 多模态架构插件（42 层 iHC、FP8 `128×128` 线性层、INT4 LatentMoE、MLA/SWA-512/IndexPool 稀疏注意力、16 位 BF16 mmap Engram 查表、27 层 SigLIP2 视觉编码器、DFly2.1 草稿投机与 CUDA 后端注册） | `engine_hy41_test`、`engine_hy41_gpu_test` |
+| `cmake/models.cmake` → `models/gptoss/CMakeLists.txt` | `q4_engine_gptoss_weights`、`q4_engine_gptoss`、`q4_engine_gptoss_backend` | 隔离的 gpt-oss-120b 架构插件（36 层交替 SWA-128 / 全局 GQA `D=64` 含 `attn_sinks` 与 YaRN RoPE、MXFP4 路由 MoE、CUDA Graph 解码与 CUDA 后端注册，见 [docs/GPTOSS_SM120.md](docs/GPTOSS_SM120.md)） | `engine_gptoss_weights_test`、`engine_gptoss_test`、`engine_gptoss_backend_test`、`engine_gptoss_gpu_test` |
 | `cmake/audit.cmake` | `engine_math_audit_test` | 算子数值正确性与结果确定性检查 | `engine_math_audit_test` |
 | `cmake/apps.cmake` | `q4_cli`、`q4_serve`、`q4_bench` | 模型无关命令行工具、兼容 OpenAI 接口的 HTTP 服务、基准测试工具（支持 `--arch` 与并行加载权重） | `engine_apps_test`、`engine_extensibility_test` |
 
@@ -235,10 +238,19 @@ flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/Muse-Glimmer-1.5-30B-NVFP
 flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/Hy4.1-flash-INT4 \
   --image /path/to/photo.png --prompt "描述这张图片。" --max-tokens 128 --greedy
 
+# 命令行工具：gpt-oss-120b 文本生成（MXFP4 MoE，Harmony 对话格式）
+flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/gpt-oss-120b \
+  --prompt "用两句话解释投机解码。" --max-tokens 128 --greedy
+
 # HTTP 服务：启动兼容 OpenAI 的流式服务（加 --dry-run 可做纯 CPU 模拟运行）
 flock /tmp/q4_gpu.lock ./build/q4_serve --host 127.0.0.1 --port 31004 \
   --model /path/to/Qwen4-35B-A3B-FP8 \
   --mtp-depth 3 --max-batch-size 32 --max-kv-pages 512 --max-resident-states 64
+
+# HTTP 服务：gpt-oss-120b（BF16 KV Cache，单请求上限 131,072 token）
+flock /tmp/q4_gpu.lock ./build/q4_serve --host 127.0.0.1 --port 31004 \
+  --model /path/to/gpt-oss-120b \
+  --max-batch-size 32 --max-kv-pages 256
 
 # 基准测试：纯 CPU 模拟检查
 ./build/q4_bench --dry-run --mode all --json
@@ -265,6 +277,8 @@ flock /tmp/q4_gpu.lock ./build/q4_bench --mode muse --prompt-preset real --decod
   --dflash-block-size 16 --kv-cache-dtype bf16 --max-kv-pages 540 --json
 flock /tmp/q4_gpu.lock ./build/q4_bench --mode hy41 \
   --model /path/to/Hy4.1-flash-INT4 --decode-steps 64 --json
+flock /tmp/q4_gpu.lock ./build/q4_bench --mode gptoss \
+  --model /path/to/gpt-oss-120b --decode-steps 64 --json
 
 # 在线服务全流程压力测试与异常测试（示例端口 30099）
 ./scripts/prod_soak_test.py --url http://127.0.0.1:30099 \
@@ -305,7 +319,7 @@ flock /tmp/q4_gpu.lock ./build/q4_bench --mode hy41 \
 
 ## 精度底线与防卡死规则
 
-- **精度底线**：官方权重只读；Qwen4 路由专家保持原生 **FP8 E4M3 + 原始 FP32 `128×128` 缩放系数**（严禁改用 8 位纯指数缩放格式）；稠密计算与主输出头保持 **BF16 存储 + 严格 FP32 累加**；GDN 递归状态保持 **FP32**；Qwen4 稀疏注意力保持 **NVFP4 主缓存 + FP8 索引缓存**（每步选前 512 块，压缩比 4）与完整 **1,048,576 token** 上下文；Hy4.1 保持 IndexPool 稀疏 MLA（压缩比 4，选前 512 组）与原生 16 位 BF16 mmap Engram 查表；轻量化输出头仅用于投机解码草稿提议，最终校验始终使用主输出头和无损拒绝采样。
+- **精度底线**：官方权重只读；Qwen4 路由专家保持原生 **FP8 E4M3 + 原始 FP32 `128×128` 缩放系数**（严禁改用 8 位纯指数缩放格式）；gpt-oss-120b 路由专家保持原生 **MXFP4**（OCP FP4 E2M1 + UE8M0 32 元素块缩放），注意力（含 `attn_sinks`）、路由与主输出头保持 BF16/FP32 并严格使用 FP32 累加；稠密计算与主输出头保持 **BF16 存储 + 严格 FP32 累加**；GDN 递归状态保持 **FP32**；Qwen4 稀疏注意力保持 **NVFP4 主缓存 + FP8 索引缓存**（每步选前 512 块，压缩比 4）与完整 **1,048,576 token** 上下文；Hy4.1 保持 IndexPool 稀疏 MLA（压缩比 4，选前 512 组）与原生 16 位 BF16 mmap Engram 查表；轻量化输出头仅用于投机解码草稿提议，最终校验始终使用主输出头和无损拒绝采样。
 - **防内存耗尽与卡死规则**：单次编译并发上限 **`-j4`**，同时运行的 CUDA 编译最多 **2 个**；禁止并行运行 `ncu` / `compute-sanitizer`，GPU 运行时检查必须用 `flock /tmp/q4_gpu.lock` 串行执行；仅在确认 GPU 空闲的独占窗口内执行会占用显存或创建 CUDA 上下文的程序。
 
 ## 开源协作与许可证
