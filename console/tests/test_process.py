@@ -577,3 +577,74 @@ def test_shutdown_trace(manager: ProcessManager, settings: dict[str, Any]) -> No
     assert doc["active"] == []
     assert [item["stream"] for item in doc["completed"]] == [False, True]
     assert [item["seq"] for item in doc["completed"]] == [1, 2]
+
+
+def test_tail_log_security_truncation_and_redaction(
+    settings: dict[str, Any], tmp_path: Path
+) -> None:
+    disabled = ProcessManager(**settings)
+    assert disabled.tail_log() == {"enabled": False, "lines": [], "truncated": False}
+
+    log = tmp_path / "engine.log"
+    configured = ProcessManager(**settings, engine_log=log)
+    assert configured.tail_log() == {"enabled": True, "lines": [], "truncated": False}
+
+    log.write_text(
+        "\x1b[32mready\x1b[0m line1\x07\n"
+        f"Authorization: Bearer super-secret-token\n"
+        f"Q4_API_KEY=leak-one Q4_ADMIN_KEY=\"leak-two\" --admin-key leak-three\n"
+        f"literal {settings['api_key']} and {settings['admin_key']}\n"
+        "final ok line\n"
+    )
+    log.chmod(0o600)
+    tail = configured.tail_log()
+    assert tail["enabled"] is True and tail["truncated"] is False
+    joined = "\n".join(tail["lines"])
+    assert "ready line1" in joined
+    assert "\x1b" not in joined and "\x07" not in joined
+    for leaked in (
+        "super-secret-token",
+        "leak-one",
+        "leak-two",
+        "leak-three",
+        settings["api_key"],
+        settings["admin_key"],
+    ):
+        assert leaked not in joined
+    assert "Bearer [REDACTED]" in joined
+    assert "Q4_API_KEY=[REDACTED]" in joined
+    assert "Q4_ADMIN_KEY=[REDACTED]" in joined
+    assert "final ok line" in joined
+
+    short = configured.tail_log(max_bytes=20)
+    assert short["truncated"] is True
+    assert short["lines"] == ["final ok line"]
+
+    # Reject non-0600 permissions, hardlinks, symlinks, and replaced directories.
+    log.chmod(0o644)
+    with pytest.raises(ProcessError, match="mode 0600"):
+        configured.tail_log()
+    log.chmod(0o600)
+
+    other = tmp_path / "hard.log"
+    other.hardlink_to(log)
+    with pytest.raises(ProcessError, match="mode 0600"):
+        configured.tail_log()
+    other.unlink()
+
+    target = tmp_path / "target.log"
+    target.write_text("nope\n")
+    target.chmod(0o600)
+    log.unlink()
+    log.symlink_to(target)
+    with pytest.raises(ProcessError, match="Cannot open"):
+        configured.tail_log()
+
+
+def test_process_manager_gpu_index_validation(settings: dict[str, Any]) -> None:
+    mgr_none = ProcessManager(**settings, gpu_index=None)
+    assert mgr_none._gpu_index == 0
+    mgr_two = ProcessManager(**settings, gpu_index=2)
+    assert mgr_two._gpu_index == 2
+    with pytest.raises(ProcessError, match="non-negative"):
+        ProcessManager(**settings, gpu_index=-1)

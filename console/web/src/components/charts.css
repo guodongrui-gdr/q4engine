@@ -38,6 +38,22 @@
   color: var(--muted);
   margin-right: auto;
 }
+.chart-labels .legend-toggle {
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 5px;
+}
+.chart-labels .legend-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.chart-labels .legend-toggle.is-hidden {
+  opacity: 0.45;
+  color: var(--muted);
+}
+.chart-labels .legend-toggle.is-hidden span {
+  text-decoration: line-through;
+}
 .chart-foot {
   display: flex;
   align-items: center;
@@ -58,12 +74,44 @@
 .chart-meta {
   flex-wrap: wrap;
 }
+.plot-wrap {
+  position: relative;
+}
 .plot {
   position: relative;
   user-select: none;
   cursor: crosshair;
   min-height: 140px;
   overflow: hidden;
+}
+.plot-selection-bar {
+  position: absolute;
+  top: 32px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
+  max-width: calc(100% - 16px);
+  flex-wrap: wrap;
+  border-radius: 9px;
+  border: 1px solid var(--strong-line);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+.plot-selection-span {
+  font-size: 11px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.plot-selection-bar .button.small {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 12px;
+}
+.plot-selection-close {
+  width: 26px;
+  min-height: 26px;
 }
 .plot-canvas,
 .plot > .empty {
@@ -83,11 +131,61 @@
 }
 .plot-range {
   position: absolute;
-  top: 10px;
+  top: 26px;
   bottom: 28px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-inline: 1px solid var(--accent);
   pointer-events: none;
+}
+.plot-events {
+  position: absolute;
+  top: 0;
+  pointer-events: none;
+}
+.plot-event {
+  position: absolute;
+  inset-block: 0;
+  color: var(--teal);
+}
+.plot-event::after {
+  content: '';
+  position: absolute;
+  inset: 24px auto 0 0;
+  border-left: 1px dashed;
+  opacity: 0.33;
+}
+.plot-event.cache {
+  color: var(--violet);
+}
+.plot-event.config {
+  color: var(--blue);
+}
+.plot-event.alert {
+  color: var(--amber);
+}
+.plot-event.benchmark {
+  color: var(--green);
+}
+.plot-event.multiple {
+  color: var(--sub);
+}
+.plot-event button {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  font: 500 11px var(--mono);
+  outline-offset: -2px;
+}
+.plot-event button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, currentColor 12%, var(--panel));
+}
+.plot-event:has(button:is(:hover, :focus-visible))::after {
+  opacity: 1;
 }
 @media (pointer: coarse), (max-width: 960px) {
   .plot-tip {
@@ -100,5 +198,26 @@
   }
   .chart-labels .legend {
     font-size: 11px;
+  }
+}
+.trace-filter-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.trace-issues[aria-pressed='true'] {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: color-mix(in srgb, var(--amber) 12%, var(--panel));
+}
+.trace-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 540px) {
+  .page-requests .trace-export {
+    grid-column: 1 / -1;
   }
 }

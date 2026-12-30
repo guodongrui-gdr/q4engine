@@ -1,8 +1,34 @@
 import { useCallback } from 'react';
 import i18n from 'i18next';
 import { initReactI18next, useTranslation } from 'react-i18next';
+import benchmark from './locales/benchmark';
+import cache from './locales/cache';
+import charts from './locales/charts';
+import chat from './locales/chat';
+import config from './locales/config';
+import events from './locales/events';
+import models from './locales/models';
+import monitor from './locales/monitor';
+import overview from './locales/overview';
+import requests from './locales/requests';
 
 export const text = {
+  ...benchmark,
+  ...cache,
+  ...charts,
+  ...chat,
+  ...config,
+  ...events,
+  ...models,
+  ...monitor,
+  ...overview,
+  ...requests,
+  benchmark: ['性能测试', 'Benchmarks'],
+  enterMonitor: ['全屏监控', 'Full-screen monitoring'],
+  leaveMonitor: ['退出全屏监控', 'Exit full-screen monitoring'],
+  denseLayout: ['紧凑显示', 'Compact view'],
+  normalLayout: ['标准显示', 'Standard view'],
+  currentEngine: ['当前实例', 'Current instance'],
   signIn: ['登录控制台', 'Sign in'],
   loginHint: ['请输入控制台管理口令。', 'Enter your Console password.'],
   httpWarning: [
@@ -17,6 +43,7 @@ export const text = {
   ],
   passwordError: ['口令不正确或已过期，请重试。', 'Incorrect or expired password. Try again.'],
   passwordLimit: ['登录尝试过多，请稍后重试。', 'Too many attempts. Try again later.'],
+  sessionExpired: ['会话已过期，请重新登录。', 'Session expired. Please sign in again.'],
   showPassword: ['显示口令', 'Show password'],
   hidePassword: ['隐藏口令', 'Hide password'],
   logout: ['退出登录', 'Sign out'],
@@ -77,6 +104,7 @@ export const text = {
   draining: ['排空请求中', 'Draining requests'],
   applying: ['配置应用中', 'Applying settings'],
   rollback: ['恢复配置中', 'Restoring settings'],
+  benchmarking: ['性能测试中', 'Benchmarking'],
   failed: ['失败', 'Failed'],
   idle: ['空闲', 'Idle'],
   running: ['运行中', 'Running'],
@@ -121,6 +149,10 @@ export const text = {
   alert_stale: ['采样已中断，当前显示上一次有效数据。', 'Sampling interrupted. Showing the last valid data.'],
   alert_metrics_unavailable: ['指标暂不可用。', 'Metrics are temporarily unavailable.'],
   maintenance: ['维护期间暂停常规采样，完成后自动恢复。', 'Metric collection will resume after maintenance.'],
+  benchmarkingNotice: [
+    '性能测试正在独占 GPU 运行，常规推理与采样暂停，完成后自动恢复。',
+    'A benchmark is using the GPU exclusively. Regular inference and metric collection will resume when it finishes.',
+  ],
   requiresRestart: ['引擎需要重启，请检查服务状态。', 'Engine restart required. Check the service status.'],
   source: ['数据源', 'Source'],
   sourceFallback: [
@@ -471,9 +503,19 @@ export const text = {
     'Generation interrupted. Check the service or request parameters.',
   ],
   chatConfig: ['对话参数', 'Chat options'],
-  chatTemporary: ['对话仅保留在当前页面。', 'Messages stay on this page only.'],
+  chatTemporary: [
+    '对话仅保留在当前会话内存中，切换页面不丢失，退出登录或切换运行后自动清空。',
+    'Messages stay in memory for this session only and clear on sign-out or engine restart.',
+  ],
   showThinking: ['思考过程', 'Reasoning'],
   enableThinking: ['启用思考', 'Enable thinking'],
+  reasoningEffort: ['思考强度', 'Reasoning effort'],
+  effortOff: ['关闭', 'Off'],
+  effortNoThink: ['不思考', 'No thinking'],
+  effortLow: ['低', 'Low'],
+  effortMedium: ['中', 'Medium'],
+  effortHigh: ['高', 'High'],
+  effortXHigh: ['极高', 'Extra high'],
   responseStats: ['本次推理', 'Latest response'],
   responseTiming: ['TTFT 和总耗时包含网络延迟。', 'TTFT and elapsed time include network latency.'],
   liveDecode: ['最近 2 秒的生成速度', 'Decode speed over the last 2 seconds'],
@@ -525,7 +567,7 @@ const preferences = (key: string) => {
   }
 };
 export const preferredTheme = preferences('q4.theme') === 'light' ? 'light' : 'dark';
-export function remember(key: 'theme' | 'language' | 'compact', value: string) {
+export function remember(key: 'theme' | 'language' | 'compact' | 'dense', value: string) {
   try {
     localStorage.setItem('q4.' + key, value);
   } catch {
@@ -533,6 +575,7 @@ export function remember(key: 'theme' | 'language' | 'compact', value: string) {
   }
 }
 export const compactSidebar = preferences('q4.compact') === '1';
+export const denseLayout = preferences('q4.dense') === '1';
 const messages = (index: 0 | 1) => ({
   translation: Object.fromEntries(Object.entries(text).map(([key, pair]) => [key, pair[index]])),
 });

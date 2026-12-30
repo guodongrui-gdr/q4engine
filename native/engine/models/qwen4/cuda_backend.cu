@@ -171,9 +171,12 @@ static BudgetSnapshot backend_budget_from_engine_config(const EngineConfig& ec) 
     snap.kv_cache_bytes = plan.kv_cache_total_bytes;
     snap.resident_state_bytes = plan.resident_states_total_bytes;
     snap.cuda_graph_overhead_bytes = plan.cuda_graphs_total_bytes + plan.rope_table_bytes;
-    snap.kv_cache_bytes += plan.mtp_kv_cache_bytes;
-    snap.resident_state_bytes += plan.mtp_snapshot_states_bytes;
-    snap.cuda_graph_overhead_bytes += plan.mtp_weights_bytes + plan.mtp_draft_lm_head_bytes;
+    snap.kv_cache_bytes += plan.mtp_kv_cache_bytes + plan.dflash_kv_cache_bytes;
+    snap.resident_state_bytes += plan.mtp_snapshot_states_bytes + plan.dflash_snapshot_states_bytes;
+    snap.cuda_graph_overhead_bytes += plan.mtp_weights_bytes + plan.mtp_draft_lm_head_bytes +
+                                      plan.dflash_weights_bytes + plan.dflash_workspace_bytes;
+    snap.draft_bytes = plan.mtp_total_vram_bytes + plan.dflash_total_vram_bytes;
+    snap.gdn_recurrent_state_bytes = plan.gdn_recurrent_state_bytes;
     return snap;
 }
 

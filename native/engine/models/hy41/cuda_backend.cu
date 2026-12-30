@@ -92,6 +92,7 @@ inline BudgetSnapshot hy41_backend_budget_from_engine_config(const hy41::Hy41Eng
     snap.kv_cache_bytes = plan.sparse_kv_pool_bytes + plan.indexpool_keys_pool_bytes;
     snap.resident_state_bytes = plan.swa_ring_pool_bytes + plan.slot_meta_vram_bytes;
     snap.cuda_graph_overhead_bytes = plan.dfly2_workspace_bytes;
+    snap.draft_bytes = plan.weights.dfly2_gpu_bytes + plan.dfly2_workspace_bytes;
     return snap;
 }
 

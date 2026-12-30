@@ -211,6 +211,7 @@ def test_live_scrape_and_outage(tmp_path: Path, unused_tcp_port_factory: Callabl
             app,
             host="127.0.0.1",
             port=port,
+            ws="none",
             log_level="error",
             access_log=False,
             proxy_headers=False,

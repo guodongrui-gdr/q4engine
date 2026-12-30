@@ -173,6 +173,83 @@
 .topbar-spacer {
   flex: 1;
 }
+.engine-stats,
+.display-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.engine-stats {
+  gap: 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.engine-stats b {
+  font: 500 12px var(--mono);
+  color: var(--sub);
+}
+.engine-stats a:hover b,
+.display-tools [aria-pressed='true'] {
+  color: var(--accent);
+}
+.display-tools {
+  gap: 3px;
+}
+.shell.fullscreen .sidebar,
+.shell.fullscreen .topbar .mobile-only {
+  display: none;
+}
+.shell.fullscreen .workspace {
+  margin-left: 0;
+}
+.fullscreen .content {
+  max-width: none;
+}
+@media (min-width: 821px) {
+  .shell.dense {
+    --pad: 14px;
+    --gap: 10px;
+    --gutter: 18px;
+    --bar: 52px;
+    --radius: 9px;
+  }
+  .dense .content {
+    padding-block: 12px 24px;
+  }
+  .dense .heading {
+    min-height: 34px;
+    margin: 0;
+  }
+  .dense h1 {
+    font-size: 21px;
+  }
+  .dense .panel-head {
+    margin-bottom: 10px;
+  }
+  .dense .rows,
+  .dense .metric {
+    gap: 7px;
+  }
+  .dense .metric {
+    min-height: 96px;
+  }
+  .dense .trace-table :is(td, th) {
+    padding-block: 7px;
+  }
+}
+@media (max-width: 1299px) {
+  .engine-stats {
+    display: none;
+  }
+}
+@media (max-width: 820px) {
+  .topbar .toggle-density {
+    display: none;
+  }
+  .display-tools:not(:has(.toggle-fullscreen)) {
+    display: none;
+  }
+}
 .prefs {
   display: flex;
   align-items: center;

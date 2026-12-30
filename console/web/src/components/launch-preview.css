@@ -1,0 +1,71 @@
+.launch-dialog {
+  width: min(660px, calc(100vw - 24px));
+}
+.launch-comparison {
+  display: grid;
+  gap: 10px;
+}
+.launch-progress {
+  flex-wrap: wrap;
+}
+.launch-progress .mono:last-child {
+  margin-left: auto;
+}
+.launch-table {
+  max-height: min(32dvh, 320px);
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.launch-table table {
+  width: 100%;
+  border-spacing: 0;
+  table-layout: fixed;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.launch-table th,
+.launch-table td {
+  padding: 10px;
+  text-align: right;
+  font-weight: 500;
+}
+.launch-table th:first-child {
+  width: 43%;
+  text-align: left;
+}
+.launch-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--raised);
+  color: var(--sub);
+}
+.launch-table tbody :is(th, td) {
+  border-top: 1px solid var(--separator);
+}
+.launch-table td {
+  font-family: var(--mono);
+  color: var(--sub);
+}
+.launch-table .changed td:last-child {
+  color: var(--accent);
+}
+.launch-table code {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+.launch-table .badge {
+  display: block;
+  margin: 4px 0 0 auto;
+  max-width: 100%;
+  width: fit-content;
+  white-space: normal;
+}
+@media (max-width: 520px) {
+  .launch-table th,
+  .launch-table td {
+    padding: 8px 6px;
+    font-size: 12px;
+  }
+}

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import os
 import secrets
@@ -22,6 +24,10 @@ from q4engine_console.settings import Settings, local_url
 ORIGIN = "http://127.0.0.1:31005"
 SERVER = Path(os.environ.get("Q4_TEST_SERVE_BIN", Path(__file__).parents[2] / "build/q4_serve"))
 LIVE = pytest.mark.skipif(not SERVER.is_file(), reason="Build q4_serve to run real HTTP tests")
+LIVE_GPTOSS = pytest.mark.skipif(
+    not SERVER.is_file() or b"gpt_oss" not in SERVER.read_bytes(),
+    reason="Build q4_serve with gpt_oss support to run live dry-run-gptoss tests",
+)
 
 
 @pytest.fixture
@@ -80,7 +86,12 @@ async def start(client, model_id="dry-run-qwen4"):
 async def test_auth_origin_and_redaction(settings):
     settings.one_time = True
     async with application(settings, login=False) as (client, _):
-        assert (await client.get("/api/session")).json() == {"authenticated": False}
+        assert (await client.get("/api/session")).json() == {
+            "authenticated": False,
+            "expired": False,
+        }
+        expired = await client.get("/api/session", headers={"Cookie": "q4console=stale-token"})
+        assert expired.json() == {"authenticated": False, "expired": True}
         for endpoint in ("snapshot", "history", "runs", "requests", "config", "models", "events"):
             assert (await client.get("/api/" + endpoint)).status_code == 401
         assert (await client.get("/metrics")).status_code == 401
@@ -103,7 +114,10 @@ async def test_auth_origin_and_redaction(settings):
         assert "httponly" in cookie and "samesite=strict" in cookie and "path=/api" in cookie
         assert response.headers["Cache-Control"] == "no-store"
         assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
-        assert (await client.get("/api/session")).json()["authenticated"]
+        assert (await client.get("/api/session")).json() == {
+            "authenticated": True,
+            "expired": False,
+        }
         assert (await client.post("/api/logout", json={})).status_code == 200
         assert (await client.post("/api/login", json=payload)).status_code == 401
         assert (await client.get("/api/requests")).status_code == 401
@@ -157,13 +171,20 @@ async def test_explicit_network_listener_and_origin_validation(settings, bind):
         settings.validate()
 
 
-def test_reject_data_dir_in_model_tree_before_writing(settings, tmp_path):
+def test_reject_data_dir_in_model_tree_before_writing(settings, tmp_path, monkeypatch):
     root = tmp_path / "models"
     settings.model_roots = (root,)
     settings.data_dir = root / "data"
     with pytest.raises(ValueError):
         settings.validate()
     assert not root.exists()
+    gptoss_root = tmp_path / "gpt-oss-120b"
+    monkeypatch.setenv("Q4_GPTOSS_MODEL_DIR", str(gptoss_root))
+    settings.model_roots = ()
+    settings.data_dir = gptoss_root / "console-data"
+    with pytest.raises(ValueError):
+        settings.validate()
+    assert not gptoss_root.exists()
 
 
 @pytest.mark.parametrize("token", ["admin_key", "api_key", "scrape_token"])
@@ -429,3 +450,445 @@ async def test_external_mode_and_missing_keys(settings):
                     "/api/chat", json={"messages": [{"role": "user", "content": "test"}]}
                 )
             ).status_code == 503
+
+
+async def test_gptoss_discovery_switch_hot_reload_and_reasoning_effort(settings, tmp_path):
+    models_root = tmp_path / "models"
+    gptoss_dir = models_root / "gpt-oss-120b"
+    gptoss_dir.mkdir(parents=True)
+    (gptoss_dir / "config.json").write_text(
+        json.dumps({"model_type": "gpt_oss", "architectures": ["GptOssForCausalLM"]})
+    )
+    (gptoss_dir / "model-00000-of-00001.safetensors").write_text("weights")
+    (gptoss_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layer.weight": "model-00000-of-00001.safetensors"}})
+    )
+    (gptoss_dir / "tokenizer.json").write_text("{}")
+
+    fake_bin = tmp_path / "fake_q4_serve"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    settings.binary = fake_bin
+    settings.model_roots = (models_root,)
+    settings.allow_dry_run = True
+
+    state: dict[str, object] = {
+        "model_id": "gpt-oss-120b",
+        "architecture": "gpt_oss",
+        "run_id": "run-gptoss-1",
+        "revision": 0,
+        "settings": {
+            "temperature": 0.8,
+            "top_p": 0.95,
+            "top_k": 40,
+            "log_format": "text",
+            "kv_admission_watermark": 0.9,
+            "cors_origin": "",
+            "max_body_bytes": 1048576,
+            "read_timeout_ms": 30000,
+            "write_timeout_ms": 30000,
+            "shutdown_timeout_ms": 5000,
+            "enable_mixed_batch": True,
+            "max_prefill_chunk": 2048,
+            "max_prefill_chunk_with_decode": 512,
+            "decode_steps_per_prefill_chunk": 2,
+            "decode_recent_grace_steps": 2,
+            "short_prefill_fast_tokens": 256,
+            "short_prefill_first": True,
+            "prewarm_small_graphs": True,
+            "max_batch_size": 32,
+            "max_kv_pages": 2048,
+            "kv_cache_dtype": "bf16",
+            "scratch_bytes": 0,
+            "enable_cuda_graphs": True,
+        },
+        "chat_bodies": [],
+        "actions": [],
+    }
+    online_keys = {
+        "temperature",
+        "top_p",
+        "top_k",
+        "log_format",
+        "kv_admission_watermark",
+        "cors_origin",
+        "max_body_bytes",
+        "read_timeout_ms",
+        "write_timeout_ms",
+        "shutdown_timeout_ms",
+    }
+    drain_keys = {
+        "enable_mixed_batch",
+        "max_prefill_chunk",
+        "max_prefill_chunk_with_decode",
+        "decode_steps_per_prefill_chunk",
+        "decode_recent_grace_steps",
+        "short_prefill_fast_tokens",
+        "short_prefill_first",
+        "prewarm_small_graphs",
+    }
+    rebuild_keys = {
+        "max_batch_size",
+        "max_kv_pages",
+        "kv_cache_dtype",
+        "scratch_bytes",
+        "enable_cuda_graphs",
+    }
+
+    async with application(settings) as (client, collector):
+
+        async def _noop_tick() -> None:
+            return None
+
+        collector.tick = _noop_tick  # type: ignore[method-assign]
+        catalog = (await client.get("/api/models")).json()
+        by_id = {m["id"]: m for m in catalog["models"]}
+        assert by_id["gpt-oss-120b"]["architecture"] == "gpt_oss"
+        assert by_id["gpt-oss-120b"]["available"] is True
+        assert by_id["dry-run-gptoss"]["architecture"] == "gpt_oss"
+
+        # Save valid gpt_oss launch options and verify unsupported flags are rejected.
+        saved = await client.post(
+            "/api/models/save",
+            json={
+                "id": "gpt-oss-120b",
+                "options": {
+                    "max_batch_size": 64,
+                    "kv_cache_dtype": "bf16",
+                    "max_kv_pages": 4096,
+                    "enable_mixed_batch": True,
+                },
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["options"]["max_batch_size"] == 64
+
+        for bad_opts in (
+            {"kv_cache_dtype": "nvfp4"},
+            {"kv_cache_dtype": "fp8"},
+            {"max_batch_size": 65},
+            {"max_resident_states": 16},
+            {"mtp_depth": 1},
+            {"dflash_block_size": 8},
+            {"prefix_coalesce_min_tokens": 512},
+            {"ple_on_cpu": True},
+        ):
+            rejected = await client.post(
+                "/api/models/save", json={"id": "gpt-oss-120b", "options": bad_opts}
+            )
+            assert rejected.status_code == 422
+
+        # Mock managed switch / restart and admin/chat endpoints without touching a GPU.
+        process_mgr = collector.process
+        current_model = {"id": None, "pid": None, "state": "stopped"}
+
+        def fake_status():
+            return {
+                "managed": True,
+                "state": current_model["state"],
+                "model_id": current_model["id"],
+                "target_model_id": None,
+                "last_good_model_id": current_model["id"],
+                "pid": current_model["pid"],
+                "dry_run": current_model["id"] == "dry-run-gptoss",
+                "error": None,
+            }
+
+        def fake_action(act: str, model_id: str | None = None):
+            assert isinstance(state["actions"], list)
+            state["actions"].append((act, model_id))
+            target = model_id or current_model["id"]
+            if act == "stop":
+                current_model.update(id=None, pid=None, state="stopped")
+            else:
+                current_model.update(id=target, pid=1000 + len(state["actions"]), state="running")
+                state["model_id"] = target
+                state["run_id"] = f"run-{len(state['actions'])}"
+            return fake_status()
+
+        process_mgr.status = fake_status  # type: ignore[method-assign]
+        process_mgr.action = fake_action  # type: ignore[method-assign]
+
+        def mode_for(patch: dict[str, object]) -> str:
+            if patch.keys() & rebuild_keys:
+                return "rebuild"
+            if patch.keys() & drain_keys:
+                return "drain"
+            assert patch.keys() <= online_keys
+            return "online"
+
+        async def fake_admin(path: str, payload=None, condition=None):
+            current_settings = dict(state["settings"])  # type: ignore[arg-type]
+            if path == "/admin/config":
+                return {
+                    "architecture": state["architecture"],
+                    "model_id": state["model_id"],
+                    "run_id": state["run_id"],
+                    "dry_run": False,
+                    "persistent": True,
+                    "revision": state["revision"],
+                    "settings": current_settings,
+                    "estimated_vram_bytes": 68 * 2**30,
+                    "speculation_available": False,
+                }
+            if path == "/admin/config/validate":
+                updated = {**current_settings, **payload}
+                return {
+                    "architecture": state["architecture"],
+                    "model_id": state["model_id"],
+                    "run_id": state["run_id"],
+                    "dry_run": False,
+                    "persistent": True,
+                    "revision": state["revision"],
+                    "settings": updated,
+                    "estimated_vram_bytes": 72 * 2**30,
+                    "speculation_available": False,
+                    "mode": mode_for(payload),
+                }
+            if path == "/admin/config/reload":
+                updated = {**current_settings, **payload}
+                state["settings"] = updated
+                state["revision"] = int(state["revision"]) + 1  # type: ignore[arg-type]
+                return {
+                    "architecture": state["architecture"],
+                    "model_id": state["model_id"],
+                    "run_id": state["run_id"],
+                    "dry_run": False,
+                    "persistent": True,
+                    "revision": state["revision"],
+                    "settings": updated,
+                    "estimated_vram_bytes": 72 * 2**30,
+                    "speculation_available": False,
+                    "mode": mode_for(payload),
+                }
+            raise AssertionError(f"Unexpected admin path: {path}")
+
+        async def fake_open_chat(body):
+            assert isinstance(state["chat_bodies"], list)
+            state["chat_bodies"].append(body)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+            )
+
+        collector.engine.admin = fake_admin  # type: ignore[method-assign]
+        collector.engine.open_chat = fake_open_chat  # type: ignore[method-assign]
+
+        for act, target in (
+            ("start", "dry-run-qwen4"),
+            ("switch", "gpt-oss-120b"),
+            ("restart", "gpt-oss-120b"),
+        ):
+            res = await client.post("/api/models/action", json={"action": act, "model_id": target})
+            assert res.status_code == 200, res.text
+            assert res.json()["model_id"] == target
+
+        # Exercise online, drain, and rebuild hot-reload transitions on gpt_oss.
+        for expected_mode, patch in (
+            ("online", {"temperature": 0.4, "top_p": 0.9, "kv_admission_watermark": 0.85}),
+            ("drain", {"enable_mixed_batch": False, "max_prefill_chunk": 4096}),
+            ("rebuild", {"max_batch_size": 64, "max_kv_pages": 4096, "enable_cuda_graphs": False}),
+        ):
+            cfg = (await client.get("/api/config")).json()
+            assert cfg["architecture"] == "gpt_oss"
+            assert cfg["speculation_available"] is False
+            preview = await client.post(
+                "/api/config/validate",
+                json={"run_id": cfg["run_id"], "revision": cfg["revision"], "patch": patch},
+            )
+            assert preview.status_code == 200, preview.text
+            assert preview.json()["mode"] == expected_mode
+            applied = await client.post(
+                "/api/config/reload", json={"ticket": preview.json()["ticket"]}
+            )
+            assert applied.status_code == 200, applied.text
+            assert applied.json()["mode"] == expected_mode
+            for key, value in patch.items():
+                assert applied.json()["settings"][key] == value
+
+        # Exercise Playground reasoning_effort forwarding across all supported values.
+        collector.snapshot.update(
+            api=True, ready=True, model_id="gpt-oss-120b", architecture="gpt_oss"
+        )
+        efforts = ["off", "no_think", "low", "medium", "high", "xhigh"]
+        for effort in efforts:
+            chat = await client.post(
+                "/api/chat",
+                json={
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "reasoning_effort": effort,
+                    "temperature": 0.0,
+                },
+            )
+            assert chat.status_code == 200
+        assert [b["reasoning_effort"] for b in state["chat_bodies"]] == efforts  # type: ignore[index]
+        assert all("chat_template_kwargs" not in b for b in state["chat_bodies"])  # type: ignore[union-attr]
+
+        bad_effort = await client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "content": "hello"}],
+                "reasoning_effort": "invalid",
+            },
+        )
+        assert bad_effort.status_code == 422
+
+
+@LIVE_GPTOSS
+async def test_gptoss_live_dry_run_switch_and_hot_reload(settings):
+    async with application(settings) as (client, _):
+        started = await start(client, "dry-run-gptoss")
+        assert started["architecture"] == "gpt_oss"
+        cfg = (await client.get("/api/config")).json()
+        assert cfg["architecture"] == "gpt_oss"
+        assert cfg["settings"]["kv_cache_dtype"] == "bf16"
+        assert cfg["speculation_available"] is False
+        for expected_mode, patch in (
+            ("online", {"temperature": 0.35}),
+            ("drain", {"short_prefill_first": not cfg["settings"]["short_prefill_first"]}),
+            ("rebuild", {"max_batch_size": 16, "enable_cuda_graphs": False}),
+        ):
+            current = (await client.get("/api/config")).json()
+            preview = await client.post(
+                "/api/config/validate",
+                json={
+                    "run_id": current["run_id"],
+                    "revision": current["revision"],
+                    "patch": patch,
+                },
+            )
+            assert preview.status_code == 200, preview.text
+            assert preview.json()["mode"] == expected_mode
+            reloaded = await client.post(
+                "/api/config/reload", json={"ticket": preview.json()["ticket"]}
+            )
+            assert reloaded.status_code == 200, reloaded.text
+            assert reloaded.json()["mode"] == expected_mode
+        assert (
+            await client.post(
+                "/api/models/action", json={"action": "switch", "model_id": "dry-run-qwen4"}
+            )
+        ).status_code == 200
+        await wait_until(client, lambda s: s["ready"] and s["model_id"] == "dry-run-qwen4")
+        assert (
+            await client.post(
+                "/api/models/action", json={"action": "switch", "model_id": "dry-run-gptoss"}
+            )
+        ).status_code == 200
+        await wait_until(client, lambda s: s["ready"] and s["model_id"] == "dry-run-gptoss")
+        restored = (await client.get("/api/config")).json()
+        assert restored["settings"]["temperature"] == pytest.approx(0.35)
+        assert restored["settings"]["max_batch_size"] == 16
+
+
+async def test_public_origin_sets_secure_cookie_for_https(settings):
+    settings.public_origin = "https://console.example.com:8443"
+    app = create_app(settings)
+    origin = settings.public_origin
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=origin,
+            headers={"Origin": origin},
+        ) as client,
+    ):
+        response = await client.post("/api/login", json={"password": "console-test"})
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"].lower()
+        assert "secure" in cookie and "httponly" in cookie and "samesite=strict" in cookie
+        assert (await client.get("/api/session")).json() == {
+            "authenticated": True,
+            "expired": False,
+        }
+        assert (
+            await client.post(
+                "/api/logout",
+                headers={"Origin": "http://console.example.com:8443"},
+                json={},
+            )
+        ).status_code == 403
+
+
+async def test_requests_export_csv_json_and_sanitization(settings):
+    async with application(settings) as (client, collector):
+
+        async def _noop_tick() -> None:
+            return None
+
+        collector.tick = _noop_tick  # type: ignore[method-assign]
+        page = {
+            "run_id": "run-export-1",
+            "model_id": "=SUM(A1:A2)",
+            "oldest_seq": 1,
+            "latest_seq": 2,
+            "next_seq": 2,
+            "has_more": False,
+            "active": [],
+            "completed": [
+                {
+                    "run_id": "run-export-1",
+                    "model_id": "=SUM(A1:A2)",
+                    "request_id": 10,
+                    "seq": 1,
+                    "phase": "completed",
+                    "started_at_ms": 1000,
+                    "ended_at_ms": 1200,
+                    "elapsed_ms": 200.0,
+                    "ttft_ms": 50.0,
+                    "decode_tok_s": 120.5,
+                    "prompt_tokens": 32,
+                    "completion_tokens": 16,
+                    "stream": True,
+                    "finish_reason": "stop",
+                    "prompt": "SECRET_PROMPT_NEVER_EXPORT",
+                },
+                {
+                    "run_id": "run-export-1",
+                    "model_id": "=SUM(A1:A2)",
+                    "request_id": 11,
+                    "seq": 2,
+                    "phase": "cancelled",
+                    "started_at_ms": 1300,
+                    "ended_at_ms": 1400,
+                    "elapsed_ms": 100.0,
+                    "ttft_ms": 25.0,
+                    "decode_tok_s": 0.0,
+                    "prompt_tokens": 16,
+                    "completion_tokens": 2,
+                    "stream": True,
+                    "finish_reason": "cancelled",
+                },
+            ],
+        }
+        collector.history.ingest(page)
+
+        csv_res = await client.get("/api/requests/export?format=csv")
+        assert csv_res.status_code == 200
+        assert csv_res.headers["content-disposition"] == 'attachment; filename="q4-requests.csv"'
+        assert "SECRET_PROMPT_NEVER_EXPORT" not in csv_res.text
+        rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        assert len(rows) == 2
+        assert rows[0]["model_id"] == "'=SUM(A1:A2)"
+        assert rows[0]["request_id"] == "11" and rows[0]["phase"] == "cancelled"
+        assert rows[1]["request_id"] == "10" and rows[1]["decode_tok_s"] == "120.5"
+
+        issues_res = await client.get("/api/requests/export?format=json&phase=issues")
+        assert issues_res.status_code == 200
+        assert (
+            issues_res.headers["content-disposition"] == 'attachment; filename="q4-requests.json"'
+        )
+        assert "SECRET_PROMPT_NEVER_EXPORT" not in issues_res.text
+        payload = issues_res.json()
+        assert payload["total"] == 1
+        assert len(payload["items"]) == 1
+        assert payload["items"][0]["request_id"] == 11
+        assert "prompt" not in payload["items"][0]
+
+        for bad in (
+            "/api/requests/export?format=xml",
+            "/api/requests/export?start_ms=10&end_ms=5",
+            "/api/requests/export?limit=5001",
+        ):
+            assert (await client.get(bad)).status_code == 422

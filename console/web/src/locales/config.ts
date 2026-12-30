@@ -1,0 +1,27 @@
+export default {
+  configByteUnit: ['{{name}}单位', '{{name}} unit'],
+  configWholeBytes: ['请填写可换算为整数个字节的数值。', 'Enter a value equal to a whole number of bytes.'],
+  configByteRange: ['允许范围 {{min}} – {{max}}', 'Allowed range {{min}} – {{max}}'],
+  configBudget: ['显存预算明细', 'VRAM estimate breakdown'],
+  configBudgetMissing: ['引擎未提供显存预算明细。', 'This engine did not report a VRAM breakdown.'],
+  configWeights: ['模型权重', 'Model weights'],
+  configState: ['常驻状态', 'Resident state'],
+  configSliding: ['滑动窗口与状态', 'Sliding window and state'],
+  configScratch: ['临时缓冲区', 'Scratch buffer'],
+  configStaging: ['数据传输缓冲区', 'Transfer buffers'],
+  configGraph: ['CUDA Graph 等开销', 'Graphs and other overhead'],
+  configDraft: ['其中草稿模型占用', 'Includes draft memory'],
+  configGdn: ['其中 GDN 循环状态', 'Includes GDN state'],
+  configDraftMissing: [
+    '引擎未单列草稿模型占用，部分用量可能计入缓存和其他开销。',
+    'The engine does not itemize draft memory. Some of it may be included in cache and overhead.',
+  ],
+  configBudgetCompare: ['当前预算 → 预检预算', 'Current estimate → new estimate'],
+  unsavedNavTitle: ['离开参数配置', 'Leave Configuration'],
+  unsavedNavHint: [
+    '当前有未应用的配置改动，离开此页面将放弃这些改动。',
+    'You have unsaved configuration changes. Leave this page and discard them?',
+  ],
+  stayOnPage: ['留在当前页', 'Stay'],
+  leaveAndDiscard: ['放弃并离开', 'Discard and leave'],
+} as const;

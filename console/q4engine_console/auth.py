@@ -14,6 +14,8 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .settings import normalize_public_origin
+
 COOKIE = "q4console"
 SESSION_SECONDS = 12 * 3600
 CSP = (
@@ -35,7 +37,7 @@ def hash_password(password: str) -> str:
 
 
 class Sessions:
-    def __init__(self, password_hash: str, one_time: bool):
+    def __init__(self, password_hash: str, one_time: bool, secure_cookie: bool = False):
         try:
             scheme, salt, digest = password_hash.split(":")
             self.salt = bytes.fromhex(salt)
@@ -45,13 +47,23 @@ class Sessions:
         except ValueError:
             raise ValueError("Invalid password hash. Use q4_console --hash-password") from None
         self.one_time = one_time
+        self.secure_cookie = secure_cookie
         self.entries: dict[str, float] = {}
         self.attempts: deque[float] = deque()
         self.lock = asyncio.Lock()
 
     def valid(self, request: Request) -> bool:
         token = request.cookies.get(COOKIE, "")
-        return self.entries.get(token, 0) > time.monotonic()
+        now = time.monotonic()
+        expiry = self.entries.get(token, 0.0)
+        if expiry <= now:
+            return False
+        if expiry - now < SESSION_SECONDS / 2:
+            self.entries[token] = now + SESSION_SECONDS
+        return True
+
+    def expired(self, request: Request) -> bool:
+        return bool(request.cookies.get(COOKIE)) and not self.valid(request)
 
     def require(self, request: Request) -> None:
         if not self.valid(request):
@@ -81,6 +93,7 @@ class Sessions:
                 COOKIE,
                 token,
                 httponly=True,
+                secure=self.secure_cookie,
                 samesite="strict",
                 max_age=SESSION_SECONDS,
                 path="/api",
@@ -88,18 +101,28 @@ class Sessions:
 
     def logout(self, request: Request, response: Response) -> None:
         self.entries.pop(request.cookies.get(COOKIE, ""), None)
-        response.delete_cookie(COOKIE, path="/api", httponly=True, samesite="strict")
+        response.delete_cookie(
+            COOKIE,
+            path="/api",
+            httponly=True,
+            secure=self.secure_cookie,
+            samesite="strict",
+        )
 
 
 class ConsoleOrigin:
     """Reject unexpected hosts and cross-origin writes before any body is read."""
 
-    def __init__(self, app: ASGIApp, host: str, port: int):
+    def __init__(self, app: ASGIApp, host: str, port: int, public_origin: str = ""):
         self.app = app
         self.suffix = f":{port}" if port != 80 else ""
         self.all_interfaces = host == "0.0.0.0"
+        self.public_origin = normalize_public_origin(public_origin)
+        self.public_host = self.public_origin.split("://", 1)[1] if self.public_origin else ""
 
     def valid_host(self, scope: Scope, host: str) -> bool:
+        if self.public_host and host == self.public_host:
+            return True
         if not self.all_interfaces:
             return host in ("localhost" + self.suffix, "127.0.0.1" + self.suffix)
         # Uvicorn reports the accepted socket's local address even on a wildcard
@@ -123,11 +146,16 @@ class ConsoleOrigin:
         host = headers.get("host", "").lower()
         origin = headers.get("origin")
         write = scope["method"] not in ("GET", "HEAD")
+        expected_origin = (
+            self.public_origin
+            if (self.public_host and host == self.public_host)
+            else f"http://{host}"
+        )
         if (
             not self.valid_host(scope, host)
             or len(headers.getlist("host")) != 1
             or len(headers.getlist("origin")) > 1
-            or ((origin is not None or write) and origin != f"http://{host}")
+            or ((origin is not None or write) and origin != expected_origin)
         ):
             await JSONResponse({"detail": "Invalid host or origin"}, 403)(scope, receive, send)
             return

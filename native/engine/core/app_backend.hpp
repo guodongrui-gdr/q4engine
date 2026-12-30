@@ -265,6 +265,9 @@ struct BudgetSnapshot {
     size_t kv_cache_bytes = 0;
     size_t resident_state_bytes = 0;
     size_t cuda_graph_overhead_bytes = 0;
+    // These subsets are already included in the totals. Some backends only report aggregates.
+    std::optional<size_t> draft_bytes;
+    std::optional<size_t> gdn_recurrent_state_bytes;
 
     size_t total_vram_bytes() const noexcept {
         return weights.total_vram_bytes() + kv_cache_bytes +

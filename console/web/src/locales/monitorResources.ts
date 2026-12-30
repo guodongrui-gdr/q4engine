@@ -1,0 +1,35 @@
+export default {
+  resourceHistory: ['区间资源统计', 'Resource usage in range'],
+  resourcePeakHint: [
+    '点击峰值时间，查看前后 15 秒内运行过的请求。',
+    'Select a peak time to see requests active within 15 seconds of it.',
+  ],
+  resourcePeakTime: ['查看 {{name}} 在 {{time}} 前后的请求', 'View requests near the {{name}} at {{time}}'],
+  resourceAdmission: ['等待准入峰值', 'Peak admission queue'],
+  resourcePrefill: ['等待 Prefill 峰值', 'Peak Prefill queue'],
+  resourcePages: ['KV 已用页峰值', 'Peak KV pages used'],
+  resourceVram: ['显存占用峰值', 'Peak VRAM used'],
+  resourceUtil: ['GPU 利用率峰值', 'Peak GPU utilization'],
+  resourceTemperature: ['GPU 温度峰值', 'Peak GPU temperature'],
+  resourcePower: ['功耗峰值', 'Peak power'],
+  resourcePowerMean: ['平均功耗', 'Average power'],
+  resourceEfficiency: ['Decode 能效', 'Decode efficiency'],
+  resourcePowerCoverage: ['有效采样 {{duration}}', 'Measured over {{duration}}'],
+  resourcePowerNote: [
+    '整卡功耗按采样时长加权。能效按同期 Decode token 数除以耗电量估算，包含空闲时段，排除模拟实例。',
+    'Average board power is time-weighted. Efficiency divides Decode tokens by estimated board energy over matching intervals, including idle time and excluding simulations.',
+  ],
+  resourceUse: ['GPU 利用率与显存占用', 'GPU utilization and memory'],
+  resourceThermals: ['GPU 温度与核心频率', 'GPU temperature and graphics clock'],
+  resourceAverageUtil: ['平均 GPU 利用率 {{value}}', 'Average GPU utilization {{value}}'],
+  resourceBucket: ['每个时间段的采样峰值', 'Sampled peaks in each interval'],
+  resourcePartial: [
+    '部分历史记录的采样不完整，实际峰值可能更高。',
+    'Some historical samples are incomplete. Actual peaks may be higher.',
+  ],
+  resourceNoGpu: ['所选时段没有 GPU 采样。', 'No GPU measurements in this time range.'],
+  resourcePrometheus: [
+    '此处仅显示 Prometheus 采样值。切换至 SQLite 可查看本机 GPU 采样。',
+    'Peaks use Prometheus samples. Switch to SQLite to see local GPU readings.',
+  ],
+} as const;

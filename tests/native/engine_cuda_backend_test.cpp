@@ -287,12 +287,31 @@ void test_to_engine_config_and_budget_with_mtp3() {
 
     const EngineMemoryPlan plan = plan_engine_memory(ec);
     const BudgetSnapshot snap = backend_budget_from_engine(bc);
+    expect(snap.draft_bytes == plan.mtp_total_vram_bytes, "MTP is a subset of the planned VRAM");
     expect(snap.total_vram_bytes() == plan.total_vram_bytes,
            "mtp_depth=3 total_vram_bytes matches plan_engine_memory");
     expect(snap.total_host_ram_bytes() == plan.host_ram_bytes,
            "mtp_depth=3 total_host_ram_bytes matches plan_engine_memory");
     expect(snap.fits_96gb() == plan.fits_vram,
            "mtp_depth=3 fits_96gb matches plan.fits_vram");
+}
+
+void test_dflash_budget_breakdown() {
+    BackendConfig cfg{};
+    cfg.dry_run = true;
+    cfg.dflash_model_dir = "/tmp/fake-dflash";
+    const EngineMemoryPlan plan = plan_engine_memory(to_engine_config(cfg));
+    const BudgetSnapshot snap = backend_budget_from_engine(cfg);
+    expect(plan.dflash_total_vram_bytes > 0 && snap.draft_bytes == plan.dflash_total_vram_bytes,
+           "DFlash2 draft budget includes the verification snapshots");
+    expect(snap.gdn_recurrent_state_bytes == plan.gdn_recurrent_state_bytes,
+           "GDN recurrent state excludes verification snapshots");
+    expect(snap.kv_cache_bytes == plan.kv_cache_total_bytes + plan.dflash_kv_cache_bytes,
+           "KV Cache includes draft pages");
+    expect(snap.resident_state_bytes == plan.resident_states_total_bytes + plan.dflash_snapshot_states_bytes,
+           "resident states include DFlash2 snapshots");
+    expect(snap.total_vram_bytes() == plan.total_vram_bytes,
+           "planned VRAM includes DFlash2 exactly once");
 }
 
 void test_to_engine_config_ple_table_auto_enable() {
@@ -4509,6 +4528,7 @@ int main() {
     test_request_rng_and_penalties_helpers();
     test_select_decode_graph_bucket();
     test_to_engine_config_and_budget_with_mtp3();
+    test_dflash_budget_breakdown();
     test_to_engine_config_ple_table_auto_enable();
     test_pack_batched_prefill_inputs();
     test_select_mtp_verify_batch();

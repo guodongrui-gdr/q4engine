@@ -92,6 +92,7 @@ def parse_series(data: dict[str, Any], step: int, *, instance: str = "") -> Reco
                 "ts": ts,
                 "metrics": metrics,
                 "rates": measurements,
+                "totals": delta,
                 "run_id": None,
                 "model_id": None,
                 "gpu": None,

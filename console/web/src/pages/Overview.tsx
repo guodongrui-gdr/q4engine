@@ -10,6 +10,7 @@ import {
   Trend,
 } from '../components/Performance';
 import { HistoryNotice, HistoryTools } from '../components/Range';
+import { RecentEvents } from '../components/Events';
 import { RecentRequests } from '../components/TraceTable';
 
 export default function Overview() {
@@ -24,13 +25,14 @@ export default function Overview() {
       <PerformanceMetrics history={h} />
       <div className="grid-main">
         <Trend history={h} />
-        <Board />
+        <Board history={h} />
       </div>
       <div className="grid-three">
-        <CacheUsage />
-        <Scheduling />
-        <Speculation />
+        <CacheUsage history={h} />
+        <Scheduling history={h} />
+        <Speculation history={h} />
       </div>
+      <RecentEvents history={h} />
       <RecentRequests filter={h.filter} />
     </>
   );

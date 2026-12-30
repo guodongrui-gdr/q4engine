@@ -1,11 +1,66 @@
+.perf-summary {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+}
+.perf-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+}
+.perf-meta {
+  overflow-wrap: anywhere;
+}
+.perf-scope .text-link {
+  margin-inline-start: auto;
+}
+.board-fallback .rows dt {
+  flex-shrink: 0;
+}
+.perf-metrics .metric {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto 1fr;
+  gap: 9px 5px;
+  align-content: start;
+  container-type: inline-size;
+}
+.perf-metrics .metric-head,
+.perf-metrics .metric-info {
+  grid-column: 1 / -1;
+}
 .perf-metrics .sparkline {
-  height: 37px;
-  bottom: calc(var(--pad) + 4px);
-  width: 29%;
+  height: 28px;
+  position: static;
+  align-self: center;
+  width: 54px;
+}
+@container (max-width: 211px) {
+  .perf-metrics .sparkline {
+    display: none;
+  }
 }
 .perf-metrics .metric-info {
   font-size: 11.5px;
-  gap: 6px;
+  display: grid;
+  gap: 2px;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+.perf-metrics .metric-info time {
+  white-space: nowrap;
+  font-size: 0.92em;
+}
+.perf-metrics .metric-info > span {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+  flex-wrap: wrap;
+}
+.perf-metrics .metric-info > span > span:first-child:not(.mono) {
+  flex: 1;
 }
 .perf-metrics .metric-info .mono {
   color: var(--sub);
@@ -99,6 +154,8 @@
 .board-dial span {
   font-size: 11px;
   color: var(--muted);
+  text-align: center;
+  max-width: 76%;
 }
 .vram {
   display: grid;
@@ -152,6 +209,9 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 9px;
   margin-bottom: 10px;
+}
+:lang(en).cache-legend {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1fr);
 }
 .cache-legend > div,
 .spec-entry,
@@ -224,9 +284,6 @@
   }
   .cache-legend .legend {
     font-size: 12px;
-  }
-  .perf-metrics .sparkline {
-    width: 27%;
   }
 }
 @media (max-width: 700px) {

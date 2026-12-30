@@ -13,15 +13,25 @@ from contextlib import suppress
 import httpx
 
 from .engine import Engine
-from .history import History
+from .history import History, pack, sample_totals
 from .metrics import GPU, Record, increments, now_ms, rates, read_metrics
 from .process import ProcessManager, unverified
+from .process_models import ProcessError, capabilities
 from .settings import Settings
 from .traces import clean_page
 
 log = logging.getLogger(__name__)
 STORAGE_ERRORS = (OSError, sqlite3.Error)
 BAD_RESPONSE = (ValueError, KeyError, TypeError, OverflowError, IndexError)
+
+
+def _arch_capabilities(arch: object) -> Record | None:
+    if not isinstance(arch, str) or not arch:
+        return None
+    try:
+        return capabilities(arch)
+    except ProcessError:
+        return None
 
 
 class EngineChanged(Exception):
@@ -54,8 +64,10 @@ class Collector:
             "online": False,
             "ready": False,
             "model_id": None,
+            "max_model_len": None,
             "run_id": None,
             "architecture": None,
+            "capabilities": None,
             "dry_run": None,
             "revision": None,
             "persistent": None,
@@ -68,13 +80,16 @@ class Collector:
             "gpu": None,
             "metrics": {},
             "rates": rates({}),
+            "totals": {},
             "alerts": [],
             "active": [],
             "last_completed": [],
         }
+        self.snapshot_json: str = pack(self.snapshot)
 
     def _publish(self, data: Record) -> None:
         self.snapshot = data
+        self.snapshot_json = pack(data)
         self.changed.set()
         self.changed = asyncio.Event()
 
@@ -140,6 +155,8 @@ class Collector:
                 data["alerts"].append("metrics_unavailable")
             if not data["online"] or data["phase"] != "idle" or not data["api"]:
                 self.previous = {}
+                data["max_model_len"] = None
+                data["totals"] = {}
                 if data["last_ok_ms"]:
                     data["alerts"].append("stale")
             if not data["online"] or data["run_id"] != self.snapshot["run_id"]:
@@ -216,6 +233,7 @@ class Collector:
                 model_id=None,
                 run_id=None,
                 architecture=None,
+                capabilities=None,
                 revision=None,
                 dry_run=None,
                 persistent=None,
@@ -228,6 +246,16 @@ class Collector:
                 health = await self.engine.get("/health")
                 ready = await self.engine.get("/ready")
                 data.update(online=True, ready=health.is_success and ready.is_success)
+            return
+        if self.operation == "benchmarking":
+            data.update(
+                phase="benchmarking",
+                online=False,
+                ready=False,
+                api=False,
+                admin=False,
+                tracking=False,
+            )
             return
         if self.operation in ("starting", "switching", "stopping", "restarting") or state in (
             "stopped",
@@ -275,10 +303,6 @@ class Collector:
         if not isinstance(ready_body, dict):
             raise ValueError("Invalid readiness response")
         model = ready_body.get("model")
-        if not self.previous or model != self.previous.get("model_id"):
-            models = await self.engine.get("/v1/models")
-            if models.is_success:
-                model = models.json()["data"][0]["id"]
         info = await self.engine.get("/metrics")
         if info.status_code in (401, 403):
             # The admin credential is independent. Keep its revision paired with the
@@ -288,6 +312,7 @@ class Collector:
                 model_id=None,
                 run_id=status.get("run_id"),
                 architecture=None,
+                capabilities=None,
                 dry_run=None,
                 persistent=None,
                 metrics={},
@@ -303,21 +328,40 @@ class Collector:
             data["alerts"].append("metrics_unavailable")
             return
         metrics = read_metrics(info.text)
-        if not metrics or not isinstance(model, str) or not model:
-            raise ValueError("Missing model or metrics")
         ts = now_ms()
         uptime = metrics.get("q4engine_uptime_seconds", 0)
         native_run = status.get("run_id")
         run = native_run or self.snapshot.get("run_id")
-        if not native_run and (
+        restarted = not native_run and (
             not run
             or not run.startswith("local-")
             or not self.snapshot["online"]
             or not self.snapshot["api"]
             or data["process"]["pid"] != self.snapshot["process"]["pid"]
-            or model != self.snapshot["model_id"]
             or uptime < self.snapshot["metrics"].get("q4engine_uptime_seconds", 0)
+        )
+        # A new process can serve the same model with a different context limit,
+        # even without admin access to the engine's run ID.
+        if (
+            restarted
+            or not self.previous
+            or model != self.previous.get("model_id")
+            or run != self.previous.get("run_id")
+            or status.get("revision") != self.previous.get("revision")
         ):
+            data["max_model_len"] = None
+            models = await self.engine.get("/v1/models")
+            if models.is_success:
+                metadata = models.json()["data"][0]
+                if model and metadata["id"] != model:
+                    raise EngineChanged
+                model = metadata["id"]
+                limit = metadata.get("max_model_len")
+                if type(limit) is int and 0 < limit < 2**53:
+                    data["max_model_len"] = limit
+        if not metrics or not isinstance(model, str) or not model:
+            raise ValueError("Missing model or metrics")
+        if restarted or (not native_run and model != self.snapshot["model_id"]):
             run = "local-" + uuid.uuid4().hex
 
         if data["admin"] and (
@@ -346,13 +390,15 @@ class Collector:
         # Commit the sample only after checking the tracking response. The process
         # may have restarted between the status and metrics requests.
         candidate = dict(data)
+        arch = config.get("architecture")
         candidate.update(
             ts=ts,
             last_ok_ms=ts,
             model_id=model,
             run_id=run,
             api=True,
-            architecture=config.get("architecture"),
+            architecture=arch,
+            capabilities=_arch_capabilities(arch),
             persistent=config.get("persistent"),
             dry_run=config.get(
                 "dry_run",
@@ -363,6 +409,7 @@ class Collector:
             tracking=False,
             active=[],
         )
+        candidate["totals"] = sample_totals(delta, data["gpu"], dry_run=candidate["dry_run"])
         if run != self.snapshot["run_id"]:
             candidate["last_completed"] = []
         if native_run:

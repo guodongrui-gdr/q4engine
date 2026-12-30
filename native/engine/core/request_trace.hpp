@@ -27,6 +27,7 @@ class RequestProgress {
 public:
     using Clock = std::chrono::steady_clock;
     RequestProgress(int64_t request_id, Clock::time_point read_start);
+    int64_t request_id() const noexcept { return id_; }
     void set_stream(bool stream) noexcept;
     void tokenizing(bool stream, Clock::time_point started = Clock::now()) noexcept;
     void tokenized(size_t count, std::optional<double> duration_ms) noexcept;
@@ -93,6 +94,7 @@ public:
     const std::string& run_id() const noexcept { return run_id_; }
     void incomplete(std::optional<int> status, RequestProgress::Clock::time_point read_start);
     HttpResponse read(std::string_view query) const;
+    bool allows_trace_headers(std::string_view grant) const noexcept;
     std::string shutdown_snapshot() const;
 
 private:
@@ -102,6 +104,7 @@ private:
     std::string page(int64_t after, size_t limit) const;
 
     const std::string run_id_;
+    const std::string trace_grant_;
     const std::string model_id_;
     mutable std::mutex mutex_;
     int64_t request_id_ = 0;

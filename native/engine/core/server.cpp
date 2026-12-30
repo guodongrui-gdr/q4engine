@@ -59,6 +59,10 @@ ClientEndpoint socket_peer(int fd) {
     return {};
 }
 
+bool is_loopback(const ClientEndpoint& peer) noexcept {
+    return peer.ip == "127.0.0.1" || peer.ip == "::1" || peer.ip == "::ffff:127.0.0.1";
+}
+
 LogRecord request_log(const HttpRequest& req, std::string_view id,
                       std::optional<size_t> prompt_tokens = {}) {
     LogRecord rec{};
@@ -1705,8 +1709,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             return finish(json_error(413, "Payload Too Large", "body exceeds limit"));
         }
         if (req.path.starts_with("/admin/")) {
-            if (!admin_handler_ || (req.peer.ip != "127.0.0.1" && req.peer.ip != "::1" &&
-                                    req.peer.ip != "::ffff:127.0.0.1")) {
+            if (!admin_handler_ || !is_loopback(req.peer)) {
                 requests_error_.fetch_add(1, std::memory_order_relaxed);
                 return finish(json_error(404, "Not Found", "unknown endpoint"));
             }
@@ -2121,6 +2124,12 @@ bool HttpServer::dispatch_connection_request(ConnState& conn) {
                     sse.add_header("Vary", "Origin");
                 }
                 sse.add_header("X-Request-Id", request_id);
+                if (history_ && req.path == "/v1/chat/completions" &&
+                    history_->allows_trace_headers(req.header("x-q4-trace-grant")) &&
+                    is_loopback(socket_peer(fd))) {
+                    sse.add_header("X-Q4-Run-Id", history_->run_id());
+                    sse.add_header("X-Q4-Request-Id", std::to_string(trace.progress()->request_id()));
+                }
                 ScopedStreamErrorSlot stream_err;
                 if (req.path == "/v1/completions") {
                     handle_completions_stream(req, trace, sse, &root, fd, request_id);
