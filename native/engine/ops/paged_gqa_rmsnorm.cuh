@@ -574,8 +574,250 @@ void gqa_fused_norm_residual_generic_kernel(
     }
 }
 
+inline bool ptr_aligned16(const void* p) noexcept {
+    return p == nullptr || (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 inline bool ptr_aligned32(const void* p) noexcept {
     return p == nullptr || (reinterpret_cast<uintptr_t>(p) & 31u) == 0u;
+}
+
+template <bool kHasBias, bool kDoNorm>
+__device__ __forceinline__ uint4 add_residual_u4_bf16(
+    uint4 x, uint4 y, const uint4* bias_ptr, int vec_idx, float& sq_x_acc) {
+    const float2 fx0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x.x));
+    const float2 fx1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x.y));
+    const float2 fx2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x.z));
+    const float2 fx3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x.w));
+
+    const float2 fy0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y.x));
+    const float2 fy1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y.y));
+    const float2 fy2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y.z));
+    const float2 fy3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y.w));
+
+    float s0x = fx0.x + fy0.x, s0y = fx0.y + fy0.y;
+    float s1x = fx1.x + fy1.x, s1y = fx1.y + fy1.y;
+    float s2x = fx2.x + fy2.x, s2y = fx2.y + fy2.y;
+    float s3x = fx3.x + fy3.x, s3y = fx3.y + fy3.y;
+
+    if constexpr (kHasBias) {
+        const uint4 b = ld_global_ca_u4(bias_ptr + vec_idx);
+        const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b.x));
+        const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b.y));
+        const float2 fb2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b.z));
+        const float2 fb3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b.w));
+        s0x += fb0.x; s0y += fb0.y;
+        s1x += fb1.x; s1y += fb1.y;
+        s2x += fb2.x; s2y += fb2.y;
+        s3x += fb3.x; s3y += fb3.y;
+    } else {
+        (void)bias_ptr;
+        (void)vec_idx;
+    }
+
+    const __nv_bfloat162 r0 = __floats2bfloat162_rn(s0x, s0y);
+    const __nv_bfloat162 r1 = __floats2bfloat162_rn(s1x, s1y);
+    const __nv_bfloat162 r2 = __floats2bfloat162_rn(s2x, s2y);
+    const __nv_bfloat162 r3 = __floats2bfloat162_rn(s3x, s3y);
+
+    if constexpr (kDoNorm) {
+        // Accumulate sum of squares from the BF16-rounded residual so the RMSNorm input
+        // matches the exact values written to x_inout.
+        const float2 n0 = __bfloat1622float2(r0);
+        const float2 n1 = __bfloat1622float2(r1);
+        const float2 n2 = __bfloat1622float2(r2);
+        const float2 n3 = __bfloat1622float2(r3);
+        sq_x_acc = fmaf(n0.x, n0.x, sq_x_acc);
+        sq_x_acc = fmaf(n0.y, n0.y, sq_x_acc);
+        sq_x_acc = fmaf(n1.x, n1.x, sq_x_acc);
+        sq_x_acc = fmaf(n1.y, n1.y, sq_x_acc);
+        sq_x_acc = fmaf(n2.x, n2.x, sq_x_acc);
+        sq_x_acc = fmaf(n2.y, n2.y, sq_x_acc);
+        sq_x_acc = fmaf(n3.x, n3.x, sq_x_acc);
+        sq_x_acc = fmaf(n3.y, n3.y, sq_x_acc);
+    } else {
+        (void)sq_x_acc;
+    }
+
+    uint4 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&r0);
+    out.y = *reinterpret_cast<const uint32_t*>(&r1);
+    out.z = *reinterpret_cast<const uint32_t*>(&r2);
+    out.w = *reinterpret_cast<const uint32_t*>(&r3);
+    return out;
+}
+
+// Single-pass register-resident residual add + optional bias + optional RMSNorm
+// for 16-byte-aligned hidden_size % 8 == 0 && hidden_size <= 8192.
+// Holds up to 4 uint4 vectors in scalar registers per thread so x_inout is never re-read from DRAM.
+template <bool kHasBias, bool kDoNorm, bool kUnitOffset, bool kPdlWait, bool kPdlTrigger>
+__global__ __launch_bounds__(256)
+void gqa_residual_add_rmsnorm_fast_kernel(
+    BF16* __restrict__ x_inout,
+    const BF16* __restrict__ y_in,
+    const BF16* __restrict__ y_bias,
+    const BF16* __restrict__ weight,
+    BF16* __restrict__ norm_out,
+    int32_t hidden_size,
+    float eps) {
+    if constexpr (kPdlWait) {
+        pdl_wait_primary();
+    }
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nvec = hidden_size >> 3;
+    uint4* x_row = reinterpret_cast<uint4*>(
+        x_inout + static_cast<int64_t>(row) * hidden_size);
+    const uint4* y_row = reinterpret_cast<const uint4*>(
+        y_in + static_cast<int64_t>(row) * hidden_size);
+    const uint4* bias_ptr = reinterpret_cast<const uint4*>(y_bias);
+
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    const int i2 = tid + 512;
+    const int i3 = tid + 768;
+
+    uint4 r0{}, r1{}, r2{}, r3{};
+    float sq_x = 0.0f;
+    if (i0 < nvec) {
+        r0 = add_residual_u4_bf16<kHasBias, kDoNorm>(
+            ld_global_ca_u4(x_row + i0), ld_global_ca_u4(y_row + i0), bias_ptr, i0, sq_x);
+    }
+    if (i1 < nvec) {
+        r1 = add_residual_u4_bf16<kHasBias, kDoNorm>(
+            ld_global_ca_u4(x_row + i1), ld_global_ca_u4(y_row + i1), bias_ptr, i1, sq_x);
+    }
+    if (i2 < nvec) {
+        r2 = add_residual_u4_bf16<kHasBias, kDoNorm>(
+            ld_global_ca_u4(x_row + i2), ld_global_ca_u4(y_row + i2), bias_ptr, i2, sq_x);
+    }
+    if (i3 < nvec) {
+        r3 = add_residual_u4_bf16<kHasBias, kDoNorm>(
+            ld_global_ca_u4(x_row + i3), ld_global_ca_u4(y_row + i3), bias_ptr, i3, sq_x);
+    }
+
+    if constexpr (!kDoNorm && kPdlTrigger) {
+        pdl_trigger_launch();
+    }
+    if (i0 < nvec) { x_row[i0] = r0; }
+    if (i1 < nvec) { x_row[i1] = r1; }
+    if (i2 < nvec) { x_row[i2] = r2; }
+    if (i3 < nvec) { x_row[i3] = r3; }
+
+    if constexpr (kDoNorm) {
+        __shared__ float smem[8];
+        const float total_sq_x = block_reduce_sum_256(sq_x, smem);
+        const float inv_rms = rsqrtf(total_sq_x / static_cast<float>(hidden_size) + eps);
+        const uint4* w_ptr = reinterpret_cast<const uint4*>(weight);
+        uint4* n_row = reinterpret_cast<uint4*>(
+            norm_out + static_cast<int64_t>(row) * hidden_size);
+
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        if (i0 < nvec) { n_row[i0] = scale_u4_bf16<kUnitOffset>(r0, w_ptr, i0, inv_rms); }
+        if (i1 < nvec) { n_row[i1] = scale_u4_bf16<kUnitOffset>(r1, w_ptr, i1, inv_rms); }
+        if (i2 < nvec) { n_row[i2] = scale_u4_bf16<kUnitOffset>(r2, w_ptr, i2, inv_rms); }
+        if (i3 < nvec) { n_row[i3] = scale_u4_bf16<kUnitOffset>(r3, w_ptr, i3, inv_rms); }
+    } else {
+        (void)weight;
+        (void)norm_out;
+        (void)eps;
+    }
+}
+
+// Generic fallback residual add + optional bias + optional RMSNorm for arbitrary hidden_size.
+template <bool kHasBias, bool kDoNorm, bool kUnitOffset, bool kPdlWait, bool kPdlTrigger>
+__global__ __launch_bounds__(256)
+void gqa_residual_add_rmsnorm_generic_kernel(
+    BF16* __restrict__ x_inout,
+    const BF16* __restrict__ y_in,
+    const BF16* __restrict__ y_bias,
+    const BF16* __restrict__ weight,
+    BF16* __restrict__ norm_out,
+    int32_t hidden_size,
+    float eps) {
+    if constexpr (kPdlWait) {
+        pdl_wait_primary();
+    }
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    BF16* x_row = x_inout + static_cast<int64_t>(row) * hidden_size;
+    const BF16* y_row = y_in + static_cast<int64_t>(row) * hidden_size;
+
+    if constexpr (!kDoNorm && kPdlTrigger) {
+        pdl_trigger_launch();
+    }
+    float sq_x = 0.0f;
+    for (int h = tid; h < hidden_size; h += 256) {
+        float sum = __bfloat162float(x_row[h]) + __bfloat162float(y_row[h]);
+        if constexpr (kHasBias) {
+            sum += __bfloat162float(y_bias[h]);
+        } else {
+            (void)y_bias;
+        }
+        const BF16 xn_bf16 = __float2bfloat16_rn(sum);
+        x_row[h] = xn_bf16;
+        if constexpr (kDoNorm) {
+            const float xn = __bfloat162float(xn_bf16);
+            sq_x = fmaf(xn, xn, sq_x);
+        }
+    }
+
+    if constexpr (kDoNorm) {
+        __shared__ float smem[8];
+        const float total_sq_x = block_reduce_sum_256(sq_x, smem);
+        const float inv_rms = rsqrtf(total_sq_x / static_cast<float>(hidden_size) + eps);
+        BF16* n_row = norm_out + static_cast<int64_t>(row) * hidden_size;
+
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        for (int h = tid; h < hidden_size; h += 256) {
+            const float xn = __bfloat162float(x_row[h]);
+            float w = 1.0f;
+            if (weight != nullptr) {
+                w = __bfloat162float(weight[h]);
+                if constexpr (kUnitOffset) w += 1.0f;
+            }
+            n_row[h] = __float2bfloat16_rn(xn * inv_rms * w);
+        }
+    } else {
+        (void)weight;
+        (void)norm_out;
+        (void)eps;
+    }
+}
+
+template <bool kHasBias, bool kDoNorm, bool kUnitOffset>
+inline void dispatch_residual_add_rmsnorm_pdl(
+    const GqaResidualRmsNormParams& p, cudaStream_t stream) {
+    const dim3 grid(static_cast<unsigned int>(p.num_tokens));
+    const bool fast = ((p.hidden_size & 7) == 0) && (p.hidden_size <= 8192) &&
+                      ptr_aligned16(p.x_inout) && ptr_aligned16(p.y_in) &&
+                      ptr_aligned16(p.y_bias) && ptr_aligned16(p.weight) &&
+                      ptr_aligned16(p.norm_out);
+    const bool use_pdl = p.pdl_wait || p.pdl_trigger;
+
+    auto run = [&]<bool kW, bool kT>() {
+        if (fast) {
+            gqa_detail::launch_gqa_kernel(
+                gqa_residual_add_rmsnorm_fast_kernel<kHasBias, kDoNorm, kUnitOffset, kW, kT>,
+                grid, dim3(256), 0, stream, use_pdl,
+                p.x_inout, p.y_in, p.y_bias, p.weight, p.norm_out,
+                p.hidden_size, p.eps);
+        } else {
+            gqa_detail::launch_gqa_kernel(
+                gqa_residual_add_rmsnorm_generic_kernel<kHasBias, kDoNorm, kUnitOffset, kW, kT>,
+                grid, dim3(256), 0, stream, use_pdl,
+                p.x_inout, p.y_in, p.y_bias, p.weight, p.norm_out,
+                p.hidden_size, p.eps);
+        }
+    };
+    if (p.pdl_wait && p.pdl_trigger)       run.template operator()<true, true>();
+    else if (p.pdl_wait)                   run.template operator()<true, false>();
+    else if (p.pdl_trigger)                run.template operator()<false, true>();
+    else                                   run.template operator()<false, false>();
 }
 
 template <bool kUnitOffset>
@@ -1019,6 +1261,34 @@ void launch_gqa_rmsnorm(const GqaRmsNormParams& params, cudaStream_t stream) {
         gqa_rmsnorm_detail::dispatch_rmsnorm_pdl<true>(params, stream);
     } else {
         gqa_rmsnorm_detail::dispatch_rmsnorm_pdl<false>(params, stream);
+    }
+}
+
+void launch_gqa_residual_add_rmsnorm(
+    const GqaResidualRmsNormParams& params, cudaStream_t stream) {
+    if (params.num_tokens <= 0 || params.hidden_size <= 0) return;
+    if (params.x_inout == nullptr || params.y_in == nullptr) {
+        throw std::invalid_argument(
+            "launch_gqa_residual_add_rmsnorm: x_inout and y_in must be non-null");
+    }
+    const bool has_bias = (params.y_bias != nullptr);
+    const bool do_norm = (params.norm_out != nullptr);
+    if (do_norm) {
+        if (!has_bias && !params.add_unit_offset) {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<false, true, false>(params, stream);
+        } else if (!has_bias && params.add_unit_offset) {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<false, true, true>(params, stream);
+        } else if (has_bias && !params.add_unit_offset) {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<true, true, false>(params, stream);
+        } else {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<true, true, true>(params, stream);
+        }
+    } else {
+        if (!has_bias) {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<false, false, false>(params, stream);
+        } else {
+            gqa_rmsnorm_detail::dispatch_residual_add_rmsnorm_pdl<true, false, false>(params, stream);
+        }
     }
 }
 

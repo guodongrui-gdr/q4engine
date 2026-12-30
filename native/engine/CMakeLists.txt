@@ -2,7 +2,7 @@
 #   1. core      - model_spec, model_registry, fast_loader, session, scheduler, server
 #   2. ops       - shared SM120 primitives (gemm, sampler)
 #   3. tokenizer - generic BPE tokenizer (Qwen4 + O200k) and ChatAdapterRegistry
-#   4. models    - pluggable architecture backends (qwen4, muse, hy41)
+#   4. models    - pluggable architecture backends (qwen4, muse, hy41, gptoss)
 #   5. apps      - model-agnostic q4_cli, q4_serve, q4_bench
 # Included from the root CMakeLists.txt after Q4_CUDA, BUILD_TESTING, CUDAToolkit,
 # q4_model, and q4_ple are configured.
@@ -46,6 +46,9 @@ if(NOT TARGET engine_all)
     q4_engine_hy41_dfly2
     q4_engine_hy41
     q4_engine_hy41_backend
+    q4_engine_gptoss_weights
+    q4_engine_gptoss
+    q4_engine_gptoss_backend
     q4_apps_common
     q4_cli
     q4_serve

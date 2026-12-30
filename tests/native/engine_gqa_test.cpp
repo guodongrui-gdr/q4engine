@@ -850,6 +850,312 @@ void test_attention_seq_cpu() {
     }
 }
 
+// ============================================================================
+// 8. gqa_residual_add_rmsnorm_cpu (bias, optional norm_out, unit_offset)
+// ============================================================================
+void test_residual_add_rmsnorm_cpu() {
+    std::mt19937 rng(20261229u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // Exercise both a compact hidden size and the gpt-oss hidden size (2880).
+    struct ShapeCase {
+        int M;
+        int H;
+    };
+    const std::array<ShapeCase, 2> shapes = {{{4, 128}, {3, 2880}}};
+    for (const ShapeCase& sc : shapes) {
+        const int M = sc.M;
+        const int H = sc.H;
+        const size_t total = static_cast<size_t>(M) * static_cast<size_t>(H);
+        std::vector<float> x0(total);
+        std::vector<float> y(total);
+        std::vector<float> bias(static_cast<size_t>(H));
+        std::vector<float> weight(static_cast<size_t>(H));
+        for (float& v : x0) v = dist(rng);
+        for (float& v : y) v = dist(rng) * 1.5f;
+        for (float& v : bias) v = dist(rng) * 0.5f;
+        for (float& v : weight) v = 0.8f + dist(rng) * 0.2f;
+
+        for (bool with_bias : {false, true}) {
+            for (bool with_norm_out : {false, true}) {
+                for (bool unit_offset : {false, true}) {
+                    for (bool round_bf16 : {false, true}) {
+                        std::vector<float> x_got = x0;
+                        std::vector<float> norm_got(total, -123.0f);
+                        gqa_residual_add_rmsnorm_cpu(
+                            x_got.data(),
+                            y.data(),
+                            with_bias ? bias.data() : nullptr,
+                            weight.data(),
+                            with_norm_out ? norm_got.data() : nullptr,
+                            M,
+                            H,
+                            kGqaDefaultRmsNormEps,
+                            unit_offset,
+                            round_bf16);
+
+                        std::vector<float> x_ref(total);
+                        for (int t = 0; t < M; ++t) {
+                            for (int h = 0; h < H; ++h) {
+                                const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(H) +
+                                                   static_cast<size_t>(h);
+                                float sum = x0[idx] + y[idx] +
+                                            (with_bias ? bias[static_cast<size_t>(h)] : 0.0f);
+                                if (round_bf16) {
+                                    sum = gqa_bf16_round(sum);
+                                }
+                                x_ref[idx] = sum;
+                            }
+                        }
+
+                        expect(max_abs_diff(x_got, x_ref) <= 1e-6f,
+                               "residual_add_rmsnorm residual matches reference (H=" +
+                                   std::to_string(H) + ")");
+                        if (round_bf16) {
+                            for (float v : x_got) {
+                                expect(v == gqa_bf16_round(v),
+                                       "residual_add_rmsnorm BF16 rounding preserved");
+                            }
+                        }
+
+                        if (with_norm_out) {
+                            std::vector<float> norm_ref(total);
+                            gqa_rmsnorm_cpu(
+                                x_ref.data(),
+                                weight.data(),
+                                norm_ref.data(),
+                                M,
+                                H,
+                                kGqaDefaultRmsNormEps,
+                                unit_offset);
+                            expect(max_abs_diff(norm_got, norm_ref) <= 1e-5f,
+                                   "residual_add_rmsnorm norm_out matches standalone RMSNorm");
+                        } else {
+                            // Caller-provided buffer was not passed; sentinel remains untouched.
+                            expect(norm_got[0] == -123.0f,
+                                   "residual_add_rmsnorm skips norm_out when null");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify weightless RMSNorm (weight == nullptr) uses unit scale.
+        std::vector<float> x_nw = x0;
+        std::vector<float> norm_nw(total, 0.0f);
+        gqa_residual_add_rmsnorm_cpu(
+            x_nw.data(),
+            y.data(),
+            bias.data(),
+            nullptr,
+            norm_nw.data(),
+            M,
+            H,
+            kGqaDefaultRmsNormEps,
+            false,
+            false);
+        std::vector<float> norm_nw_ref(total, 0.0f);
+        gqa_rmsnorm_cpu(x_nw.data(), nullptr, norm_nw_ref.data(), M, H, kGqaDefaultRmsNormEps, false);
+        expect(max_abs_diff(norm_nw, norm_nw_ref) <= 1e-5f,
+               "residual_add_rmsnorm weightless matches standalone RMSNorm");
+    }
+}
+
+// ============================================================================
+// 9. gqa_attention_seq_cpu with learnable attn_sinks & SWA-128 boundaries
+// ============================================================================
+void test_attention_sinks_and_swa128_cpu() {
+    std::mt19937 rng(77777u);
+    std::normal_distribution<float> dist(0.0f, 0.6f);
+
+    const int Q = 16;
+    const int KV = 2; // GQA 8:1 matching gpt-oss
+    const int D = 64;
+    const float scale = 0.125f; // 1 / sqrt(64)
+
+    // 9a. Single-token analytical sink attenuation: out = V[0] * sigmoid(score - sink).
+    {
+        std::vector<float> q(static_cast<size_t>(Q * D));
+        std::vector<float> k(static_cast<size_t>(KV * D));
+        std::vector<float> v(static_cast<size_t>(KV * D));
+        std::vector<float> sinks(static_cast<size_t>(Q));
+        for (float& x : q) x = dist(rng);
+        for (float& x : k) x = dist(rng);
+        for (float& x : v) x = dist(rng) + 0.5f;
+        for (int h = 0; h < Q; ++h) {
+            sinks[static_cast<size_t>(h)] = -4.0f + 0.6f * static_cast<float>(h);
+        }
+
+        std::vector<float> out(static_cast<size_t>(Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, out.data(),
+            1, 1, Q, KV, D, scale, 0, GqaGateActivation::None, true, sinks.data());
+
+        const int group = Q / KV;
+        for (int qh = 0; qh < Q; ++qh) {
+            const int kvh = qh / group;
+            double dot = 0.0;
+            for (int d = 0; d < D; ++d) {
+                dot += static_cast<double>(q[static_cast<size_t>(qh * D + d)]) *
+                       static_cast<double>(k[static_cast<size_t>(kvh * D + d)]);
+            }
+            const double score = dot * static_cast<double>(scale);
+            const double diff = score - static_cast<double>(sinks[static_cast<size_t>(qh)]);
+            const float expected_weight = static_cast<float>(1.0 / (1.0 + std::exp(-diff)));
+            for (int d = 0; d < D; ++d) {
+                const float expected = v[static_cast<size_t>(kvh * D + d)] * expected_weight;
+                expect_near(out[static_cast<size_t>(qh * D + d)], expected, 1e-5f,
+                            "single-token sink weight matches analytical sigmoid");
+            }
+        }
+    }
+
+    // 9b. Multi-token smooth suppression with increasing sink & negative sink baseline parity.
+    {
+        const int q_len = 4;
+        const int kv_len = 16;
+        std::vector<float> q(static_cast<size_t>(q_len * Q * D));
+        std::vector<float> k(static_cast<size_t>(kv_len * KV * D));
+        std::vector<float> v(static_cast<size_t>(kv_len * KV * D));
+        for (float& x : q) x = dist(rng);
+        for (float& x : k) x = dist(rng);
+        for (float& x : v) x = dist(rng) + 0.3f;
+
+        std::vector<float> o_nosink(static_cast<size_t>(q_len * Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, o_nosink.data(),
+            q_len, kv_len, Q, KV, D, scale, 0, GqaGateActivation::None, true, nullptr);
+
+        // Strongly negative sink must match the no-sink baseline closely.
+        std::vector<float> neg_sinks(static_cast<size_t>(Q), -100.0f);
+        std::vector<float> o_neg(static_cast<size_t>(q_len * Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, o_neg.data(),
+            q_len, kv_len, Q, KV, D, scale, 0, GqaGateActivation::None, true, neg_sinks.data());
+        expect(max_abs_diff(o_neg, o_nosink) <= 1e-6f,
+               "large negative attn_sinks matches no-sink baseline");
+
+        // Large positive sink must suppress all attention outputs smoothly toward zero.
+        std::vector<float> pos_sinks(static_cast<size_t>(Q), 100.0f);
+        std::vector<float> o_pos(static_cast<size_t>(q_len * Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, o_pos.data(),
+            q_len, kv_len, Q, KV, D, scale, 0, GqaGateActivation::None, true, pos_sinks.data());
+        float max_pos_out = 0.0f;
+        for (float x : o_pos) max_pos_out = std::max(max_pos_out, std::fabs(x));
+        expect(max_pos_out < 1e-6f, "large positive attn_sinks suppresses output near zero");
+
+        // Monotonic smooth suppression across intermediate sink logits.
+        const std::array<float, 5> sink_levels = {-10.0f, 0.0f, 2.0f, 5.0f, 15.0f};
+        double prev_norm = std::numeric_limits<double>::infinity();
+        for (float s_val : sink_levels) {
+            std::vector<float> sinks(static_cast<size_t>(Q), s_val);
+            std::vector<float> o_lvl(static_cast<size_t>(q_len * Q * D));
+            gqa_attention_seq_cpu(
+                q.data(), k.data(), v.data(), nullptr, o_lvl.data(),
+                q_len, kv_len, Q, KV, D, scale, 0, GqaGateActivation::None, true, sinks.data());
+            double sq = 0.0;
+            for (float x : o_lvl) sq += static_cast<double>(x) * static_cast<double>(x);
+            const double norm = std::sqrt(sq);
+            expect(norm < prev_norm, "increasing attn_sinks monotonically reduces output norm");
+            prev_norm = norm;
+        }
+
+        // Mixed per-head sinks: even heads suppressed (+100), odd heads match no-sink (-100).
+        std::vector<float> mixed_sinks(static_cast<size_t>(Q));
+        for (int h = 0; h < Q; ++h) {
+            mixed_sinks[static_cast<size_t>(h)] = (h % 2 == 0) ? 100.0f : -100.0f;
+        }
+        std::vector<float> o_mixed(static_cast<size_t>(q_len * Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, o_mixed.data(),
+            q_len, kv_len, Q, KV, D, scale, 0, GqaGateActivation::None, true, mixed_sinks.data());
+        for (int qi = 0; qi < q_len; ++qi) {
+            for (int qh = 0; qh < Q; ++qh) {
+                const size_t base = (static_cast<size_t>(qi) * static_cast<size_t>(Q) +
+                                     static_cast<size_t>(qh)) *
+                                    static_cast<size_t>(D);
+                for (int d = 0; d < D; ++d) {
+                    if (qh % 2 == 0) {
+                        expect(std::fabs(o_mixed[base + static_cast<size_t>(d)]) < 1e-6f,
+                               "mixed sink even head suppressed");
+                    } else {
+                        expect_near(o_mixed[base + static_cast<size_t>(d)],
+                                    o_nosink[base + static_cast<size_t>(d)], 1e-6f,
+                                    "mixed sink odd head matches no-sink");
+                    }
+                }
+            }
+        }
+    }
+
+    // 9c. SWA-128 window boundary at pos = 127, 128, 129 with non-null attn_sinks.
+    {
+        constexpr int kSwa128 = 128;
+        const int q_len = 3;
+        const int kv_len = 130; // q_pos = {127, 128, 129}
+        std::vector<float> q(static_cast<size_t>(q_len * Q * D));
+        std::vector<float> k(static_cast<size_t>(kv_len * KV * D));
+        std::vector<float> v(static_cast<size_t>(kv_len * KV * D));
+        std::vector<float> sinks(static_cast<size_t>(Q));
+        for (float& x : q) x = dist(rng);
+        for (float& x : k) x = dist(rng);
+        for (float& x : v) x = dist(rng);
+        for (int h = 0; h < Q; ++h) {
+            sinks[static_cast<size_t>(h)] = 0.5f + 0.1f * static_cast<float>(h);
+        }
+
+        std::vector<float> o_ref(static_cast<size_t>(q_len * Q * D));
+        gqa_attention_seq_cpu(
+            q.data(), k.data(), v.data(), nullptr, o_ref.data(),
+            q_len, kv_len, Q, KV, D, scale, kSwa128, GqaGateActivation::None, true, sinks.data());
+
+        auto perturb_v_and_diff = [&](int k_pos) {
+            std::vector<float> v_pert = v;
+            const size_t k_off = static_cast<size_t>(k_pos) * static_cast<size_t>(KV * D);
+            for (int i = 0; i < KV * D; ++i) {
+                v_pert[k_off + static_cast<size_t>(i)] += 50.0f;
+            }
+            std::vector<float> o_pert(static_cast<size_t>(q_len * Q * D));
+            gqa_attention_seq_cpu(
+                q.data(), k.data(), v_pert.data(), nullptr, o_pert.data(),
+                q_len, kv_len, Q, KV, D, scale, kSwa128, GqaGateActivation::None, true, sinks.data());
+            std::array<float, 3> diffs{};
+            for (int qi = 0; qi < 3; ++qi) {
+                const std::ptrdiff_t beg = static_cast<std::ptrdiff_t>(qi * Q * D);
+                diffs[static_cast<size_t>(qi)] = max_abs_diff(
+                    std::vector<float>(o_ref.begin() + beg, o_ref.begin() + beg + Q * D),
+                    std::vector<float>(o_pert.begin() + beg, o_pert.begin() + beg + Q * D));
+            }
+            return diffs;
+        };
+
+        // Token 0: inside [0..127] for pos=127, outside [1..128] for pos=128 and [2..129] for pos=129.
+        const auto d0 = perturb_v_and_diff(0);
+        expect(d0[0] > 1e-3f, "SWA-128 pos=127 attends to token 0");
+        expect(d0[1] == 0.0f, "SWA-128 pos=128 evicts token 0");
+        expect(d0[2] == 0.0f, "SWA-128 pos=129 evicts token 0");
+
+        // Token 1: visible to pos=127 and pos=128, evicted at pos=129.
+        const auto d1 = perturb_v_and_diff(1);
+        expect(d1[0] > 1e-3f, "SWA-128 pos=127 attends to token 1");
+        expect(d1[1] > 1e-3f, "SWA-128 pos=128 attends to token 1");
+        expect(d1[2] == 0.0f, "SWA-128 pos=129 evicts token 1");
+
+        // Token 2: visible to all three positions (127, 128, 129).
+        const auto d2 = perturb_v_and_diff(2);
+        expect(d2[0] > 1e-3f, "SWA-128 pos=127 attends to token 2");
+        expect(d2[1] > 1e-3f, "SWA-128 pos=128 attends to token 2");
+        expect(d2[2] > 1e-3f, "SWA-128 pos=129 attends to token 2");
+
+        // Token 129: future for pos=127 and pos=128, visible only to pos=129.
+        const auto d129 = perturb_v_and_diff(129);
+        expect(d129[0] == 0.0f, "SWA-128 pos=127 masks future token 129");
+        expect(d129[1] == 0.0f, "SWA-128 pos=128 masks future token 129");
+        expect(d129[2] > 1e-3f, "SWA-128 pos=129 attends to token 129");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -860,6 +1166,8 @@ int main() {
     test_rmsnorm_and_fusion();
     test_qk_norm_and_rope();
     test_attention_seq_cpu();
+    test_residual_add_rmsnorm_cpu();
+    test_attention_sinks_and_swa128_cpu();
 
     if (g_failures != 0) {
         std::cerr << "[engine_gqa_test] FAILED with " << g_failures << " failure(s).\n";

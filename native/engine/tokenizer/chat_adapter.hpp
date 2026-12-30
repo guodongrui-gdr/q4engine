@@ -118,6 +118,27 @@ bool parse_hy41_tool_calls(std::string_view text,
                            const std::vector<ToolDefinition>& tools,
                            std::vector<ToolCall>& out);
 
+struct GptOssTemplateOptions {
+    std::string model_identity = "You are ChatGPT, a large language model trained by OpenAI.";
+    std::string cutoff_date = "2024-06";
+    // Empty => use current local date YYYY-MM-DD (matches strftime_now('%Y-%m-%d')).
+    // Set explicitly for deterministic prompt rendering and template parity tests.
+    std::string current_date{};
+    bool omit_current_date = false;
+    bool add_generation_prompt = true;
+};
+
+// Resolve GPT-OSS reasoning_effort ("low", "medium", or "high"; default "medium").
+// Maps enable_thinking == false or "off"/"none" to "low".
+[[nodiscard]] std::string_view resolve_gptoss_reasoning_effort(
+    std::string_view reasoning_effort,
+    bool enable_thinking = true) noexcept;
+
+// Render full GPT-OSS Harmony chat prompt text matching <model_dir>/chat_template.jinja.
+[[nodiscard]] std::string render_gptoss_chat_prompt(
+    const ChatCompletionRequest& req,
+    const GptOssTemplateOptions& opts = {});
+
 // Architecture-agnostic tokenizer and chat/CLI prompt formatting adapter.
 class IChatTokenizerAdapter {
 public:

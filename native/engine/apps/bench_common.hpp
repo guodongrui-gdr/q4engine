@@ -47,6 +47,7 @@ enum class BenchMode {
     MixedTemp,
     Muse,
     Hy41,
+    GptOss,
 };
 
 struct ColdCase {
@@ -344,5 +345,11 @@ bool run_hy41_mode(const BenchOptions& opts,
                    std::string& out_report,
                    bool& out_passed,
                    std::string& err);
+
+// gpt-oss MXFP4 MoE suite (bench_suite_gptoss.cpp)
+bool run_gptoss_mode(const BenchOptions& opts,
+                     std::string& out_report,
+                     bool& out_passed,
+                     std::string& err);
 
 } // namespace q4::engine::bench

@@ -14,6 +14,7 @@ enum class ModelArchitecture {
     Qwen4Moe,
     MuseGlimmer,
     Hy41Flash,
+    GptOss,
     GenericDense,
     GenericMoe,
 };
@@ -175,6 +176,7 @@ struct ModelSpec {
     static ModelSpec qwen4_35b_a3b_fp8();
     static ModelSpec muse_glimmer_1_5_30b_nvfp4();
     static ModelSpec hy41_flash_int4();
+    static ModelSpec gpt_oss_120b_mxfp4();
 };
 
 // Parse HuggingFace config.json contents into ModelSpec.
@@ -188,8 +190,8 @@ bool parse_model_spec_from_json(std::string_view config_json,
 // but unreadable or malformed index is an error, never a directory scan.
 std::vector<std::string> load_safetensors_index_shards(const std::filesystem::path& path);
 
-// Load ModelSpec from <model_dir>/config.json and merge array eos_token_id
-// from <model_dir>/generation_config.json when present.
+// Load ModelSpec from <model_dir>/config.json and merge eos_token_id and
+// bos_token_id from <model_dir>/generation_config.json when present.
 bool load_model_spec_from_dir(const std::filesystem::path& model_dir,
                               ModelSpec& out,
                               std::string* error = nullptr);

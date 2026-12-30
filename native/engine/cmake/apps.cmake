@@ -61,6 +61,7 @@ add_executable(q4_bench
   "${Q4_APPS_ENGINE_DIR}/apps/bench_suite_spec.cpp"
   "${Q4_APPS_ENGINE_DIR}/apps/bench_suite_muse.cpp"
   "${Q4_APPS_ENGINE_DIR}/apps/bench_suite_hy41.cpp"
+  "${Q4_APPS_ENGINE_DIR}/apps/bench_suite_gptoss.cpp"
 )
 q4_configure_app_target(q4_bench)
 

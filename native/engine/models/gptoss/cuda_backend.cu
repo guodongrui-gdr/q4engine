@@ -1,0 +1,2799 @@
+#include "engine/models/gptoss/cuda_backend.hpp"
+#include "engine/core/cuda_device.hpp"
+#include "engine/core/generation_delivery.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+#include "cuda.hpp"
+#include <cuda_runtime.h>
+#endif
+
+namespace q4::engine {
+
+namespace {
+
+inline void set_err(std::string* error, std::string msg) {
+    if (error != nullptr) {
+        *error = std::move(msg);
+    }
+}
+
+inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string_view trim_ascii_ws(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+inline void validate_gptoss_kv_cache_dtype(std::string_view raw) {
+    const std::string_view sv = trim_ascii_ws(raw);
+    if (sv.empty() || ascii_iequals(sv, "bf16")) {
+        return;
+    }
+    throw std::invalid_argument("GptOssCudaBackend: unsupported kv_cache_dtype '" +
+                                std::string(raw) + "' (expected 'bf16')");
+}
+
+inline GptOssRuntimeShape resolve_gptoss_shape(const BackendConfig& cfg) {
+    GptOssRuntimeShape shape = GptOssRuntimeShape::gptoss_120b();
+    const std::string_view arch = trim_ascii_ws(cfg.architecture);
+    if (ascii_iequals(arch, "gpt_oss_20b") || ascii_iequals(arch, "gpt-oss-20b")) {
+        shape = GptOssRuntimeShape::gptoss_20b();
+    }
+    if (!cfg.model_dir.empty()) {
+        const std::filesystem::path dir(cfg.model_dir);
+        if (std::filesystem::exists(dir / "config.json")) {
+            ModelSpec spec{};
+            if (load_model_spec_from_dir(dir, spec) && spec.arch == ModelArchitecture::GptOss) {
+                if (spec.num_hidden_layers > 0) shape.num_layers = spec.num_hidden_layers;
+                if (spec.moe.n_routed_experts > 0) shape.num_experts = spec.moe.n_routed_experts;
+                if (spec.moe.num_experts_per_tok > 0) shape.top_k = spec.moe.num_experts_per_tok;
+                if (spec.hidden_size > 0) shape.hidden_size = spec.hidden_size;
+                if (spec.intermediate_size > 0) shape.intermediate_size = spec.intermediate_size;
+                if (spec.vocab_size > 0) shape.vocab_size = spec.vocab_size;
+                if (spec.num_attention_heads > 0) shape.num_q_heads = spec.num_attention_heads;
+                if (spec.num_key_value_heads > 0) shape.num_kv_heads = spec.num_key_value_heads;
+                if (spec.head_dim > 0) shape.head_dim = spec.head_dim;
+                if (spec.sliding_window > 0) shape.sliding_window = spec.sliding_window;
+                if (spec.max_position_embeddings > 0) {
+                    shape.max_position_embeddings = spec.max_position_embeddings;
+                }
+                if (spec.moe.swiglu_limit > 0.0) {
+                    shape.swiglu_limit = static_cast<float>(spec.moe.swiglu_limit);
+                }
+            }
+        }
+    }
+    return shape;
+}
+
+inline BudgetSnapshot gptoss_backend_budget_from_engine_config(const GptOssEngineConfig& ec) {
+    const GptOssEngineMemoryPlan plan = plan_gptoss_engine_memory(ec);
+    BudgetSnapshot snap{};
+    snap.weights = WeightBudget{};
+    snap.weights.dense_bf16_unaligned_bytes = plan.weight_vram_bytes;
+    snap.weights.dense_bf16_aligned_bytes = plan.weights_total_vram_bytes;
+    snap.weights.scratch_arena_bytes = plan.scratch_arena_bytes;
+    snap.max_kv_pages = plan.max_kv_pages;
+    snap.max_resident_states = plan.max_swa_slots;
+    snap.kv_cache_bytes = plan.global_kv_pool_bytes;
+    snap.resident_state_bytes = plan.swa_ring_pool_bytes;
+    snap.cuda_graph_overhead_bytes = plan.cuda_graphs_total_bytes;
+    return snap;
+}
+
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+
+inline constexpr size_t kGptOssBackendMaxPrefillChunk = 8192;
+
+// Controls whether penalty-free stochastic requests can join mixed prefill+decode
+// steps via fused top-K projection (enabled by default; set Q4_GPTOSS_MIXED_TOPK=0 to disable).
+inline bool gptoss_mixed_topk_enabled() noexcept {
+    const char* env = std::getenv("Q4_GPTOSS_MIXED_TOPK");
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    const std::string_view sv = trim_ascii_ws(env);
+    if (sv == "0" || ascii_iequals(sv, "false") || ascii_iequals(sv, "off") ||
+        ascii_iequals(sv, "no")) {
+        return false;
+    }
+    return true;
+}
+
+std::unique_ptr<IEngineBackend> create_gptoss_cuda_backend_impl(const BackendConfig& cfg,
+                                                                std::string* error) {
+    if (!gptoss_cuda_backend_device_available(error)) {
+        return nullptr;
+    }
+    try {
+        return std::make_unique<GptOssCudaBackend>(cfg);
+    } catch (const std::exception& e) {
+        set_err(error, std::string("GptOssCudaBackend initialization failed: ") + e.what());
+        return nullptr;
+    } catch (...) {
+        set_err(error, "GptOssCudaBackend initialization failed with unknown exception");
+        return nullptr;
+    }
+}
+
+inline GptOssSamplingOptions make_gptoss_sampling_options(const GenerationRequest& req) noexcept {
+    const bool penalties = gptoss_has_sampling_penalties(req);
+    GptOssSamplingOptions opts{};
+    opts.greedy = (req.greedy || req.temperature <= 0.0) && !penalties;
+    opts.temperature = static_cast<float>(req.temperature);
+    opts.top_k = req.top_k > 0 ? static_cast<int>(req.top_k) : 0;
+    opts.top_p = static_cast<float>(req.top_p);
+    opts.min_p = 0.0f;
+    opts.repetition_penalty = static_cast<float>(req.repetition_penalty);
+    opts.frequency_penalty = static_cast<float>(req.frequency_penalty);
+    opts.presence_penalty = static_cast<float>(req.presence_penalty);
+    return opts;
+}
+
+inline SessionPoolConfig make_gptoss_pool_config(const BackendConfig& cfg,
+                                                 const GptOssEngineConfig& ec) noexcept {
+    const size_t max_ctx = ec.shape.max_position_embeddings > 0
+                               ? ec.shape.max_position_embeddings
+                               : kGptOssMaxContextTokens;
+    SessionPoolConfig pc{};
+    pc.max_pages = std::max<size_t>(ec.max_kv_pages, 2u);
+    pc.max_state_slots = 0u;
+    pc.page_tokens = kGptOssPageTokens;
+    pc.compress_ratio = 1u;
+    pc.max_context_tokens = max_ctx;
+    pc.kv_page_bytes = gptoss_global_kv_page_bytes(ec.shape);
+    pc.resident_state_bytes = 0u;
+    pc.vllm_align_tokens = kGptOssPageTokens;
+    pc.uses_resident_states = false;
+    pc.max_seq_len = std::min<size_t>(cfg.max_seq_len, max_ctx);
+    pc.config_hash = cfg.config_hash;
+    pc.enable_prefix_cache = true;
+    pc.enable_resident_tail = true;
+    pc.enable_checkpoints = false;
+    return pc;
+}
+
+inline SchedulerConfig make_gptoss_scheduler_config(const BackendConfig& cfg,
+                                                    const GptOssEngineConfig& ec,
+                                                    const std::vector<size_t>& buckets) {
+    const size_t max_ctx = ec.shape.max_position_embeddings > 0
+                               ? ec.shape.max_position_embeddings
+                               : kGptOssMaxContextTokens;
+    SchedulerConfig sc{};
+    sc.max_batch_size = std::max<size_t>(ec.max_batch_size, 1u);
+    const size_t raw_batched =
+        ec.max_batched_tokens > 0 ? ec.max_batched_tokens : kGptOssBackendMaxPrefillChunk;
+    const size_t capped_batched =
+        std::max<size_t>(1u, std::min<size_t>(raw_batched, kGptOssBackendMaxPrefillChunk));
+    const size_t raw_chunk =
+        cfg.max_prefill_chunk > 0 ? cfg.max_prefill_chunk : capped_batched;
+    sc.max_batched_tokens = capped_batched;
+    sc.allow_mixed_steps = cfg.enable_mixed_batch;
+    // Prefill writes current-chunk SWA keys/values to contiguous scratch before committing
+    // the trailing <= 256 tokens to the ring, so full prefill chunks need no ring-size cap.
+    sc.max_prefill_chunk = std::max<size_t>(1u, std::min<size_t>(raw_chunk, capped_batched));
+    sc.max_prefill_chunk_with_decode = cfg.max_prefill_chunk_with_decode;
+    sc.decode_steps_per_prefill_chunk = cfg.decode_steps_per_prefill_chunk;
+    sc.decode_recent_grace_steps = cfg.decode_recent_grace_steps;
+    sc.short_prefill_fast_tokens = cfg.short_prefill_fast_tokens;
+    sc.short_prefill_first = cfg.short_prefill_first;
+    sc.max_context_limit = max_ctx;
+    sc.max_seq_len = std::min<size_t>(cfg.max_seq_len, max_ctx);
+    sc.mtp_depth = 0u;
+    if (!buckets.empty()) {
+        sc.cuda_graph_buckets = buckets;
+    }
+    return sc;
+}
+
+inline int32_t argmax_from_topk_row(const float* vals, const int32_t* ids, int k) noexcept {
+    int32_t best_id = 0;
+    float best_val = -std::numeric_limits<float>::infinity();
+    bool found = false;
+    for (int i = 0; i < k; ++i) {
+        const int32_t id = ids[i];
+        const float v = vals[i];
+        if (id < 0 || !std::isfinite(v)) continue;
+        if (!found || v > best_val || (v == best_val && id < best_id)) {
+            found = true;
+            best_val = v;
+            best_id = id;
+        }
+    }
+    return best_id;
+}
+
+inline void stage_page_table_row(int32_t* h,
+                                 size_t off,
+                                 size_t pitch,
+                                 const PageId* pages,
+                                 size_t n,
+                                 size_t& width,
+                                 size_t& words) {
+    if (n == 0 || n > pitch) {
+        throw std::runtime_error("GptOssCudaBackend: invalid page table row");
+    }
+    if (width != n || !std::equal(pages, pages + n, h + off)) {
+        std::copy_n(pages, n, h + off);
+        words = std::max(words, off + n);
+    }
+    width = n;
+}
+
+template <typename Delivery>
+inline bool is_caller_cancelled(const std::shared_ptr<Delivery>& delivery) {
+    std::lock_guard<std::mutex> lock(delivery->mu);
+    return delivery->cancelled;
+}
+
+#endif // defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+
+// Static auto-registrar so whole-archive linkage of q4_engine_gptoss_backend automatically
+// registers ModelArchitecture::GptOss in ModelBackendRegistry.
+struct GptOssCudaBackendAutoRegistrar {
+    GptOssCudaBackendAutoRegistrar() noexcept {
+        register_gptoss_cuda_backend();
+    }
+};
+const GptOssCudaBackendAutoRegistrar kGptOssCudaBackendAutoRegistrar{};
+
+} // namespace
+
+// ============================================================================
+// Pure-CPU Public APIs (always compiled under Q4_CUDA=ON and Q4_CUDA=OFF)
+// ============================================================================
+
+GptOssEngineConfig to_gptoss_engine_config(const BackendConfig& cfg) {
+    validate_gptoss_kv_cache_dtype(cfg.kv_cache_dtype);
+
+    GptOssEngineConfig ec{};
+    ec.model_dir = cfg.model_dir;
+    ec.shape = resolve_gptoss_shape(cfg);
+    ec.max_batch_size = std::max<size_t>(cfg.max_batch_size, 1u);
+    ec.max_batched_tokens = std::max<size_t>(cfg.max_batched_tokens, 1u);
+    ec.max_kv_pages = cfg.max_kv_pages;
+    ec.max_swa_slots = ec.max_batch_size + 2u;
+    ec.scratch_bytes =
+        (cfg.scratch_arena_bytes == kDefaultScratchArenaBytes) ? 0u : cfg.scratch_arena_bytes;
+    ec.enable_cuda_graphs = cfg.enable_cuda_graphs;
+    ec.gpu_memory_utilization = cfg.gpu_memory_utilization;
+    ec.max_kv_pages_explicit = cfg.max_kv_pages_explicit;
+    ec.config_hash = cfg.config_hash;
+
+    if (!cfg.dry_run && !is_cuda_visible_devices_empty()) {
+        const DeviceProfile prof = get_device_profile();
+        if (prof.valid && prof.total_vram_bytes > 0u) {
+            ec.vram_capacity_bytes = prof.total_vram_bytes;
+        }
+    }
+
+    if (cfg.gpu_memory_utilization != 0.0) {
+        size_t total_b = ec.vram_capacity_bytes;
+        size_t free_b = ec.vram_capacity_bytes;
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+        if (!cfg.dry_run && !is_cuda_visible_devices_empty()) {
+            Q4_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            ec.vram_capacity_bytes = total_b;
+        }
+#endif
+        const GptOssKvAutoSizeResult auto_res = resolve_gptoss_auto_kv_pages(
+            ec, total_b, free_b, cfg.gpu_memory_utilization, cfg.max_kv_pages_explicit);
+        if (!auto_res.ok) {
+            throw std::runtime_error(auto_res.error);
+        }
+        ec.max_kv_pages = auto_res.resolved_max_kv_pages;
+        if (!cfg.dry_run) {
+            const double total_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+            const double free_gib = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+            const double kv_gib =
+                static_cast<double>(auto_res.kv_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
+            const double cap_ktok =
+                static_cast<double>(auto_res.resolved_max_kv_pages * kGptOssPageTokens) / 1.0e3;
+            std::fprintf(stderr,
+                         "GptOssEngine auto KV cache: gpu_mem_util=%.2f kv=bf16 total=%.2fGiB "
+                         "free=%.2fGiB -> max_kv_pages=%zu (~%.1fK tok, %.2fGiB KV%s)\n",
+                         cfg.gpu_memory_utilization,
+                         total_gib,
+                         free_gib,
+                         auto_res.resolved_max_kv_pages,
+                         cap_ktok,
+                         kv_gib,
+                         auto_res.capped_by_explicit ? ", capped_by_explicit" : "");
+        }
+    }
+    return ec;
+}
+
+BudgetSnapshot gptoss_backend_budget_from_engine(const BackendConfig& cfg) {
+    return gptoss_backend_budget_from_engine_config(to_gptoss_engine_config(cfg));
+}
+
+bool gptoss_cuda_backend_device_available(std::string* error) noexcept {
+    DeviceProfile prof{};
+    std::string warning;
+    const bool ok = probe_blackwell_device(error, &prof, &warning);
+    if (ok && !warning.empty()) {
+        std::fprintf(stderr, "GptOssCudaBackend warning: %s\n", warning.c_str());
+    }
+    return ok;
+}
+
+bool gptoss_cuda_backend_registered() noexcept {
+    try {
+        const auto desc = ModelBackendRegistry::instance().find(ModelArchitecture::GptOss);
+        return desc.has_value() && static_cast<bool>(desc->create_cuda) &&
+               static_cast<bool>(desc->estimate_budget);
+    } catch (...) {
+        return false;
+    }
+}
+
+void register_gptoss_cuda_backend() noexcept {
+    try {
+        ModelBackendDescriptor desc{};
+        desc.arch = ModelArchitecture::GptOss;
+        desc.name = "gpt_oss";
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+        desc.create_cuda = [](const BackendConfig& cfg,
+                              const ModelSpec&,
+                              std::string* error) -> std::unique_ptr<IEngineBackend> {
+            return create_gptoss_cuda_backend_impl(cfg, error);
+        };
+#else
+        desc.create_cuda = [](const BackendConfig&,
+                              const ModelSpec&,
+                              std::string* error) -> std::unique_ptr<IEngineBackend> {
+            set_err(error, "gpt-oss CUDA backend is not compiled in this CPU-only build");
+            return nullptr;
+        };
+#endif
+        desc.estimate_budget = [](const BackendConfig& cfg,
+                                  const ModelSpec&) -> BudgetSnapshot {
+            return gptoss_backend_budget_from_engine(cfg);
+        };
+        ModelBackendRegistry::instance().register_backend(std::move(desc));
+    } catch (...) {
+        // Keep noexcept contract.
+    }
+}
+
+bool is_gptoss_cuda_backend(const IEngineBackend& backend) noexcept {
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+    return dynamic_cast<const GptOssCudaBackend*>(&backend) != nullptr;
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+bool set_gptoss_backend_stage_profile_enabled(IEngineBackend& backend, bool enabled) {
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+    if (auto* gb = dynamic_cast<GptOssCudaBackend*>(&backend)) {
+        gb->set_stage_profile_enabled(enabled);
+        return true;
+    }
+#else
+    (void)backend;
+    (void)enabled;
+#endif
+    return false;
+}
+
+std::optional<ColdStartProfile> get_gptoss_backend_cold_start_profile(
+    const IEngineBackend& backend) {
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+    if (const auto* gb = dynamic_cast<const GptOssCudaBackend*>(&backend)) {
+        return gb->cold_start_profile();
+    }
+#else
+    (void)backend;
+#endif
+    return std::nullopt;
+}
+
+uint64_t get_gptoss_backend_extra_graph_bucket_hits(const IEngineBackend& backend,
+                                                    size_t bucket) noexcept {
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+    if (const auto* gb = dynamic_cast<const GptOssCudaBackend*>(&backend)) {
+        return gb->extra_graph_bucket_hits(bucket);
+    }
+#else
+    (void)backend;
+    (void)bucket;
+#endif
+    return 0u;
+}
+
+// ============================================================================
+// Live SM120 GptOssCudaBackend Implementation
+// ============================================================================
+
+#if defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+
+struct GptOssCudaBackend::RequestState : detail::GenerationDelivery {
+    GenerationRequest req{};
+    uint64_t request_id = 0;
+    uint64_t cfg_hash = 0;
+    std::chrono::steady_clock::time_point t0{};
+    bool penalties_active = false;
+    GptOssSamplingOptions base_sampling{};
+    bool use_greedy = true;
+
+    // Worker-only state.
+    SessionId sid = kInvalidSession;
+    int32_t swa_slot = -1;
+    std::vector<PageId> pages;
+    bool first_token_recorded = false;
+    std::chrono::steady_clock::time_point t_first_token{};
+    std::optional<int32_t> pending_tok;
+    size_t next_decode_pos = 0;
+    size_t kv_tier_written_full_pages = 0;
+    size_t kv_tier_last_tail_pos = 0;
+    GptOssRequestRng rng{std::nullopt};
+};
+
+// Persistent worker-thread state encapsulating scheduler, active/pending queues,
+// and async delivery tail. Owned exclusively by worker_loop().
+struct GptOssCudaBackend::WorkerContext {
+    // Never block the worker on a caller callback (which may itself call generate
+    // or reset). Keep the tail evictable and excluded from lookups until delivered.
+    struct PendingDelivery {
+        std::shared_ptr<RequestState> request;
+        bool keep_cache = false;
+        std::chrono::steady_clock::time_point generated_at{};
+    };
+
+    Scheduler sched;
+    ScheduleOutput step_out{};
+    std::unordered_map<uint64_t, std::shared_ptr<RequestState>> active_map;
+    std::deque<std::shared_ptr<RequestState>> pending_admissions;
+    std::vector<PendingDelivery> pending_deliveries;
+    cudaStream_t stream = nullptr;
+
+    WorkerContext(SchedulerConfig sc, cudaStream_t s)
+        : sched(std::move(sc)), stream(s) {}
+};
+
+GptOssCudaBackend::GptOssCudaBackend(BackendConfig cfg)
+    : cfg_(std::move(cfg)),
+      spec_(resolve_model_spec(cfg_.model_dir,
+                               cfg_.architecture.empty()
+                                   ? std::string_view("gpt_oss")
+                                   : std::string_view(cfg_.architecture))),
+      engine_cfg_(to_gptoss_engine_config(cfg_)) {
+    std::string dev_err;
+    if (!gptoss_cuda_backend_device_available(&dev_err)) {
+        throw std::runtime_error(dev_err);
+    }
+
+    cfg_.dry_run = false;
+    cfg_.kv_cache_dtype = "bf16";
+    cfg_.speculation_enabled = false;
+    spec_.session_geometry.page_tokens = kGptOssPageTokens;
+    spec_.session_geometry.uses_resident_states = false;
+    spec_.session_geometry.max_context_tokens = engine_cfg_.shape.max_position_embeddings;
+
+    engine_ = std::make_unique<GptOssEngine>(engine_cfg_);
+    cold_start_ = engine_->cold_start_profile();
+    initialize_runtime();
+
+    std::fprintf(stderr,
+                 "GptOssCudaBackend cold-start (%s, layers=%zu, experts=%zu, kv=bf16, "
+                 "pages=%zu, swa_slots=%zu):\n%s\n",
+                 engine_cfg_.model_dir.c_str(),
+                 engine_cfg_.shape.num_layers,
+                 engine_cfg_.shape.num_experts,
+                 engine_cfg_.max_kv_pages,
+                 engine_cfg_.max_swa_slots,
+                 cold_start_.format_text().c_str());
+    start_worker();
+}
+
+void GptOssCudaBackend::initialize_runtime() {
+    engine_cfg_ = engine_->config();
+    const size_t max_ctx = engine_cfg_.shape.max_position_embeddings > 0
+                               ? engine_cfg_.shape.max_position_embeddings
+                               : kGptOssMaxContextTokens;
+    cfg_.max_kv_pages = engine_->memory_plan().max_kv_pages;
+    cfg_.max_batch_size = engine_cfg_.max_batch_size;
+    cfg_.max_seq_len = std::min<size_t>(cfg_.max_seq_len, max_ctx);
+    cfg_.kv_cache_dtype = "bf16";
+    cfg_.speculation_enabled = false;
+    spec_.session_geometry.kv_page_bytes = gptoss_global_kv_page_bytes(engine_cfg_.shape);
+    spec_.session_geometry.max_context_tokens = max_ctx;
+    budget_ = gptoss_backend_budget_from_engine_config(engine_cfg_);
+    effective_graph_buckets_ = effective_gptoss_cuda_graph_buckets(engine_cfg_);
+    pool_cfg_ = make_gptoss_pool_config(cfg_, engine_cfg_);
+    pool_ = std::make_unique<SessionPool>(pool_cfg_);
+
+    try {
+        allocate_step_buffers();
+        init_swa_slots_locked();
+        allocate_pad_session_locked();
+        if (cfg_.prewarm_small_graphs && cfg_.enable_cuda_graphs) {
+            prewarm_configured_graphs();
+        }
+        if (cfg_.kv_tier.enabled()) {
+            kv_tier::ModelCacheIdentity ident{};
+            ident.arch_name = "gpt_oss";
+            ident.model_id = cfg_.model_id;
+            ident.kv_dtype = "bf16_global_swa128";
+            ident.config_hash = pool_cfg_.config_hash;
+            ident.page_tokens = static_cast<uint32_t>(kGptOssPageTokens);
+            ident.kv_page_bytes =
+                static_cast<uint32_t>(engine_->serialized_kv_page_bytes(kGptOssPageTokens));
+            ident.state_bytes = static_cast<uint32_t>(
+                engine_->serialized_swa_slot_bytes(engine_cfg_.shape.sliding_window));
+            ident.extra_flags = 0u;
+            ident.prefill_tokens_per_sec = 8000.0;
+            auto codec = std::make_shared<GptOssKvCodec>(*engine_, std::move(ident));
+            kv_tier_ = std::make_unique<kv_tier::TieredKvCoordinator>(
+                cfg_.kv_tier, std::move(codec));
+        }
+    } catch (...) {
+        kv_tier_.reset();
+        destroy_pad_session_locked();
+        throw;
+    }
+
+    metrics_.budget = budget_;
+}
+
+void GptOssCudaBackend::start_worker() {
+    // Construct the scheduler on the caller thread so failure rolls back cleanly.
+    auto ctx = std::make_unique<WorkerContext>(
+        make_gptoss_scheduler_config(cfg_, engine_cfg_, effective_graph_buckets_),
+        engine_->primary_stream());
+    std::lock_guard<std::mutex> lock(mu_);
+    delivery_ready_ = false;
+    worker_busy_ = true;
+    stop_ = false;
+    worker_ = std::thread([this, ctx = std::move(ctx)]() { worker_loop(*ctx); });
+}
+
+std::optional<BudgetSnapshot> GptOssCudaBackend::resident_budget(const BackendConfig& next) const {
+    validate_gptoss_kv_cache_dtype(next.kv_cache_dtype);
+    GptOssEngineConfig candidate = engine_cfg_;
+    candidate.max_batch_size = std::max<size_t>(next.max_batch_size, 1u);
+    candidate.max_batched_tokens = std::max<size_t>(next.max_batched_tokens, 1u);
+    candidate.max_kv_pages = next.max_kv_pages;
+    candidate.max_swa_slots = candidate.max_batch_size + 2u;
+    candidate.scratch_bytes =
+        (next.scratch_arena_bytes == kDefaultScratchArenaBytes) ? 0u : next.scratch_arena_bytes;
+    candidate.enable_cuda_graphs = next.enable_cuda_graphs;
+    candidate.gpu_memory_utilization = next.gpu_memory_utilization;
+    candidate.max_kv_pages_explicit = next.max_kv_pages_explicit;
+    candidate.config_hash = next.config_hash;
+    return gptoss_backend_budget_from_engine_config(candidate);
+}
+
+void GptOssCudaBackend::reconfigure(const BackendConfig& next) {
+    if (next.model_dir != cfg_.model_dir || next.dry_run || next.dflash_enabled() ||
+        next.mtp_depth > 0) {
+        throw std::invalid_argument(
+            "gpt-oss update requires the same resident model without speculative draft settings");
+    }
+    validate_gptoss_kv_cache_dtype(next.kv_cache_dtype);
+
+    const BackendConfig previous = cfg_;
+    const GptOssEngineConfig previous_engine = engine_cfg_;
+    GptOssEngineConfig updated = previous_engine;
+    updated.max_batch_size = next.max_batch_size;
+    updated.max_batched_tokens = next.max_batched_tokens;
+    updated.max_kv_pages = next.max_kv_pages;
+    updated.enable_cuda_graphs = next.enable_cuda_graphs;
+    updated.gpu_memory_utilization = next.gpu_memory_utilization;
+    updated.max_kv_pages_explicit = next.max_kv_pages_explicit;
+    updated.config_hash = next.config_hash;
+    updated.scratch_bytes =
+        (next.scratch_arena_bytes == kDefaultScratchArenaBytes) ? 0u : next.scratch_arena_bytes;
+
+    const size_t page_bytes = gptoss_global_kv_page_bytes(updated.shape);
+    if (updated.max_batch_size == 0u || updated.max_batch_size > 64u ||
+        updated.max_kv_pages < 2u ||
+        updated.max_kv_pages > updated.vram_capacity_bytes / page_bytes) {
+        throw std::invalid_argument("gpt-oss batch size or KV capacity is out of range");
+    }
+    updated.max_swa_slots = updated.max_batch_size + 2u;
+
+    const size_t max_ctx = updated.shape.max_position_embeddings > 0
+                               ? updated.shape.max_position_embeddings
+                               : kGptOssMaxContextTokens;
+    const bool rebuild =
+        gptoss_requires_runtime_rebuild(previous_engine, updated) ||
+        std::min<size_t>(next.max_seq_len, max_ctx) !=
+            std::min<size_t>(previous.max_seq_len, max_ctx);
+    if (rebuild) {
+        const GptOssEngineMemoryPlan plan = plan_gptoss_engine_memory(updated);
+        const size_t current_bytes = engine_->memory_plan().total_vram_bytes;
+        size_t free_bytes = 0, total_bytes = 0;
+        Q4_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (!plan.fits_vram || (plan.total_vram_bytes > current_bytes &&
+                                plan.total_vram_bytes - current_bytes > free_bytes)) {
+            throw std::invalid_argument("gpt-oss runtime exceeds available GPU memory");
+        }
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        idle_cv_.wait(lock, [&] {
+            return stop_ || (!worker_busy_ && active_count_ == 0 && incoming_queue_.empty());
+        });
+        if (stop_) throw std::runtime_error("gpt-oss worker is unavailable");
+        stop_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
+
+    // Scheduler-only changes preserve sessions and captured CUDA graphs. Structural
+    // changes rebuild KV pages, SWA slots, scratch buffers, and graphs while keeping
+    // the loaded model weights resident in VRAM.
+    auto apply = [&](const BackendConfig& config, const GptOssEngineConfig& engine_config) {
+        cfg_ = config;
+        cfg_.dry_run = false;
+        cfg_.kv_cache_dtype = "bf16";
+        cfg_.speculation_enabled = false;
+        if (rebuild) {
+            if (kv_tier_) {
+                kv_tier_->flush_pending_writes();
+                kv_tier_->clear();
+                kv_tier_.reset();
+            }
+            Q4_CHECK(cudaStreamSynchronize(engine_->primary_stream()));
+            destroy_pad_session_locked();
+            pool_.reset();
+            last_session_id_ = kInvalidSession;
+            host_buf_ = {};
+            step_buf_ = {};
+            bucket_staged_lanes_ = 0;
+            captured_buckets_.clear();
+            bucket_capture_failed_.clear();
+            captured_topk_buckets_.clear();
+            topk_bucket_capture_failed_.clear();
+            engine_->reconfigure_pools_keeping_weights(engine_config);
+            initialize_runtime();
+        } else {
+            cfg_.max_kv_pages = previous.max_kv_pages;
+            cfg_.max_batch_size = previous.max_batch_size;
+            cfg_.max_seq_len = previous.max_seq_len;
+            if (cfg_.prewarm_small_graphs && !previous.prewarm_small_graphs &&
+                cfg_.enable_cuda_graphs) {
+                prewarm_configured_graphs();
+            }
+        }
+        start_worker();
+    };
+    try {
+        apply(next, updated);
+    } catch (...) {
+        (void)cudaGetLastError();
+        try {
+            apply(previous, previous_engine);
+        } catch (...) {
+            // start_worker clears stop_ only after thread creation succeeds, so stop_ remains true.
+            throw std::runtime_error("gpt-oss runtime update and rollback failed, worker stopped");
+        }
+        throw;
+    }
+}
+
+GptOssCudaBackend::~GptOssCudaBackend() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    if (engine_ != nullptr) {
+        (void)cudaStreamSynchronize(engine_->primary_stream());
+    }
+    kv_tier_.reset();
+    destroy_pad_session_locked();
+}
+
+void GptOssCudaBackend::allocate_step_buffers() {
+    const size_t max_toks = std::max<size_t>(
+        1u, std::min<size_t>(kGptOssBackendMaxPrefillChunk,
+                             engine_cfg_.max_batched_tokens > 0
+                                 ? engine_cfg_.max_batched_tokens
+                                 : kGptOssBackendMaxPrefillChunk));
+    size_t max_batch = std::max<size_t>(1u, engine_cfg_.max_batch_size);
+    for (size_t b : effective_graph_buckets_) {
+        max_batch = std::max(max_batch, b);
+    }
+    const size_t alloc_batch = std::max<size_t>(2u, max_batch);
+    const size_t max_pages = gptoss_max_pages_per_seq(engine_cfg_.shape);
+    const size_t max_host_toks = std::max<size_t>(max_toks, alloc_batch);
+    auto align16 = [](size_t n) noexcept -> size_t { return (n + 15u) & ~size_t{15u}; };
+    // Size token_ids so mixed prefill+decode steps pack all 9 int32 metadata arrays
+    // into a single contiguous pinned-host -> device H2D transfer.
+    const size_t mixed_slab_words =
+        3u * align16(max_host_toks) + 5u * align16(alloc_batch + 1u) + alloc_batch * max_pages;
+
+    step_buf_.token_ids.allocate(mixed_slab_words);
+    step_buf_.positions.allocate(max_host_toks);
+    step_buf_.seq_ids.allocate(max_host_toks);
+    step_buf_.swa_slot_ids.allocate(alloc_batch);
+    step_buf_.cu_seqlens_q.allocate(alloc_batch + 1u);
+    step_buf_.prefill_cu_seqlens_q.allocate(alloc_batch + 1u);
+    step_buf_.emit_token_indices.allocate(alloc_batch);
+    step_buf_.seq_lens.allocate(alloc_batch);
+    step_buf_.block_table.allocate(alloc_batch * max_pages);
+    step_buf_.out_token_ids.allocate(alloc_batch);
+    step_buf_.out_topk_vals.allocate(alloc_batch * kGptOssDecodeTopK);
+    step_buf_.out_topk_ids.allocate(alloc_batch * kGptOssDecodeTopK);
+
+    const GptOssDecodeGraphIO& gio = engine_->decode_graph_io();
+    const size_t ar_words = (5u + gio.max_pages) * gio.max_batch;
+    host_buf_.ar_input.allocate(ar_words);
+    std::fill_n(host_buf_.ar_input.get(), ar_words, 0);
+    ar_width_.assign(gio.max_batch, 0u);
+
+    host_buf_.token_ids.allocate(mixed_slab_words);
+    host_buf_.positions.allocate(max_host_toks);
+    host_buf_.seq_ids.allocate(max_host_toks);
+    host_buf_.swa_slot_ids.allocate(alloc_batch);
+    host_buf_.cu_seqlens_q.allocate(alloc_batch + 1u);
+    host_buf_.prefill_cu_seqlens_q.allocate(alloc_batch + 1u);
+    host_buf_.emit_token_indices.allocate(alloc_batch);
+    host_buf_.seq_lens.allocate(alloc_batch);
+    host_buf_.block_table.allocate(alloc_batch * max_pages);
+    host_buf_.out_token_ids.allocate(alloc_batch);
+    host_buf_.out_topk_vals.allocate(alloc_batch * kGptOssDecodeTopK);
+    host_buf_.out_topk_ids.allocate(alloc_batch * kGptOssDecodeTopK);
+}
+
+void GptOssCudaBackend::ensure_eager_logits_buffer() {
+    const size_t vocab = engine_cfg_.shape.vocab_size > 0 ? engine_cfg_.shape.vocab_size
+                                                          : kGptOssVocabSize;
+    if (step_buf_.eager_logits.size() < vocab) {
+        step_buf_.eager_logits.reset();
+        step_buf_.eager_logits.allocate(vocab);
+    }
+}
+
+void GptOssCudaBackend::ensure_penalty_buffers(size_t prompt_need, size_t output_need) {
+    if (prompt_need > step_buf_.prompt_ids_i32.size()) {
+        step_buf_.prompt_ids_i32.reset();
+        step_buf_.prompt_ids_i32.allocate(std::max<size_t>(prompt_need, 256u));
+    }
+    if (output_need > step_buf_.output_ids_i32.size()) {
+        step_buf_.output_ids_i32.reset();
+        step_buf_.output_ids_i32.allocate(std::max<size_t>(output_need, 256u));
+    }
+}
+
+void GptOssCudaBackend::init_swa_slots_locked() {
+    const size_t total = std::max<size_t>(engine_cfg_.max_swa_slots, 2u);
+    swa_mgr_.reset(total);
+    pad_swa_slot_ = swa_mgr_.pad_slot();
+}
+
+void GptOssCudaBackend::allocate_pad_session_locked() {
+    if (pool_ == nullptr) return;
+    const SessionId sid = pool_->create_session(cfg_.config_hash);
+    if (sid == kInvalidSession) {
+        throw std::runtime_error("GptOssCudaBackend: failed to create permanent pad session");
+    }
+    pool_->set_active(sid, true);
+    pool_->set_pinned(sid, true);
+    try {
+        std::string pool_err;
+        auto wp = pool_->prepare_write(sid, 1u, &pool_err);
+        if (!wp.has_value() || wp->target_pages.empty()) {
+            throw std::runtime_error(
+                "GptOssCudaBackend: failed to allocate pad session page: " + pool_err);
+        }
+        pad_session_id_ = sid;
+        pad_page_id_ = wp->target_pages[0];
+    } catch (...) {
+        pool_->set_pinned(sid, false);
+        pool_->set_active(sid, false);
+        pool_->destroy_session(sid);
+        throw;
+    }
+}
+
+void GptOssCudaBackend::destroy_pad_session_locked() noexcept {
+    if (pool_ != nullptr && pad_session_id_ != kInvalidSession) {
+        pool_->set_pinned(pad_session_id_, false);
+        pool_->set_active(pad_session_id_, false);
+        pool_->destroy_session(pad_session_id_);
+    }
+    pad_session_id_ = kInvalidSession;
+    pad_page_id_ = kInvalidPage;
+}
+
+GptOssSwaAcquireResult GptOssCudaBackend::acquire_swa_slot_locked(SessionId sid,
+                                                                  SessionId preferred_src_sid,
+                                                                  size_t matched_tokens) {
+    return swa_mgr_.acquire(sid, preferred_src_sid, matched_tokens);
+}
+
+void GptOssCudaBackend::release_swa_slot_pin_locked(int32_t slot,
+                                                    size_t committed_pos,
+                                                    bool keep_cached) {
+    swa_mgr_.release_pin(slot, committed_pos, keep_cached);
+}
+
+void GptOssCudaBackend::invalidate_swa_slot_for_session_locked(SessionId sid) {
+    swa_mgr_.invalidate_session(sid);
+}
+
+void GptOssCudaBackend::execute_write_plan_pages(const WritePlan& plan, cudaStream_t stream) {
+    for (const auto& cp : plan.page_copies) {
+        if (cp.src_page != kInvalidPage && cp.dst_page != kInvalidPage &&
+            cp.src_page != cp.dst_page) {
+            const size_t valid = cp.valid_tokens > 0 ? cp.valid_tokens : kGptOssPageTokens;
+            engine_->copy_kv_page_async(cp.dst_page, cp.src_page, valid, stream);
+        }
+    }
+}
+
+bool GptOssCudaBackend::ensure_decode_graph_bucket(size_t bucket,
+                                                   bool topk_mode,
+                                                   cudaStream_t stream) {
+    if (!cfg_.enable_cuda_graphs || bucket == 0) {
+        return false;
+    }
+    auto& cap_set = topk_mode ? captured_topk_buckets_ : captured_buckets_;
+    auto& fail_set = topk_mode ? topk_bucket_capture_failed_ : bucket_capture_failed_;
+    if (cap_set.count(bucket) > 0 && engine_->has_decode_graph(bucket, topk_mode)) {
+        return true;
+    }
+    if (fail_set.count(bucket) > 0) {
+        return false;
+    }
+    if (engine_->has_decode_graph(bucket, topk_mode)) {
+        cap_set.insert(bucket);
+        return true;
+    }
+
+    // Stage safe pure-pad inputs into fixed decode graph I/O before capture so any internal
+    // warmup touches only pad_swa_slot_ and pad_page_id_.
+    const GptOssDecodeGraphIO& gio = engine_->decode_graph_io();
+    if (bucket > gio.max_batch || gio.max_pages == 0 || pad_page_id_ == kInvalidPage ||
+        pad_swa_slot_ < 0) {
+        fail_set.insert(bucket);
+        return false;
+    }
+    bucket_staged_lanes_ = 0;
+    for (size_t b = 0; b < bucket; ++b) {
+        host_buf_.token_ids.get()[b] = 0;
+        host_buf_.positions.get()[b] = 0;
+        host_buf_.seq_ids.get()[b] = static_cast<int32_t>(b);
+        host_buf_.swa_slot_ids.get()[b] = pad_swa_slot_;
+        host_buf_.seq_lens.get()[b] = 1;
+        host_buf_.block_table.get()[b] = pad_page_id_;
+    }
+    Q4_CHECK(cudaMemcpyAsync(gio.token_ids, host_buf_.token_ids.get(),
+                             bucket * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(gio.positions, host_buf_.positions.get(),
+                             bucket * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(gio.seq_ids, host_buf_.seq_ids.get(),
+                             bucket * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(gio.swa_slot_ids, host_buf_.swa_slot_ids.get(),
+                             bucket * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(gio.seq_lens, host_buf_.seq_lens.get(),
+                             bucket * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpy2DAsync(gio.block_table,
+                               gio.max_pages * sizeof(int32_t),
+                               host_buf_.block_table.get(),
+                               sizeof(int32_t),
+                               sizeof(int32_t),
+                               bucket,
+                               cudaMemcpyHostToDevice,
+                               stream));
+    Q4_CHECK(cudaStreamSynchronize(stream));
+
+    const bool ok = engine_->capture_decode_graph(bucket, topk_mode, kGptOssDecodeTopK);
+    if (ok) {
+        cap_set.insert(bucket);
+        return true;
+    }
+    fail_set.insert(bucket);
+    return false;
+}
+
+void GptOssCudaBackend::prewarm_configured_graphs() {
+    if (!cfg_.enable_cuda_graphs || engine_ == nullptr) return;
+    const cudaStream_t stream = engine_->primary_stream();
+    static constexpr std::array<size_t, 4> kSmallBuckets = {1u, 2u, 4u, 8u};
+    for (size_t b : kSmallBuckets) {
+        if (std::find(effective_graph_buckets_.begin(), effective_graph_buckets_.end(), b) !=
+            effective_graph_buckets_.end()) {
+            (void)ensure_decode_graph_bucket(b, /*topk_mode=*/false, stream);
+        }
+    }
+}
+
+void GptOssCudaBackend::record_graph_bucket_locked(size_t bucket) {
+    if (bucket == 0) {
+        ++metrics_.eager_fallback_hits;
+        return;
+    }
+    for (size_t i = 0; i < kDefaultCudaGraphBuckets.size(); ++i) {
+        if (kDefaultCudaGraphBuckets[i] == bucket) {
+            ++metrics_.cuda_graph_bucket_hits[i];
+            return;
+        }
+    }
+    if (bucket == 48u) {
+        ++bucket_48_hits_;
+        return;
+    }
+    if (bucket == 64u) {
+        ++bucket_64_hits_;
+        return;
+    }
+    ++metrics_.eager_fallback_hits;
+}
+
+uint64_t GptOssCudaBackend::extra_graph_bucket_hits(size_t bucket) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (bucket == 48u) return bucket_48_hits_;
+    if (bucket == 64u) return bucket_64_hits_;
+    return 0u;
+}
+
+template <typename Fn>
+decltype(auto) GptOssCudaBackend::with_worker_paused(Fn&& fn) const {
+    using R = decltype(fn());
+    std::unique_lock<std::mutex> lock(mu_);
+    if (engine_ == nullptr) {
+        if constexpr (std::is_void_v<R>) return;
+        else return R{};
+    }
+    ++pause_waiters_;
+    struct PauseGuard {
+        size_t& waiters;
+        std::condition_variable& cv;
+        ~PauseGuard() {
+            if (waiters > 0) --waiters;
+            cv.notify_all();
+        }
+    } guard{pause_waiters_, cv_};
+    cv_.notify_all();
+    idle_cv_.wait(lock, [&]() { return !worker_busy_ || worker_paused_ || stop_; });
+    if (stop_) {
+        if constexpr (std::is_void_v<R>) return;
+        else return R{};
+    }
+    Q4_CHECK(cudaStreamSynchronize(engine_->primary_stream()));
+    return fn();
+}
+
+void GptOssCudaBackend::set_stage_profile_enabled(bool enabled) {
+    with_worker_paused([&]() { engine_->set_stage_profile_enabled(enabled); });
+}
+
+void GptOssCudaBackend::reset_stage_profile() {
+    with_worker_paused([&]() { engine_->reset_stage_profile(); });
+}
+
+std::optional<GenericStageProfileReport> GptOssCudaBackend::generic_stage_profile_report() const {
+    return GenericStageProfileReport::from_basic(
+        stage_profile_report(),
+        StageProfileTextOptions{"GptOss Stage Profile", /*tabular=*/false, 0u},
+        StageProfileJsonOptions{
+            /*stages_as_object=*/true,
+            /*include_per_step_us=*/false,
+            /*skip_zero_calls=*/false});
+}
+
+GptOssStageProfileReport GptOssCudaBackend::stage_profile_report() const {
+    return with_worker_paused([&]() { return engine_->stage_profile_report(); });
+}
+
+BackendMetrics GptOssCudaBackend::metrics() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    BackendMetrics out = metrics_;
+    out.admission_waiting_requests += incoming_queue_.size();
+    if (pool_ != nullptr) {
+        out.session_stats = pool_->stats();
+        out.session_capacity = pool_->capacity_snapshot();
+    }
+    if (kv_tier_ != nullptr) {
+        out.kv_tier_stats = kv_tier_->stats();
+    }
+    out.budget = budget_;
+    return out;
+}
+
+void GptOssCudaBackend::reset_session_cache() {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (engine_ == nullptr || pool_ == nullptr) return;
+    ++reset_waiters_;
+    struct ResetGuard {
+        size_t& waiters;
+        std::condition_variable& cv;
+        ~ResetGuard() {
+            if (waiters > 0) --waiters;
+            cv.notify_all();
+        }
+    } guard{reset_waiters_, cv_};
+    cv_.notify_all();
+    idle_cv_.wait(lock, [&]() { return (!worker_busy_ && active_count_ == 0) || stop_; });
+    if (stop_) return;
+
+    Q4_CHECK(cudaStreamSynchronize(engine_->primary_stream()));
+    if (kv_tier_ != nullptr) {
+        kv_tier_->flush_pending_writes();
+        kv_tier_->clear();
+    }
+    bucket_staged_lanes_ = 0;
+    destroy_pad_session_locked();
+    pool_ = std::make_unique<SessionPool>(pool_cfg_);
+    init_swa_slots_locked();
+    allocate_pad_session_locked();
+    last_session_id_ = kInvalidSession;
+    metrics_ = BackendMetrics{};
+    metrics_.budget = budget_;
+    bucket_48_hits_ = 0;
+    bucket_64_hits_ = 0;
+}
+
+// ============================================================================
+// Worker Loop Helpers
+// ============================================================================
+
+void GptOssCudaBackend::push_emitted_token(const std::shared_ptr<RequestState>& rs,
+                                           int32_t tok_id,
+                                           bool& hit_eos) {
+    const size_t step_idx = rs->emitted;
+    const size_t pos = rs->req.prompt_ids.size() + step_idx;
+    const bool eos = is_generation_stop_token(rs->req, tok_id, spec_.eos_token_ids);
+    if (!rs->first_token_recorded) {
+        rs->first_token_recorded = true;
+        rs->t_first_token = std::chrono::steady_clock::now();
+        rs->summary.simulated_ttft_ms =
+            std::chrono::duration<double, std::milli>(rs->t_first_token - rs->t0).count();
+    }
+
+    GenerationToken gt{};
+    gt.token_id = tok_id;
+    gt.text = deterministic_token_piece(tok_id, step_idx);
+    gt.step_index = step_idx;
+    gt.position = pos;
+    gt.from_mtp_draft = false;
+    gt.is_eos = eos;
+
+    rs->summary.output_ids.push_back(tok_id);
+    rs->summary.text += gt.text;
+    ++rs->emitted;
+    if (eos) {
+        hit_eos = true;
+        rs->summary.finish_reason = "stop";
+    }
+    if (!rs->has_callback) return;
+    {
+        std::lock_guard<std::mutex> lock(rs->mu);
+        if (rs->cancelled) return;
+        rs->token_queue.push_back(std::move(gt));
+    }
+    rs->cv.notify_one();
+}
+
+void GptOssCudaBackend::write_through_request(const std::shared_ptr<RequestState>& rs,
+                                              bool include_tail_state) {
+    const bool any_wt =
+        (cfg_.kv_tier.l2_capacity_gb > 0.0 && cfg_.kv_tier.l2_write_through) ||
+        (cfg_.kv_tier.enable_l3_local_ssd && cfg_.kv_tier.l3_capacity_gb > 0.0 &&
+         !cfg_.kv_tier.l3_ssd_dir.empty()) ||
+        (!cfg_.kv_tier.l4_endpoint.empty() && cfg_.kv_tier.l4_write_through);
+    if (!kv_tier_ || !kv_tier_->enabled() || !any_wt) return;
+    if (rs->sid == kInvalidSession || !rs->req.commit_to_cache ||
+        rs->cfg_hash != pool_cfg_.config_hash || is_caller_cancelled(rs)) {
+        return;
+    }
+
+    const auto view = pool_->inspect_session(rs->sid);
+    if (!view.has_value() || view->committed_pos == 0u) return;
+    const size_t committed_pos = view->committed_pos;
+    const std::vector<int32_t> tokens = pool_->session_tokens(rs->sid);
+    const std::vector<PageId> pages = pool_->session_pages(rs->sid);
+    if (tokens.size() < committed_pos) return;
+    const auto tok_span = std::span<const int32_t>(tokens.data(), committed_pos);
+
+    const size_t full_pages = committed_pos / kGptOssPageTokens;
+    const size_t required_pages = (committed_pos + kGptOssPageTokens - 1u) / kGptOssPageTokens;
+    if (pages.size() < required_pages) return;
+
+    if (full_pages > rs->kv_tier_written_full_pages) {
+        kv_tier_->write_through_session_pages(
+            tok_span,
+            std::span<const int32_t>(pages.data(), pages.size()),
+            rs->kv_tier_written_full_pages,
+            full_pages);
+        rs->kv_tier_written_full_pages = full_pages;
+    }
+
+    if (include_tail_state && rs->swa_slot >= 0 && committed_pos != rs->kv_tier_last_tail_pos) {
+        kv_tier::CacheKey last_full_key{};
+        if (full_pages > 0u) {
+            const auto keys = kv_tier::compute_page_key_chain(
+                kv_tier_->model_fingerprint(), tok_span, kGptOssPageTokens);
+            if (keys.size() >= full_pages) {
+                last_full_key = keys[full_pages - 1u];
+            }
+        }
+        const size_t tail_len = committed_pos % kGptOssPageTokens;
+        const int32_t partial_page_id =
+            (tail_len > 0u && full_pages < pages.size()) ? pages[full_pages] : kInvalidPage;
+        const auto tail_span =
+            tail_len > 0u ? tok_span.subspan(full_pages * kGptOssPageTokens, tail_len)
+                          : std::span<const int32_t>{};
+        if (kv_tier_->write_through_tail_state(
+                rs->swa_slot, partial_page_id, committed_pos, last_full_key, tail_span)) {
+            rs->kv_tier_last_tail_pos = committed_pos;
+        }
+    }
+}
+
+void GptOssCudaBackend::finish_request(const std::shared_ptr<RequestState>& rs,
+                                       bool cancelled,
+                                       bool keep_cache,
+                                       std::exception_ptr err,
+                                       std::chrono::steady_clock::time_point t_end) {
+    if (cancelled) {
+        if (rs->has_callback) {
+            std::lock_guard<std::mutex> lock(rs->mu);
+            const size_t limit = std::min(rs->delivered, rs->summary.output_ids.size());
+            if (rs->summary.output_ids.size() > limit) {
+                rs->summary.output_ids.resize(limit);
+                rs->summary.text.clear();
+                for (size_t i = 0; i < limit; ++i) {
+                    rs->summary.text +=
+                        deterministic_token_piece(rs->summary.output_ids[i], i);
+                }
+            }
+        }
+        rs->summary.finish_reason = "cancelled";
+    } else if (rs->summary.finish_reason.empty()) {
+        rs->summary.finish_reason = "length";
+    }
+    rs->summary.completion_tokens = rs->summary.output_ids.size();
+    rs->summary.wall_ms = std::chrono::duration<double, std::milli>(t_end - rs->t0).count();
+    if (rs->first_token_recorded && rs->summary.completion_tokens > 1u) {
+        const double gen_ms =
+            std::chrono::duration<double, std::milli>(t_end - rs->t_first_token).count();
+        rs->summary.simulated_tpot_ms =
+            gen_ms / static_cast<double>(rs->summary.completion_tokens - 1u);
+    } else {
+        rs->summary.simulated_tpot_ms = 0.0;
+    }
+
+    const bool retain = keep_cache && rs->req.commit_to_cache && !cancelled && !err &&
+                        rs->sid != kInvalidSession;
+    if (rs->sid != kInvalidSession) {
+        if (rs->swa_slot >= 0) {
+            const auto* se = swa_mgr_.entry(rs->swa_slot);
+            if (se == nullptr || se->owner_session != rs->sid) {
+                rs->swa_slot = -1;
+            }
+        }
+        const auto view = pool_->inspect_session(rs->sid);
+        const size_t committed_pos = view.has_value() ? view->committed_pos : 0u;
+        if (retain && committed_pos > 0) {
+            std::string rb_err;
+            (void)pool_->rollback(rs->sid, committed_pos, &rb_err);
+            write_through_request(rs, /*include_tail_state=*/true);
+            pool_->set_active(rs->sid, false);
+            pool_->set_pinned(rs->sid, false);
+            if (rs->swa_slot >= 0) {
+                release_swa_slot_pin_locked(rs->swa_slot, committed_pos, /*keep_cached=*/true);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                last_session_id_ = rs->sid;
+            }
+        } else {
+            if (rs->swa_slot >= 0) {
+                release_swa_slot_pin_locked(rs->swa_slot, 0u, /*keep_cached=*/false);
+            }
+            invalidate_swa_slot_for_session_locked(rs->sid);
+            pool_->set_pinned(rs->sid, false);
+            pool_->set_active(rs->sid, false);
+            pool_->destroy_session(rs->sid);
+        }
+        rs->sid = kInvalidSession;
+        rs->swa_slot = -1;
+    } else if (rs->swa_slot >= 0) {
+        release_swa_slot_pin_locked(rs->swa_slot, 0u, /*keep_cached=*/false);
+        rs->swa_slot = -1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (metrics_.requests_active > 0) --metrics_.requests_active;
+        if (!err) {
+            metrics_.completion_tokens_total += rs->summary.completion_tokens;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(rs->mu);
+        if (err) rs->error = err;
+        rs->finished = true;
+    }
+    rs->cv.notify_all();
+}
+
+void GptOssCudaBackend::finalize_request(WorkerContext& ctx,
+                                         const std::shared_ptr<RequestState>& rs,
+                                         bool keep_cache,
+                                         std::exception_ptr err) {
+    const auto generated_at = std::chrono::steady_clock::now();
+    bool cancelled = is_caller_cancelled(rs);
+    if (rs->has_callback && !cancelled && !err) {
+        std::lock_guard<std::mutex> lock(rs->mu);
+        cancelled = rs->cancelled;
+        if (!cancelled && rs->delivered < rs->emitted) {
+            ctx.pending_deliveries.push_back({rs, keep_cache, generated_at});
+            rs->awaiting_delivery = true;
+            if (rs->sid != kInvalidSession) {
+                (void)pool_->set_awaiting_delivery(rs->sid, true);
+                if (rs->swa_slot >= 0) {
+                    const auto view = pool_->inspect_session(rs->sid);
+                    const size_t committed_pos = view.has_value() ? view->committed_pos : 0u;
+                    release_swa_slot_pin_locked(
+                        rs->swa_slot, committed_pos,
+                        /*keep_cached=*/keep_cache && rs->req.commit_to_cache &&
+                            committed_pos > 0);
+                }
+            }
+            return;
+        }
+    }
+    finish_request(rs, cancelled, keep_cache, err, generated_at);
+}
+
+void GptOssCudaBackend::drain_deliveries(WorkerContext& ctx, bool discard_cache) {
+    for (size_t i = 0; i < ctx.pending_deliveries.size();) {
+        const auto& pending = ctx.pending_deliveries[i];
+        const auto& rs = pending.request;
+        bool cancelled = false;
+        {
+            std::lock_guard<std::mutex> lock(rs->mu);
+            cancelled = rs->cancelled;
+            if (!discard_cache && !cancelled && rs->delivered < rs->emitted) {
+                ++i;
+                continue;
+            }
+        }
+        const bool publish = !discard_cache && !cancelled && pending.keep_cache &&
+                             rs->req.commit_to_cache && rs->sid != kInvalidSession &&
+                             pool_->set_awaiting_delivery(rs->sid, false);
+        finish_request(rs, cancelled, publish, nullptr, pending.generated_at);
+        if (i + 1u != ctx.pending_deliveries.size()) {
+            ctx.pending_deliveries[i] = std::move(ctx.pending_deliveries.back());
+        }
+        ctx.pending_deliveries.pop_back();
+    }
+}
+
+void GptOssCudaBackend::retire_active_request(WorkerContext& ctx,
+                                              const std::shared_ptr<RequestState>& rs,
+                                              bool keep_cache,
+                                              std::exception_ptr err) {
+    const auto id = rs->request_id;
+    finalize_request(ctx, rs, keep_cache, err);
+    ctx.active_map.erase(id);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_count_ = ctx.active_map.size() + ctx.pending_deliveries.size();
+    }
+}
+
+bool GptOssCudaBackend::wait_and_dequeue_incoming(WorkerContext& ctx) {
+    std::unique_lock<std::mutex> lock(mu_);
+    while (true) {
+        const bool discard_cache = stop_ || reset_waiters_ > 0;
+        if (delivery_ready_ || (discard_cache && !ctx.pending_deliveries.empty())) {
+            delivery_ready_ = false;
+            worker_busy_ = true;
+            lock.unlock();
+            drain_deliveries(ctx, discard_cache);
+            lock.lock();
+            continue;
+        }
+        if (pause_waiters_ > 0 && !stop_) {
+            worker_paused_ = true;
+            worker_busy_ = false;
+            active_count_ = ctx.active_map.size() + ctx.pending_admissions.size() +
+                            ctx.pending_deliveries.size();
+            idle_cv_.notify_all();
+            cv_.wait(lock, [&]() { return pause_waiters_ == 0 || stop_; });
+            worker_paused_ = false;
+            continue;
+        }
+        if (stop_) {
+            worker_busy_ = false;
+            active_count_ = 0;
+            idle_cv_.notify_all();
+            return false;
+        }
+        const bool nothing_in_flight =
+            ctx.active_map.empty() && ctx.pending_admissions.empty();
+        if (nothing_in_flight && reset_waiters_ > 0) {
+            worker_busy_ = false;
+            active_count_ = 0;
+            idle_cv_.notify_all();
+            cv_.wait(lock, [&]() { return reset_waiters_ == 0 || stop_; });
+            if (!stop_) {
+                ctx.sched.reset();
+            }
+            continue;
+        }
+        if (nothing_in_flight && incoming_queue_.empty()) {
+            worker_busy_ = false;
+            active_count_ = ctx.pending_deliveries.size();
+            idle_cv_.notify_all();
+            cv_.wait(lock, [&]() {
+                return stop_ || delivery_ready_ || pause_waiters_ > 0 ||
+                       reset_waiters_ > 0 || !incoming_queue_.empty();
+            });
+            continue;
+        }
+        worker_busy_ = true;
+        break;
+    }
+
+    if (reset_waiters_ == 0) {
+        while (!incoming_queue_.empty()) {
+            ctx.pending_admissions.push_back(std::move(incoming_queue_.front()));
+            incoming_queue_.pop_front();
+        }
+        // Coalesce simultaneous burst arrivals on idle wakeup without delaying B=1 callers.
+        if (ctx.active_map.empty() && !ctx.pending_admissions.empty() &&
+            pause_waiters_ == 0 &&
+            ctx.pending_admissions.size() < engine_cfg_.max_batch_size &&
+            inflight_enqueues_.load(std::memory_order_acquire) > 0) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+            while (!stop_ && pause_waiters_ == 0 && reset_waiters_ == 0 &&
+                   ctx.pending_admissions.size() < engine_cfg_.max_batch_size &&
+                   inflight_enqueues_.load(std::memory_order_acquire) > 0) {
+                while (!incoming_queue_.empty()) {
+                    ctx.pending_admissions.push_back(std::move(incoming_queue_.front()));
+                    incoming_queue_.pop_front();
+                }
+                if (ctx.pending_admissions.size() >= engine_cfg_.max_batch_size ||
+                    inflight_enqueues_.load(std::memory_order_acquire) == 0) {
+                    break;
+                }
+                if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                    break;
+                }
+            }
+            while (!incoming_queue_.empty()) {
+                ctx.pending_admissions.push_back(std::move(incoming_queue_.front()));
+                incoming_queue_.pop_front();
+            }
+        }
+    }
+    return true;
+}
+
+bool GptOssCudaBackend::admit_single_request(WorkerContext& ctx,
+                                             const std::shared_ptr<RequestState>& rs) {
+    if (is_caller_cancelled(rs)) {
+        finalize_request(ctx, rs, false, nullptr);
+        return true;
+    }
+
+    const double watermark = cfg_.admission_watermark();
+    if (watermark > 0.0) {
+        const size_t needed = gptoss_request_kv_pages(rs->req);
+        if (!gptoss_can_admit_kv(pool_cfg_.max_pages, 0u, needed, watermark)) {
+            finalize_request(ctx, rs, false, std::make_exception_ptr(std::invalid_argument(
+                "prompt_ids + max_tokens exceeds available gpt-oss KV pages")));
+            return true;
+        }
+        size_t active_pages = 0;
+        for (const auto& [_, active] : ctx.active_map) {
+            active_pages += gptoss_request_kv_pages(active->req);
+        }
+        if (!gptoss_can_admit_kv(pool_cfg_.max_pages, active_pages, needed, watermark)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++metrics_.kv_watermark_deferrals;
+            return false;
+        }
+    }
+
+    rs->summary.queue_wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - rs->t0).count();
+    SessionId preferred_sid = rs->req.session_id;
+    if (preferred_sid == kInvalidSession) {
+        std::lock_guard<std::mutex> lock(mu_);
+        preferred_sid = last_session_id_;
+    }
+
+    const PrefixMatch match =
+        pool_->lookup_prefix(rs->req.prompt_ids, rs->cfg_hash, preferred_sid);
+
+    SessionId sid = pool_->create_session(rs->cfg_hash);
+    if (sid == kInvalidSession) {
+        throw std::runtime_error("GptOssCudaBackend: SessionPool failed to create session");
+    }
+    pool_->set_active(sid, true);
+
+    const GptOssSwaAcquireResult swa_acq =
+        acquire_swa_slot_locked(sid, match.source_session, match.matched_tokens);
+    if (swa_acq.slot < 0) {
+        pool_->set_active(sid, false);
+        pool_->destroy_session(sid);
+        return false;
+    }
+
+    rs->sid = sid;
+    rs->swa_slot = swa_acq.slot;
+
+    if (match.matched_tokens > 0) {
+        std::string attach_err;
+        if (!pool_->attach_prefix(sid, match, rs->req.prompt_ids, &attach_err)) {
+            release_swa_slot_pin_locked(rs->swa_slot, 0u, false);
+            const GptOssSwaAcquireResult cold_acq =
+                acquire_swa_slot_locked(sid, kInvalidSession, 0u);
+            if (cold_acq.slot < 0) {
+                pool_->set_active(sid, false);
+                pool_->destroy_session(sid);
+                rs->sid = kInvalidSession;
+                rs->swa_slot = -1;
+                return false;
+            }
+            rs->swa_slot = cold_acq.slot;
+        }
+    }
+
+    const auto view_after_attach = pool_->inspect_session(sid);
+    const size_t attached_tokens =
+        view_after_attach.has_value() ? view_after_attach->committed_pos : 0u;
+    bool l1_swa_reused =
+        swa_acq.swa_reused && (attached_tokens == match.matched_tokens) &&
+        (attached_tokens > 0);
+    size_t committed_tokens = attached_tokens;
+    bool effective_swa_reused = l1_swa_reused;
+    bool swa_promoted_from_tier = false;
+    PrefixMatchKind effective_match_kind = match.kind;
+    const size_t swa_window = engine_cfg_.shape.sliding_window;
+
+    // Admission promotion from unified L2/L4 tiered KV/State cache.
+    // Leave at least 1 prompt token to forward so the final prompt token emits logits.
+    const size_t probe_len =
+        (rs->req.prompt_ids.size() > 1u) ? (rs->req.prompt_ids.size() - 1u) : 0u;
+    if (kv_tier_ && kv_tier_->enabled() && rs->cfg_hash == pool_cfg_.config_hash &&
+        attached_tokens < probe_len) {
+        const auto probe_span =
+            std::span<const int32_t>(rs->req.prompt_ids).subspan(0u, probe_len);
+        const auto probe = kv_tier_->probe_prefix(
+            probe_span, attached_tokens, /*require_tail_state=*/false);
+        if (probe.hit && probe.total_matched_tokens > attached_tokens) {
+            const size_t l1_precomputed = gptoss_compute_swa_recompute_start(
+                attached_tokens, rs->req.prompt_ids.size(), l1_swa_reused, swa_window);
+            const size_t tier_precomputed = gptoss_compute_swa_recompute_start(
+                probe.total_matched_tokens, rs->req.prompt_ids.size(),
+                probe.has_tail_state, swa_window);
+            if (tier_precomputed > l1_precomputed) {
+                std::string wp_err;
+                auto wp = pool_->prepare_write(sid, probe.total_matched_tokens, &wp_err);
+                if (wp.has_value()) {
+                    execute_write_plan_pages(*wp, ctx.stream);
+                    if (!wp->page_copies.empty()) {
+                        Q4_CHECK(cudaStreamSynchronize(ctx.stream));
+                    }
+                    const auto prom = kv_tier_->promote_prefix(
+                        probe,
+                        probe_span,
+                        std::span<const int32_t>(wp->target_pages.data(),
+                                                 wp->target_pages.size()),
+                        rs->swa_slot);
+                    if (prom.ok && prom.new_committed_tokens > attached_tokens &&
+                        prom.new_committed_tokens <= probe_len) {
+                        const auto delta_span = probe_span.subspan(
+                            attached_tokens, prom.new_committed_tokens - attached_tokens);
+                        std::string commit_err;
+                        if (pool_->commit_tokens(sid, delta_span, std::nullopt, &commit_err)) {
+                            committed_tokens = prom.new_committed_tokens;
+                            l1_swa_reused = false;
+                            if (prom.promoted_tail_state) {
+                                swa_mgr_.update_committed_pos(rs->swa_slot, committed_tokens);
+                                effective_swa_reused = true;
+                                swa_promoted_from_tier = true;
+                            } else {
+                                effective_swa_reused = false;
+                            }
+                            if (effective_match_kind == PrefixMatchKind::Miss) {
+                                effective_match_kind =
+                                    prom.promoted_tail_state
+                                        ? PrefixMatchKind::ExactResidentTail
+                                        : PrefixMatchKind::AlignedPrefixHit;
+                            }
+                        } else {
+                            std::string rb_err;
+                            (void)pool_->rollback(sid, attached_tokens, &rb_err);
+                            if (probe.has_tail_state) {
+                                l1_swa_reused = false;
+                                effective_swa_reused = false;
+                                swa_mgr_.update_committed_pos(rs->swa_slot, 0u);
+                            }
+                        }
+                    } else {
+                        std::string rb_err;
+                        (void)pool_->rollback(sid, attached_tokens, &rb_err);
+                        if (probe.has_tail_state) {
+                            l1_swa_reused = false;
+                            effective_swa_reused = false;
+                            swa_mgr_.update_committed_pos(rs->swa_slot, 0u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (l1_swa_reused && swa_acq.copy_from_slot >= 0) {
+        engine_->copy_swa_slot_async(rs->swa_slot, swa_acq.copy_from_slot, ctx.stream);
+    }
+
+    const size_t precomputed = gptoss_compute_swa_recompute_start(
+        committed_tokens, rs->req.prompt_ids.size(), effective_swa_reused, swa_window);
+    if (precomputed < committed_tokens) {
+        std::string rb_err;
+        if (!pool_->rollback(sid, precomputed, &rb_err)) {
+            throw std::runtime_error("GptOssCudaBackend: SessionPool rollback failed: " +
+                                     rb_err);
+        }
+        swa_mgr_.update_committed_pos(rs->swa_slot, precomputed);
+    }
+
+    rs->kv_tier_written_full_pages = precomputed / kGptOssPageTokens;
+    rs->kv_tier_last_tail_pos = swa_promoted_from_tier ? precomputed : 0u;
+    rs->pages = pool_->session_pages(sid);
+    rs->summary.request_id = rs->request_id;
+    rs->summary.session_id = sid;
+    rs->summary.prompt_tokens = rs->req.prompt_ids.size();
+    rs->summary.prefix_match_kind = effective_match_kind;
+    rs->summary.prefix_matched_tokens = precomputed;
+    rs->summary.prefill_recompute_tokens = rs->req.prompt_ids.size() - precomputed;
+    rs->summary.aligned_vllm_recompute_tokens = match.aligned_vllm_recompute_tokens;
+    rs->summary.resident_tail_saved_tokens =
+        effective_swa_reused
+            ? (swa_promoted_from_tier ? (precomputed % kGptOssPageTokens)
+                                      : match.resident_tail_saved_tokens)
+            : 0u;
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        metrics_.prompt_tokens_total += rs->summary.prompt_tokens;
+        metrics_.prefix_hit_tokens_total += precomputed;
+        metrics_.total_tokens_saved_by_tail += rs->summary.resident_tail_saved_tokens;
+        switch (effective_match_kind) {
+            case PrefixMatchKind::ExactResidentTail:
+                ++metrics_.resident_tail_hits_total;
+                break;
+            case PrefixMatchKind::AlignedPrefixHit:
+            case PrefixMatchKind::CheckpointStateHit:
+                ++metrics_.aligned_prefix_hits_total;
+                break;
+            case PrefixMatchKind::Miss:
+                ++metrics_.prefix_misses_total;
+                break;
+        }
+    }
+
+    const size_t sched_max_new = std::max<size_t>(rs->req.max_tokens, 1u);
+    trace_admission(rs->req, rs->summary);
+    const ScheduleStatus st = ctx.sched.enqueue(
+        rs->request_id, sid, rs->req.prompt_ids, sched_max_new, precomputed,
+        size_t{0}, RequestPriority::Normal, 0, rs->req.progress);
+    if (st != ScheduleStatus::Ok) {
+        throw std::runtime_error("GptOssCudaBackend: Scheduler::enqueue rejected request");
+    }
+
+    ctx.active_map.emplace(rs->request_id, rs);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_count_ = ctx.active_map.size();
+    }
+    return true;
+}
+
+void GptOssCudaBackend::admit_pending_requests(WorkerContext& ctx) {
+    // Reap disconnected callers immediately without waiting for a free SWA slot.
+    std::erase_if(ctx.pending_admissions, [&](const auto& rs) {
+        if (!is_caller_cancelled(rs)) return false;
+        finalize_request(ctx, rs, false, nullptr);
+        return true;
+    });
+    while (!ctx.pending_admissions.empty() &&
+           ctx.active_map.size() < engine_cfg_.max_batch_size) {
+        auto rs = ctx.pending_admissions.front();
+        try {
+            if (!admit_single_request(ctx, rs)) {
+                break;
+            }
+            ctx.pending_admissions.pop_front();
+        } catch (...) {
+            finalize_request(ctx, rs, false, std::current_exception());
+            ctx.pending_admissions.pop_front();
+        }
+    }
+}
+
+void GptOssCudaBackend::reap_cancelled_requests(WorkerContext& ctx) {
+    for (auto it = ctx.active_map.begin(); it != ctx.active_map.end();) {
+        if (is_caller_cancelled(it->second)) {
+            auto rs = it->second;
+            ctx.sched.cancel(rs->request_id);
+            it = ctx.active_map.erase(it);
+            finalize_request(ctx, rs, false, nullptr);
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                active_count_ = ctx.active_map.size() + ctx.pending_deliveries.size();
+            }
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool GptOssCudaBackend::can_run_mixed_step(const WorkerContext& ctx,
+                                           const std::vector<ScheduledItem>& dec_items,
+                                           const std::vector<ScheduledItem>& pf_items) const {
+    if (!cfg_.enable_mixed_batch || pf_items.empty() || dec_items.empty()) {
+        return false;
+    }
+    const bool allow_topk = gptoss_mixed_topk_enabled();
+    auto supports_mixed_emit = [&](const RequestState& rs) noexcept -> bool {
+        if (rs.penalties_active) {
+            return false;
+        }
+        if (rs.use_greedy) {
+            return true;
+        }
+        return allow_topk && rs.base_sampling.top_k <= kGptOssDecodeTopK;
+    };
+    for (const auto& item : dec_items) {
+        const auto& rs = ctx.active_map.at(item.request_id);
+        if (!rs->pending_tok.has_value() || !supports_mixed_emit(*rs)) {
+            return false;
+        }
+    }
+    for (const auto& item : pf_items) {
+        const auto& rs = ctx.active_map.at(item.request_id);
+        if (item.is_last_prefill_chunk && rs->req.max_tokens > 0 &&
+            !supports_mixed_emit(*rs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void GptOssCudaBackend::run_mixed_step(WorkerContext& ctx,
+                                       const std::vector<ScheduledItem>& dec_items,
+                                       const std::vector<ScheduledItem>& pf_items) {
+    const cudaStream_t stream = ctx.stream;
+    const size_t B_d = dec_items.size();
+    const size_t B_p = pf_items.size();
+    const size_t B = B_d + B_p;
+    size_t max_pages_used = 1u;
+    int32_t decode_max_kv_len = 1;
+    int32_t prefill_max_kv_len = 1;
+
+    std::vector<std::shared_ptr<RequestState>> dec_states;
+    dec_states.reserve(B_d);
+    for (const auto& item : dec_items) {
+        const auto& rs = ctx.active_map.at(item.request_id);
+        std::string wp_err;
+        auto wp = pool_->prepare_write(rs->sid, rs->next_decode_pos + 1u, &wp_err);
+        if (!wp.has_value()) {
+            throw std::runtime_error("GptOssCudaBackend mixed decode prepare_write failed: " +
+                                     wp_err);
+        }
+        execute_write_plan_pages(*wp, stream);
+        rs->pages = wp->target_pages;
+        max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
+        decode_max_kv_len = std::max<int32_t>(
+            decode_max_kv_len, static_cast<int32_t>(rs->next_decode_pos + 1u));
+        dec_states.push_back(rs);
+    }
+
+    std::vector<std::shared_ptr<RequestState>> pf_states;
+    pf_states.reserve(B_p);
+    size_t pf_total_tokens = 0;
+    size_t max_prefill_q_len = 0;
+    for (const auto& item : pf_items) {
+        const auto& rs = ctx.active_map.at(item.request_id);
+        const size_t end_pos = item.start_pos + item.num_tokens;
+        std::string wp_err;
+        auto wp = pool_->prepare_write(rs->sid, end_pos, &wp_err);
+        if (!wp.has_value()) {
+            throw std::runtime_error("GptOssCudaBackend mixed prefill prepare_write failed: " +
+                                     wp_err);
+        }
+        execute_write_plan_pages(*wp, stream);
+        rs->pages = wp->target_pages;
+        max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
+        prefill_max_kv_len =
+            std::max<int32_t>(prefill_max_kv_len, static_cast<int32_t>(end_pos));
+        pf_states.push_back(rs);
+        pf_total_tokens += item.num_tokens;
+        max_prefill_q_len = std::max(max_prefill_q_len, item.num_tokens);
+    }
+
+    const size_t total_tokens = B_d + pf_total_tokens;
+    std::vector<int32_t> emit_to_dec;
+    std::vector<int32_t> emit_to_pf;
+    emit_to_dec.reserve(B);
+    emit_to_pf.reserve(B);
+    bool need_topk = false;
+
+    auto align16 = [](size_t n) noexcept -> size_t { return (n + 15u) & ~size_t{15u}; };
+    const size_t off_tokens = 0u;
+    const size_t off_pos = off_tokens + align16(total_tokens);
+    const size_t off_seq = off_pos + align16(total_tokens);
+    const size_t off_swa = off_seq + align16(total_tokens);
+    const size_t off_cu = off_swa + align16(B);
+    const size_t off_pf_cu = off_cu + align16(B + 1u);
+    const size_t off_lens = off_pf_cu + align16(B_p + 1u);
+    const size_t off_emit = off_lens + align16(B);
+    const size_t off_bt = off_emit + align16(B);
+    const size_t slab_words = off_bt + B * max_pages_used;
+    const bool use_coalesced_h2d =
+        (slab_words <= host_buf_.token_ids.size() && slab_words <= step_buf_.token_ids.size());
+
+    int32_t* h_tokens =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_tokens) : host_buf_.token_ids.get();
+    int32_t* h_pos =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_pos) : host_buf_.positions.get();
+    int32_t* h_seq =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_seq) : host_buf_.seq_ids.get();
+    int32_t* h_swa =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_swa) : host_buf_.swa_slot_ids.get();
+    int32_t* h_cu =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_cu) : host_buf_.cu_seqlens_q.get();
+    int32_t* h_pf_cu = use_coalesced_h2d
+                           ? (host_buf_.token_ids.get() + off_pf_cu)
+                           : host_buf_.prefill_cu_seqlens_q.get();
+    int32_t* h_lens =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_lens) : host_buf_.seq_lens.get();
+    int32_t* h_emit = use_coalesced_h2d
+                          ? (host_buf_.token_ids.get() + off_emit)
+                          : host_buf_.emit_token_indices.get();
+    int32_t* h_bt =
+        use_coalesced_h2d ? (host_buf_.token_ids.get() + off_bt) : host_buf_.block_table.get();
+
+    h_cu[0] = 0;
+    for (size_t d = 0; d < B_d; ++d) {
+        const auto& rs = dec_states[d];
+        h_tokens[d] = *rs->pending_tok;
+        h_pos[d] = static_cast<int32_t>(rs->next_decode_pos);
+        h_seq[d] = static_cast<int32_t>(d);
+        h_swa[d] = rs->swa_slot;
+        h_lens[d] = static_cast<int32_t>(rs->next_decode_pos + 1u);
+        h_cu[d + 1u] = static_cast<int32_t>(d + 1u);
+        int32_t* bt_row = h_bt + d * max_pages_used;
+        const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
+        if (copy_p > 0) std::copy_n(rs->pages.data(), copy_p, bt_row);
+        for (size_t p = copy_p; p < max_pages_used; ++p) bt_row[p] = pad_page_id_;
+        h_emit[emit_to_dec.size()] = static_cast<int32_t>(d);
+        emit_to_dec.push_back(static_cast<int32_t>(d));
+        emit_to_pf.push_back(-1);
+        if (!rs->use_greedy) {
+            need_topk = true;
+        }
+    }
+
+    h_pf_cu[0] = 0;
+    size_t tok_off = B_d;
+    size_t pf_tok_off = 0;
+    for (size_t p = 0; p < B_p; ++p) {
+        const auto& item = pf_items[p];
+        const auto& rs = pf_states[p];
+        const size_t s_idx = B_d + p;
+        for (size_t j = 0; j < item.num_tokens; ++j) {
+            const size_t pos = item.start_pos + j;
+            h_tokens[tok_off + j] = rs->req.prompt_ids[pos];
+            h_pos[tok_off + j] = static_cast<int32_t>(pos);
+            h_seq[tok_off + j] = static_cast<int32_t>(s_idx);
+        }
+        h_swa[s_idx] = rs->swa_slot;
+        h_lens[s_idx] = static_cast<int32_t>(item.start_pos + item.num_tokens);
+        int32_t* bt_row = h_bt + s_idx * max_pages_used;
+        const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
+        if (copy_p > 0) std::copy_n(rs->pages.data(), copy_p, bt_row);
+        for (size_t k = copy_p; k < max_pages_used; ++k) bt_row[k] = pad_page_id_;
+        tok_off += item.num_tokens;
+        pf_tok_off += item.num_tokens;
+        h_cu[s_idx + 1u] = static_cast<int32_t>(tok_off);
+        h_pf_cu[p + 1u] = static_cast<int32_t>(pf_tok_off);
+        if (item.is_last_prefill_chunk && rs->req.max_tokens > 0) {
+            h_emit[emit_to_dec.size()] = static_cast<int32_t>(tok_off - 1u);
+            emit_to_dec.push_back(-1);
+            emit_to_pf.push_back(static_cast<int32_t>(p));
+            if (!rs->use_greedy) {
+                need_topk = true;
+            }
+        }
+    }
+
+    const size_t num_emit = emit_to_dec.size();
+    GptOssForwardInputs in{};
+    if (use_coalesced_h2d) {
+        int32_t* d_slab = step_buf_.token_ids.get();
+        Q4_CHECK(cudaMemcpyAsync(d_slab, host_buf_.token_ids.get(),
+                                 slab_words * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        in.token_ids = d_slab + off_tokens;
+        in.positions = d_slab + off_pos;
+        in.seq_ids = d_slab + off_seq;
+        in.swa_slot_ids = d_slab + off_swa;
+        in.cu_seqlens_q = d_slab + off_cu;
+        in.prefill_cu_seqlens_q = d_slab + off_pf_cu;
+        in.seq_lens = d_slab + off_lens;
+        in.emit_token_indices = d_slab + off_emit;
+        in.block_table = d_slab + off_bt;
+    } else {
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
+                                 total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
+                                 B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
+                                 (B + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.prefill_cu_seqlens_q.get(),
+                                 host_buf_.prefill_cu_seqlens_q.get(),
+                                 (B_p + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
+                                 B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
+                                 B * max_pages_used * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                 stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.emit_token_indices.get(),
+                                 host_buf_.emit_token_indices.get(),
+                                 num_emit * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        in.token_ids = step_buf_.token_ids.get();
+        in.positions = step_buf_.positions.get();
+        in.seq_ids = step_buf_.seq_ids.get();
+        in.swa_slot_ids = step_buf_.swa_slot_ids.get();
+        in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
+        in.prefill_cu_seqlens_q = step_buf_.prefill_cu_seqlens_q.get();
+        in.seq_lens = step_buf_.seq_lens.get();
+        in.emit_token_indices = step_buf_.emit_token_indices.get();
+        in.block_table = step_buf_.block_table.get();
+    }
+
+    in.num_seqs = static_cast<int>(B);
+    in.total_tokens = static_cast<int>(total_tokens);
+    in.max_pages = static_cast<int>(max_pages_used);
+    in.max_kv_len = decode_max_kv_len;
+    in.num_emit_seqs = static_cast<int>(num_emit);
+    in.num_decode_seqs = static_cast<int>(B_d);
+    in.num_prefill_seqs = static_cast<int>(B_p);
+    in.max_prefill_q_len = static_cast<int>(max_prefill_q_len);
+
+    struct MixedPrefillKvHintGuard {
+        explicit MixedPrefillKvHintGuard(int32_t pf_max_kv) noexcept {
+            detail::set_gptoss_mixed_prefill_max_kv_len_hint(pf_max_kv);
+        }
+        ~MixedPrefillKvHintGuard() noexcept {
+            detail::set_gptoss_mixed_prefill_max_kv_len_hint(0);
+        }
+    } pf_kv_hint_guard(prefill_max_kv_len);
+
+    if (need_topk) {
+        engine_->forward_mixed_topk(in, step_buf_.out_topk_vals.get(),
+                                    step_buf_.out_topk_ids.get(), kGptOssDecodeTopK, stream);
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_vals.get(), step_buf_.out_topk_vals.get(),
+                                 num_emit * kGptOssDecodeTopK * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_ids.get(), step_buf_.out_topk_ids.get(),
+                                 num_emit * kGptOssDecodeTopK * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, stream));
+    } else {
+        engine_->forward_mixed(in, nullptr, step_buf_.out_token_ids.get(), stream);
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), step_buf_.out_token_ids.get(),
+                                 num_emit * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
+    Q4_CHECK(cudaStreamSynchronize(stream));
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++metrics_.mixed_batch_steps_total;
+        metrics_.mixed_batch_decode_tokens_total += B_d;
+        metrics_.mixed_batch_prefill_tokens_total += pf_total_tokens;
+        metrics_.prefill_tokens_total += pf_total_tokens;
+        record_graph_bucket_locked(0u);
+    }
+
+    auto resolve_emitted_token = [&](size_t emit_idx, RequestState& rs) -> int32_t {
+        if (!need_topk) {
+            return host_buf_.out_token_ids.get()[emit_idx];
+        }
+        const float* v_row = host_buf_.out_topk_vals.get() + emit_idx * kGptOssDecodeTopK;
+        const int32_t* id_row = host_buf_.out_topk_ids.get() + emit_idx * kGptOssDecodeTopK;
+        if (rs.use_greedy) {
+            return argmax_from_topk_row(v_row, id_row, kGptOssDecodeTopK);
+        }
+        return gptoss_sample_from_topk_cpu(
+            std::span<const float>(v_row, kGptOssDecodeTopK),
+            std::span<const int32_t>(id_row, kGptOssDecodeTopK),
+            rs.base_sampling.temperature,
+            rs.base_sampling.top_k,
+            rs.base_sampling.top_p,
+            rs.rng.next_uniform());
+    };
+
+    for (size_t d = 0; d < B_d; ++d) {
+        const auto& rs = dec_states[d];
+        const int32_t forwarded_tok = *rs->pending_tok;
+        std::string c_err;
+        if (!pool_->commit_tokens(rs->sid, std::span<const int32_t>(&forwarded_tok, 1u),
+                                  std::nullopt, &c_err)) {
+            throw std::runtime_error("GptOssCudaBackend mixed decode commit_tokens failed: " +
+                                     c_err);
+        }
+        rs->next_decode_pos += 1u;
+        swa_mgr_.update_committed_pos(rs->swa_slot, rs->next_decode_pos);
+
+        const int32_t next_tok = resolve_emitted_token(d, *rs);
+        bool hit_eos = false;
+        push_emitted_token(rs, next_tok, hit_eos);
+        rs->pending_tok = next_tok;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++metrics_.decode_tokens_total;
+        }
+        const bool done = hit_eos || rs->emitted >= rs->req.max_tokens || is_caller_cancelled(rs);
+        ctx.sched.on_step_complete(rs->request_id, 1u, 1u, done);
+        if (done) {
+            retire_active_request(ctx, rs, !is_caller_cancelled(rs), nullptr);
+        }
+    }
+
+    std::vector<int32_t> pf_emitted_tok(B_p, -1);
+    std::vector<uint8_t> pf_has_emitted(B_p, 0u);
+    for (size_t e = B_d; e < num_emit; ++e) {
+        const int32_t p_idx = emit_to_pf[e];
+        if (p_idx >= 0) {
+            pf_emitted_tok[static_cast<size_t>(p_idx)] =
+                resolve_emitted_token(e, *pf_states[static_cast<size_t>(p_idx)]);
+            pf_has_emitted[static_cast<size_t>(p_idx)] = 1u;
+        }
+    }
+    for (size_t p = 0; p < B_p; ++p) {
+        const auto& item = pf_items[p];
+        const auto& rs = pf_states[p];
+        const auto chunk_span =
+            std::span<const int32_t>(rs->req.prompt_ids).subspan(item.start_pos, item.num_tokens);
+        std::string c_err;
+        if (!pool_->commit_tokens(rs->sid, chunk_span, std::nullopt, &c_err)) {
+            throw std::runtime_error("GptOssCudaBackend mixed prefill commit_tokens failed: " +
+                                     c_err);
+        }
+        swa_mgr_.update_committed_pos(rs->swa_slot, item.start_pos + item.num_tokens);
+        bool done = false;
+        bool hit_eos = false;
+        if (item.is_last_prefill_chunk) {
+            rs->next_decode_pos = rs->req.prompt_ids.size();
+            if (rs->req.max_tokens == 0) {
+                done = true;
+            } else if (pf_has_emitted[p]) {
+                const int32_t tok = pf_emitted_tok[p];
+                push_emitted_token(rs, tok, hit_eos);
+                rs->pending_tok = tok;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    ++metrics_.decode_tokens_total;
+                }
+                if (hit_eos || rs->emitted >= rs->req.max_tokens || is_caller_cancelled(rs)) {
+                    done = true;
+                }
+            }
+        }
+        ctx.sched.on_step_complete(rs->request_id, item.num_tokens, 0u, done);
+        if (done) {
+            retire_active_request(ctx, rs, !is_caller_cancelled(rs), nullptr);
+        } else if (item.is_last_prefill_chunk) {
+            write_through_request(rs, /*include_tail_state=*/true);
+        }
+    }
+}
+
+void GptOssCudaBackend::run_prefill_group(WorkerContext& ctx,
+                                          const std::vector<ScheduledItem>& items,
+                                          bool eager_single) {
+    if (items.empty()) return;
+    const cudaStream_t stream = ctx.stream;
+    const size_t num_seqs = items.size();
+
+    size_t total_tokens = 0;
+    size_t max_prefill_q_len = 0;
+    size_t max_pages_used = 1u;
+    int32_t max_kv_len = 1;
+
+    std::vector<std::shared_ptr<RequestState>> seq_states;
+    seq_states.reserve(num_seqs);
+    std::vector<size_t> active_item_idx;
+    active_item_idx.reserve(num_seqs);
+    std::vector<size_t> emit_to_seq;
+    emit_to_seq.reserve(num_seqs);
+
+    host_buf_.cu_seqlens_q.get()[0] = 0;
+    for (size_t i = 0; i < num_seqs; ++i) {
+        const auto& item = items[i];
+        auto it = ctx.active_map.find(item.request_id);
+        if (it == ctx.active_map.end()) continue;
+        const auto& rs = it->second;
+        const size_t end_pos = item.start_pos + item.num_tokens;
+        std::string wp_err;
+        auto wp = pool_->prepare_write(rs->sid, end_pos, &wp_err);
+        if (!wp.has_value()) {
+            throw std::runtime_error("GptOssCudaBackend prefill prepare_write failed: " +
+                                     wp_err);
+        }
+        execute_write_plan_pages(*wp, stream);
+        rs->pages = wp->target_pages;
+        max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
+        max_kv_len = std::max<int32_t>(max_kv_len, static_cast<int32_t>(end_pos));
+        seq_states.push_back(rs);
+        active_item_idx.push_back(i);
+        total_tokens += item.num_tokens;
+        max_prefill_q_len = std::max(max_prefill_q_len, item.num_tokens);
+    }
+    if (seq_states.empty()) return;
+
+    const size_t actual_seqs = seq_states.size();
+    size_t tok_off = 0;
+    bool need_topk = false;
+    for (size_t i = 0; i < actual_seqs; ++i) {
+        const auto& item = items[active_item_idx[i]];
+        const auto& rs = seq_states[i];
+        for (size_t j = 0; j < item.num_tokens; ++j) {
+            const size_t pos = item.start_pos + j;
+            host_buf_.token_ids.get()[tok_off + j] = rs->req.prompt_ids[pos];
+            host_buf_.positions.get()[tok_off + j] = static_cast<int32_t>(pos);
+            host_buf_.seq_ids.get()[tok_off + j] = static_cast<int32_t>(i);
+        }
+        host_buf_.swa_slot_ids.get()[i] = rs->swa_slot;
+        host_buf_.seq_lens.get()[i] = static_cast<int32_t>(item.start_pos + item.num_tokens);
+        int32_t* bt_row = host_buf_.block_table.get() + i * max_pages_used;
+        const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
+        if (copy_p > 0) {
+            std::copy_n(rs->pages.data(), copy_p, bt_row);
+        }
+        for (size_t p = copy_p; p < max_pages_used; ++p) {
+            bt_row[p] = pad_page_id_;
+        }
+        tok_off += item.num_tokens;
+        host_buf_.cu_seqlens_q.get()[i + 1u] = static_cast<int32_t>(tok_off);
+        if (item.is_last_prefill_chunk && rs->req.max_tokens > 0) {
+            host_buf_.emit_token_indices.get()[emit_to_seq.size()] =
+                static_cast<int32_t>(tok_off - 1u);
+            emit_to_seq.push_back(i);
+            if (!eager_single && !rs->use_greedy) {
+                need_topk = true;
+            }
+        }
+    }
+
+    const size_t num_emit = emit_to_seq.size();
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
+                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
+                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
+                             total_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
+                             actual_seqs * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
+                             (actual_seqs + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice,
+                             stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
+                             actual_seqs * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
+                             actual_seqs * max_pages_used * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream));
+    if (num_emit > 0) {
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.emit_token_indices.get(),
+                                 host_buf_.emit_token_indices.get(),
+                                 num_emit * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+
+    GptOssForwardInputs in{};
+    in.token_ids = step_buf_.token_ids.get();
+    in.positions = step_buf_.positions.get();
+    in.seq_ids = step_buf_.seq_ids.get();
+    in.swa_slot_ids = step_buf_.swa_slot_ids.get();
+    in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
+    in.seq_lens = step_buf_.seq_lens.get();
+    in.block_table = step_buf_.block_table.get();
+    in.emit_token_indices = num_emit > 0 ? step_buf_.emit_token_indices.get() : nullptr;
+    in.num_seqs = static_cast<int>(actual_seqs);
+    in.total_tokens = static_cast<int>(total_tokens);
+    in.max_prefill_q_len = static_cast<int>(max_prefill_q_len);
+    in.max_pages = static_cast<int>(max_pages_used);
+    in.max_kv_len = max_kv_len;
+    in.num_emit_seqs = static_cast<int>(num_emit);
+
+    if (need_topk && num_emit > 0) {
+        engine_->forward_prefill_topk(in, step_buf_.out_topk_vals.get(),
+                                      step_buf_.out_topk_ids.get(), kGptOssDecodeTopK, stream);
+    } else {
+        nv_bfloat16* logits_out = nullptr;
+        int32_t* tok_out = num_emit > 0 ? step_buf_.out_token_ids.get() : nullptr;
+        if (eager_single && actual_seqs == 1u && num_emit == 1u) {
+            const auto& rs = seq_states[0];
+            ensure_eager_logits_buffer();
+            logits_out = step_buf_.eager_logits.get();
+            in.sampling = rs->base_sampling;
+            in.sampling.uniform_u = rs->rng.next_uniform();
+            if (rs->penalties_active && !rs->req.prompt_ids.empty()) {
+                ensure_penalty_buffers(rs->req.prompt_ids.size(), 0u);
+                Q4_CHECK(cudaMemcpyAsync(step_buf_.prompt_ids_i32.get(),
+                                         rs->req.prompt_ids.data(),
+                                         rs->req.prompt_ids.size() * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream));
+                in.prompt_ids_i32 = step_buf_.prompt_ids_i32.get();
+                in.prompt_len = static_cast<int>(rs->req.prompt_ids.size());
+            }
+        }
+        engine_->forward_prefill(in, logits_out, tok_out, stream);
+    }
+
+    if (num_emit > 0) {
+        if (need_topk) {
+            Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_vals.get(),
+                                     step_buf_.out_topk_vals.get(),
+                                     num_emit * kGptOssDecodeTopK * sizeof(float),
+                                     cudaMemcpyDeviceToHost, stream));
+            Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_ids.get(),
+                                     step_buf_.out_topk_ids.get(),
+                                     num_emit * kGptOssDecodeTopK * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+        } else {
+            Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(),
+                                     step_buf_.out_token_ids.get(),
+                                     num_emit * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+        }
+    }
+    Q4_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<int32_t> emitted_tok_for_seq(actual_seqs, -1);
+    std::vector<uint8_t> has_emitted_tok(actual_seqs, 0u);
+    for (size_t e = 0; e < num_emit; ++e) {
+        const size_t seq_i = emit_to_seq[e];
+        if (need_topk) {
+            const auto& rs = seq_states[seq_i];
+            const float* v_row = host_buf_.out_topk_vals.get() + e * kGptOssDecodeTopK;
+            const int32_t* id_row = host_buf_.out_topk_ids.get() + e * kGptOssDecodeTopK;
+            emitted_tok_for_seq[seq_i] =
+                rs->use_greedy
+                    ? argmax_from_topk_row(v_row, id_row, kGptOssDecodeTopK)
+                    : gptoss_sample_from_topk_cpu(
+                          std::span<const float>(v_row, kGptOssDecodeTopK),
+                          std::span<const int32_t>(id_row, kGptOssDecodeTopK),
+                          rs->base_sampling.temperature,
+                          rs->base_sampling.top_k,
+                          rs->base_sampling.top_p,
+                          rs->rng.next_uniform());
+        } else {
+            emitted_tok_for_seq[seq_i] = host_buf_.out_token_ids.get()[e];
+        }
+        has_emitted_tok[seq_i] = 1u;
+    }
+
+    for (size_t i = 0; i < actual_seqs; ++i) {
+        const auto& item = items[active_item_idx[i]];
+        const auto& rs = seq_states[i];
+        const auto chunk_span =
+            std::span<const int32_t>(rs->req.prompt_ids).subspan(item.start_pos, item.num_tokens);
+        std::string c_err;
+        if (!pool_->commit_tokens(rs->sid, chunk_span, std::nullopt, &c_err)) {
+            throw std::runtime_error("GptOssCudaBackend prefill commit_tokens failed: " +
+                                     c_err);
+        }
+        swa_mgr_.update_committed_pos(rs->swa_slot, item.start_pos + item.num_tokens);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            metrics_.prefill_tokens_total += item.num_tokens;
+        }
+
+        bool done = false;
+        bool hit_eos = false;
+        if (item.is_last_prefill_chunk) {
+            rs->next_decode_pos = rs->req.prompt_ids.size();
+            if (rs->req.max_tokens == 0) {
+                done = true;
+            } else if (has_emitted_tok[i]) {
+                const int32_t tok = emitted_tok_for_seq[i];
+                push_emitted_token(rs, tok, hit_eos);
+                rs->pending_tok = tok;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    ++metrics_.decode_tokens_total;
+                }
+                if (hit_eos || rs->emitted >= rs->req.max_tokens || is_caller_cancelled(rs)) {
+                    done = true;
+                }
+            }
+        }
+        ctx.sched.on_step_complete(rs->request_id, item.num_tokens, 0u, done);
+        if (done) {
+            retire_active_request(ctx, rs, !is_caller_cancelled(rs), nullptr);
+        } else if (item.is_last_prefill_chunk) {
+            write_through_request(rs, /*include_tail_state=*/true);
+        }
+    }
+}
+
+void GptOssCudaBackend::run_prefill_step(WorkerContext& ctx,
+                                         const std::vector<ScheduledItem>& pf_items) {
+    std::vector<ScheduledItem> batched_pf;
+    std::vector<ScheduledItem> eager_pf;
+    batched_pf.reserve(pf_items.size());
+    for (const auto& item : pf_items) {
+        const auto& rs = ctx.active_map.at(item.request_id);
+        const bool needs_eager =
+            item.is_last_prefill_chunk && rs->req.max_tokens > 0 &&
+            (rs->penalties_active ||
+             (!rs->use_greedy && rs->base_sampling.top_k > kGptOssDecodeTopK));
+        if (needs_eager) {
+            eager_pf.push_back(item);
+        } else {
+            batched_pf.push_back(item);
+        }
+    }
+    if (!batched_pf.empty()) {
+        run_prefill_group(ctx, batched_pf, /*eager_single=*/false);
+    }
+    for (const auto& item : eager_pf) {
+        run_prefill_group(ctx, std::vector<ScheduledItem>{item}, /*eager_single=*/true);
+    }
+}
+
+void GptOssCudaBackend::run_decode_step(WorkerContext& ctx,
+                                        const std::vector<ScheduledItem>& dec_items) {
+    if (dec_items.empty()) return;
+    const cudaStream_t stream = ctx.stream;
+    std::vector<std::shared_ptr<RequestState>> fast_states;
+    std::vector<std::shared_ptr<RequestState>> penalty_states;
+    fast_states.reserve(dec_items.size());
+    for (const auto& item : dec_items) {
+        auto it = ctx.active_map.find(item.request_id);
+        if (it == ctx.active_map.end()) continue;
+        const auto& rs = it->second;
+        if (rs->penalties_active ||
+            (!rs->use_greedy && rs->base_sampling.top_k > kGptOssDecodeTopK)) {
+            penalty_states.push_back(rs);
+        } else {
+            fast_states.push_back(rs);
+        }
+    }
+
+    // 1. Penalty-free batch: CUDA Graph (greedy topk_mode=false or stochastic topk_mode=true).
+    if (!fast_states.empty()) {
+        const size_t B = fast_states.size();
+        bool need_topk = false;
+        size_t max_pages_used = 1u;
+        int32_t max_kv_len = 1;
+        for (const auto& rs : fast_states) {
+            if (!rs->use_greedy) need_topk = true;
+            std::string wp_err;
+            auto wp = pool_->prepare_write(rs->sid, rs->next_decode_pos + 1u, &wp_err);
+            if (!wp.has_value()) {
+                throw std::runtime_error("GptOssCudaBackend decode prepare_write failed: " +
+                                         wp_err);
+            }
+            execute_write_plan_pages(*wp, stream);
+            rs->pages = wp->target_pages;
+            max_pages_used = std::max<size_t>(max_pages_used, rs->pages.size());
+            max_kv_len =
+                std::max<int32_t>(max_kv_len, static_cast<int32_t>(rs->next_decode_pos + 1u));
+        }
+
+        const GptOssDecodeGraphIO& gio = engine_->decode_graph_io();
+        const size_t bucket =
+            cfg_.enable_cuda_graphs
+                ? select_gptoss_decode_graph_bucket(B, effective_graph_buckets_)
+                : 0u;
+        const bool use_graph =
+            (bucket > 0 && bucket <= gio.max_batch && max_pages_used <= gio.max_pages &&
+             ensure_decode_graph_bucket(bucket, need_topk, stream));
+
+        if (use_graph) {
+            const size_t N = gio.max_batch;
+            const size_t P = gio.max_pages;
+            int32_t* h = host_buf_.ar_input.get();
+            size_t words = 4u * N + bucket;
+            const size_t valid = bucket_staged_lanes_;
+            bucket_staged_lanes_ = 0;
+            for (size_t b = 0; b < bucket; ++b) {
+                const RequestState* r = (b < B) ? fast_states[b].get() : nullptr;
+                h[b] = r ? *r->pending_tok : 0;
+                h[N + b] = r ? static_cast<int32_t>(r->next_decode_pos) : 0;
+                h[2u * N + b] = static_cast<int32_t>(b);
+                h[3u * N + b] = r ? r->swa_slot : pad_swa_slot_;
+                h[4u * N + b] = h[N + b] + 1;
+                if (b >= valid) ar_width_[b] = 0u;
+                stage_page_table_row(h, 5u * N + b * P, P,
+                                     r ? r->pages.data() : &pad_page_id_,
+                                     r ? r->pages.size() : 1u,
+                                     ar_width_[b], words);
+            }
+            Q4_CHECK(cudaMemcpyAsync(gio.input_slab, h, words * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, stream));
+
+            engine_->launch_decode_graph(bucket, need_topk, stream);
+
+            if (!need_topk) {
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), gio.out_token_ids,
+                                         B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            } else {
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_vals.get(), gio.out_topk_vals,
+                                         B * kGptOssDecodeTopK * sizeof(float),
+                                         cudaMemcpyDeviceToHost, stream));
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_ids.get(), gio.out_topk_ids,
+                                         B * kGptOssDecodeTopK * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+            }
+            Q4_CHECK(cudaStreamSynchronize(stream));
+            bucket_staged_lanes_ = bucket;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                record_graph_bucket_locked(bucket);
+            }
+            for (const auto& rs : fast_states) {
+                rs->summary.last_cuda_graph_bucket = bucket;
+            }
+        } else {
+            host_buf_.cu_seqlens_q.get()[0] = 0;
+            for (size_t b = 0; b < B; ++b) {
+                const auto& rs = fast_states[b];
+                host_buf_.token_ids.get()[b] = *rs->pending_tok;
+                host_buf_.positions.get()[b] = static_cast<int32_t>(rs->next_decode_pos);
+                host_buf_.seq_ids.get()[b] = static_cast<int32_t>(b);
+                host_buf_.swa_slot_ids.get()[b] = rs->swa_slot;
+                host_buf_.seq_lens.get()[b] = static_cast<int32_t>(rs->next_decode_pos + 1u);
+                host_buf_.cu_seqlens_q.get()[b + 1u] = static_cast<int32_t>(b + 1u);
+                int32_t* bt_row = host_buf_.block_table.get() + b * max_pages_used;
+                const size_t copy_p = std::min(rs->pages.size(), max_pages_used);
+                if (copy_p > 0) std::copy_n(rs->pages.data(), copy_p, bt_row);
+                for (size_t p = copy_p; p < max_pages_used; ++p) bt_row[p] = pad_page_id_;
+            }
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
+                                     B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
+                                     B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
+                                     B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
+                                     B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
+                                     (B + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
+                                     B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
+                                     B * max_pages_used * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                     stream));
+
+            GptOssForwardInputs in{};
+            in.token_ids = step_buf_.token_ids.get();
+            in.positions = step_buf_.positions.get();
+            in.seq_ids = step_buf_.seq_ids.get();
+            in.swa_slot_ids = step_buf_.swa_slot_ids.get();
+            in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
+            in.seq_lens = step_buf_.seq_lens.get();
+            in.block_table = step_buf_.block_table.get();
+            in.num_seqs = static_cast<int>(B);
+            in.total_tokens = static_cast<int>(B);
+            in.max_pages = static_cast<int>(max_pages_used);
+            in.max_kv_len = max_kv_len;
+            in.num_emit_seqs = static_cast<int>(B);
+
+            if (!need_topk) {
+                engine_->forward_decode(in, nullptr, step_buf_.out_token_ids.get(), stream);
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(),
+                                         step_buf_.out_token_ids.get(), B * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+            } else {
+                engine_->forward_decode_topk(in, step_buf_.out_topk_vals.get(),
+                                             step_buf_.out_topk_ids.get(), kGptOssDecodeTopK, stream);
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_vals.get(),
+                                         step_buf_.out_topk_vals.get(),
+                                         B * kGptOssDecodeTopK * sizeof(float),
+                                         cudaMemcpyDeviceToHost, stream));
+                Q4_CHECK(cudaMemcpyAsync(host_buf_.out_topk_ids.get(),
+                                         step_buf_.out_topk_ids.get(),
+                                         B * kGptOssDecodeTopK * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+            }
+            Q4_CHECK(cudaStreamSynchronize(stream));
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                record_graph_bucket_locked(0u);
+            }
+            for (const auto& rs : fast_states) {
+                rs->summary.last_cuda_graph_bucket = 0u;
+            }
+        }
+
+        for (size_t b = 0; b < B; ++b) {
+            const auto& rs = fast_states[b];
+            const int32_t forwarded_tok = *rs->pending_tok;
+            std::string c_err;
+            if (!pool_->commit_tokens(rs->sid, std::span<const int32_t>(&forwarded_tok, 1u),
+                                      std::nullopt, &c_err)) {
+                throw std::runtime_error("GptOssCudaBackend decode commit_tokens failed: " +
+                                         c_err);
+            }
+            rs->next_decode_pos += 1u;
+            swa_mgr_.update_committed_pos(rs->swa_slot, rs->next_decode_pos);
+
+            int32_t next_tok = 0;
+            if (!need_topk) {
+                next_tok = host_buf_.out_token_ids.get()[b];
+            } else {
+                const float* v_row = host_buf_.out_topk_vals.get() + b * kGptOssDecodeTopK;
+                const int32_t* id_row = host_buf_.out_topk_ids.get() + b * kGptOssDecodeTopK;
+                if (rs->use_greedy) {
+                    next_tok = argmax_from_topk_row(v_row, id_row, kGptOssDecodeTopK);
+                } else {
+                    next_tok = gptoss_sample_from_topk_cpu(
+                        std::span<const float>(v_row, kGptOssDecodeTopK),
+                        std::span<const int32_t>(id_row, kGptOssDecodeTopK),
+                        rs->base_sampling.temperature,
+                        rs->base_sampling.top_k,
+                        rs->base_sampling.top_p,
+                        rs->rng.next_uniform());
+                }
+            }
+
+            bool hit_eos = false;
+            push_emitted_token(rs, next_tok, hit_eos);
+            rs->pending_tok = next_tok;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++metrics_.decode_tokens_total;
+            }
+            const bool done =
+                hit_eos || rs->emitted >= rs->req.max_tokens || is_caller_cancelled(rs);
+            ctx.sched.on_step_complete(rs->request_id, 1u, 1u, done);
+            if (done) {
+                retire_active_request(ctx, rs, !is_caller_cancelled(rs), nullptr);
+            }
+        }
+    }
+
+    // 2. Penalty-active or wide top-k requests: eager full-logits forward_decode.
+    for (const auto& rs : penalty_states) {
+        std::string wp_err;
+        auto wp = pool_->prepare_write(rs->sid, rs->next_decode_pos + 1u, &wp_err);
+        if (!wp.has_value()) {
+            throw std::runtime_error("GptOssCudaBackend penalty decode prepare_write failed: " +
+                                     wp_err);
+        }
+        execute_write_plan_pages(*wp, stream);
+        rs->pages = wp->target_pages;
+        const size_t n_pages = std::max<size_t>(1u, rs->pages.size());
+
+        ensure_eager_logits_buffer();
+        ensure_penalty_buffers(rs->req.prompt_ids.size(), rs->summary.output_ids.size());
+
+        host_buf_.token_ids.get()[0] = *rs->pending_tok;
+        host_buf_.positions.get()[0] = static_cast<int32_t>(rs->next_decode_pos);
+        host_buf_.seq_ids.get()[0] = 0;
+        host_buf_.swa_slot_ids.get()[0] = rs->swa_slot;
+        host_buf_.cu_seqlens_q.get()[0] = 0;
+        host_buf_.cu_seqlens_q.get()[1] = 1;
+        host_buf_.seq_lens.get()[0] = static_cast<int32_t>(rs->next_decode_pos + 1u);
+        if (!rs->pages.empty()) {
+            std::copy_n(rs->pages.data(), rs->pages.size(), host_buf_.block_table.get());
+        } else {
+            host_buf_.block_table.get()[0] = pad_page_id_;
+        }
+
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.token_ids.get(), host_buf_.token_ids.get(),
+                                 sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.positions.get(), host_buf_.positions.get(),
+                                 sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_ids.get(), host_buf_.seq_ids.get(),
+                                 sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.swa_slot_ids.get(), host_buf_.swa_slot_ids.get(),
+                                 sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.cu_seqlens_q.get(), host_buf_.cu_seqlens_q.get(),
+                                 2u * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.seq_lens.get(), host_buf_.seq_lens.get(),
+                                 sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4_CHECK(cudaMemcpyAsync(step_buf_.block_table.get(), host_buf_.block_table.get(),
+                                 n_pages * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (!rs->req.prompt_ids.empty()) {
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.prompt_ids_i32.get(),
+                                     rs->req.prompt_ids.data(),
+                                     rs->req.prompt_ids.size() * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, stream));
+        }
+        if (!rs->summary.output_ids.empty()) {
+            Q4_CHECK(cudaMemcpyAsync(step_buf_.output_ids_i32.get(),
+                                     rs->summary.output_ids.data(),
+                                     rs->summary.output_ids.size() * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, stream));
+        }
+
+        GptOssForwardInputs in{};
+        in.token_ids = step_buf_.token_ids.get();
+        in.positions = step_buf_.positions.get();
+        in.seq_ids = step_buf_.seq_ids.get();
+        in.swa_slot_ids = step_buf_.swa_slot_ids.get();
+        in.cu_seqlens_q = step_buf_.cu_seqlens_q.get();
+        in.seq_lens = step_buf_.seq_lens.get();
+        in.block_table = step_buf_.block_table.get();
+        in.prompt_ids_i32 =
+            rs->req.prompt_ids.empty() ? nullptr : step_buf_.prompt_ids_i32.get();
+        in.prompt_len = static_cast<int>(rs->req.prompt_ids.size());
+        in.output_ids_i32 =
+            rs->summary.output_ids.empty() ? nullptr : step_buf_.output_ids_i32.get();
+        in.output_len = static_cast<int>(rs->summary.output_ids.size());
+        in.num_seqs = 1;
+        in.total_tokens = 1;
+        in.max_pages = static_cast<int>(n_pages);
+        in.max_kv_len = static_cast<int>(rs->next_decode_pos + 1u);
+        in.num_emit_seqs = 1;
+        in.sampling = rs->base_sampling;
+        in.sampling.uniform_u = rs->rng.next_uniform();
+
+        engine_->forward_decode(
+            in, step_buf_.eager_logits.get(), step_buf_.out_token_ids.get(), stream);
+        Q4_CHECK(cudaMemcpyAsync(host_buf_.out_token_ids.get(), step_buf_.out_token_ids.get(),
+                                 sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        Q4_CHECK(cudaStreamSynchronize(stream));
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            record_graph_bucket_locked(0u);
+        }
+        rs->summary.last_cuda_graph_bucket = 0u;
+
+        const int32_t forwarded_tok = *rs->pending_tok;
+        std::string c_err;
+        if (!pool_->commit_tokens(rs->sid, std::span<const int32_t>(&forwarded_tok, 1u),
+                                  std::nullopt, &c_err)) {
+            throw std::runtime_error(
+                "GptOssCudaBackend penalty decode commit_tokens failed: " + c_err);
+        }
+        rs->next_decode_pos += 1u;
+        swa_mgr_.update_committed_pos(rs->swa_slot, rs->next_decode_pos);
+
+        const int32_t next_tok = host_buf_.out_token_ids.get()[0];
+        bool hit_eos = false;
+        push_emitted_token(rs, next_tok, hit_eos);
+        rs->pending_tok = next_tok;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++metrics_.decode_tokens_total;
+        }
+        const bool done =
+            hit_eos || rs->emitted >= rs->req.max_tokens || is_caller_cancelled(rs);
+        ctx.sched.on_step_complete(rs->request_id, 1u, 1u, done);
+        if (done) {
+            retire_active_request(ctx, rs, !is_caller_cancelled(rs), nullptr);
+        }
+    }
+}
+
+void GptOssCudaBackend::fail_all_on_worker_error(WorkerContext& ctx,
+                                                 std::exception_ptr err) noexcept {
+    std::deque<std::shared_ptr<RequestState>> pending_drain;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+        worker_busy_ = false;
+        active_count_ = 0;
+        pending_drain.swap(incoming_queue_);
+    }
+    auto safe_fail = [&](const std::shared_ptr<RequestState>& rs) {
+        if (!rs) return;
+        bool already_done = false;
+        {
+            std::lock_guard<std::mutex> lock(rs->mu);
+            already_done = rs->finished;
+        }
+        if (already_done) return;
+        try {
+            finalize_request(ctx, rs, false, err);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(rs->mu);
+            rs->error = err;
+            rs->finished = true;
+            rs->cv.notify_all();
+        }
+    };
+    for (auto& kv : ctx.active_map) {
+        safe_fail(kv.second);
+    }
+    ctx.active_map.clear();
+    for (const auto& rs : ctx.pending_admissions) {
+        safe_fail(rs);
+    }
+    ctx.pending_admissions.clear();
+    for (const auto& rs : pending_drain) {
+        safe_fail(rs);
+    }
+    for (const auto& pending : ctx.pending_deliveries) {
+        safe_fail(pending.request);
+    }
+    ctx.pending_deliveries.clear();
+    idle_cv_.notify_all();
+}
+
+void GptOssCudaBackend::worker_loop(WorkerContext& ctx) {
+    try {
+        while (true) {
+            if (!wait_and_dequeue_incoming(ctx)) {
+                return;
+            }
+
+            admit_pending_requests(ctx);
+            reap_cancelled_requests(ctx);
+
+            if (ctx.active_map.empty()) {
+                continue;
+            }
+
+            ctx.sched.schedule_step(ctx.step_out);
+            if (ctx.step_out.items.empty()) {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++metrics_.scheduler_steps_total;
+            }
+
+            std::vector<ScheduledItem> pf_items;
+            std::vector<ScheduledItem> dec_items;
+            pf_items.reserve(ctx.step_out.items.size());
+            dec_items.reserve(ctx.step_out.items.size());
+            for (const auto& item : ctx.step_out.items) {
+                auto it = ctx.active_map.find(item.request_id);
+                if (it == ctx.active_map.end()) continue;
+                ++it->second->summary.scheduler_steps;
+                if (item.is_prefill) {
+                    pf_items.push_back(item);
+                } else {
+                    dec_items.push_back(item);
+                }
+            }
+
+            if (can_run_mixed_step(ctx, dec_items, pf_items)) {
+                run_mixed_step(ctx, dec_items, pf_items);
+                continue;
+            }
+
+            if (!pf_items.empty()) {
+                run_prefill_step(ctx, pf_items);
+            }
+            if (!dec_items.empty()) {
+                run_decode_step(ctx, dec_items);
+            }
+        }
+    } catch (...) {
+        fail_all_on_worker_error(ctx, std::current_exception());
+    }
+}
+
+GenerationSummary GptOssCudaBackend::generate(const GenerationRequest& req,
+                                              const TokenCallback& on_token) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (req.prompt_ids.empty()) {
+        throw std::invalid_argument("GenerationRequest::prompt_ids must not be empty");
+    }
+    const size_t max_ctx = engine_cfg_.shape.max_position_embeddings > 0
+                               ? engine_cfg_.shape.max_position_embeddings
+                               : kGptOssMaxContextTokens;
+    const size_t max_len = std::min<size_t>(cfg_.max_seq_len, max_ctx);
+    if (req.prompt_ids.size() > max_len ||
+        req.max_tokens > max_len - req.prompt_ids.size()) {
+        throw std::invalid_argument("prompt_ids + max_tokens exceeds max_seq_len");
+    }
+
+    if (req.is_cancelled && req.is_cancelled()) {
+        GenerationSummary out{};
+        out.request_id = req.request_id;
+        out.prompt_tokens = req.prompt_ids.size();
+        out.finish_reason = "cancelled";
+        return out;
+    }
+
+    struct InflightEnqueueGuard {
+        std::atomic<size_t>* counter = nullptr;
+        std::condition_variable* cv = nullptr;
+        ~InflightEnqueueGuard() {
+            if (counter != nullptr) {
+                counter->fetch_sub(1u, std::memory_order_acq_rel);
+                if (cv != nullptr) {
+                    cv->notify_one();
+                }
+            }
+        }
+    };
+    inflight_enqueues_.fetch_add(1u, std::memory_order_acq_rel);
+    InflightEnqueueGuard enqueue_guard{&inflight_enqueues_, &cv_};
+
+    auto rs = std::make_shared<RequestState>();
+    rs->req = req;
+    rs->req.is_cancelled = {}; // The cancellation probe belongs exclusively to the caller thread.
+    rs->has_callback = on_token || req.is_cancelled;
+    rs->cfg_hash = req.config_hash != 0 ? req.config_hash : cfg_.config_hash;
+    rs->t0 = t0;
+    rs->penalties_active = gptoss_has_sampling_penalties(req);
+    rs->base_sampling = make_gptoss_sampling_options(req);
+    rs->use_greedy = rs->base_sampling.greedy;
+    rs->rng = GptOssRequestRng(req.seed);
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (engine_ == nullptr || stop_) {
+            throw std::runtime_error("GptOssCudaBackend is not initialized");
+        }
+        rs->request_id = req.request_id != 0 ? req.request_id : next_req_id_++;
+        rs->summary.request_id = rs->request_id;
+        rs->summary.prompt_tokens = req.prompt_ids.size();
+        incoming_queue_.push_back(rs);
+        ++metrics_.requests_total;
+        ++metrics_.requests_active;
+        inflight_enqueues_.fetch_sub(1u, std::memory_order_acq_rel);
+        enqueue_guard.counter = nullptr;
+    }
+    cv_.notify_one();
+
+    return rs->wait(req.is_cancelled, on_token, [this] {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            delivery_ready_ = true;
+        }
+        cv_.notify_one();
+    });
+}
+
+#endif // defined(__CUDACC__) || defined(Q4_ENGINE_WITH_CUDA)
+
+} // namespace q4::engine

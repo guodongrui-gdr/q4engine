@@ -699,11 +699,12 @@ inline void gqa_apply_qk_norm_rope_head_cpu(
     }
 }
 
-// Single-sequence exact FP32 GQA reference (supports causal, SWA window, optional gate).
-// q:    [q_len, num_q_heads, head_dim]
-// k, v: [kv_len, num_kv_heads, head_dim]
-// gate: optional [q_len, num_q_heads, head_dim]
-// out:  [q_len, num_q_heads, head_dim]
+// Single-sequence exact FP32 GQA reference (supports causal, SWA window, optional gate, optional sinks).
+// q:          [q_len, num_q_heads, head_dim]
+// k, v:       [kv_len, num_kv_heads, head_dim]
+// gate:       optional [q_len, num_q_heads, head_dim]
+// out:        [q_len, num_q_heads, head_dim]
+// attn_sinks: optional [num_q_heads] learnable logit sink appended to softmax denominator (V=0).
 // Token qi attends causally to k_pos in [win_start, q_pos], where q_pos = (kv_len - q_len) + qi.
 // If sliding_window > 0: win_start = max(0, q_pos - sliding_window + 1), else 0.
 inline void gqa_attention_seq_cpu(
@@ -720,7 +721,8 @@ inline void gqa_attention_seq_cpu(
     float attn_scale,
     int sliding_window = 0,
     GqaGateActivation gate_act = GqaGateActivation::None,
-    bool causal = true) {
+    bool causal = true,
+    const float* attn_sinks = nullptr) {
     const int gqa_group = num_q_heads / num_kv_heads;
     std::vector<float> scores(static_cast<size_t>(kv_len));
     for (int qi = 0; qi < q_len; ++qi) {
@@ -733,7 +735,7 @@ inline void gqa_attention_seq_cpu(
             const int kvh = qh / gqa_group;
             const float* q_ptr =
                 q + (static_cast<size_t>(qi) * num_q_heads + qh) * head_dim;
-            float max_s = -std::numeric_limits<float>::infinity();
+            float max_s = attn_sinks ? attn_sinks[qh] : -std::numeric_limits<float>::infinity();
             for (int ki = k_start; ki < k_end; ++ki) {
                 const float* k_ptr =
                     k + (static_cast<size_t>(ki) * num_kv_heads + kvh) * head_dim;
@@ -745,7 +747,7 @@ inline void gqa_attention_seq_cpu(
                 scores[ki] = s;
                 if (s > max_s) max_s = s;
             }
-            double sum_exp = 0.0;
+            double sum_exp = attn_sinks ? std::exp(static_cast<double>(attn_sinks[qh] - max_s)) : 0.0;
             for (int ki = k_start; ki < k_end; ++ki) {
                 const float p = std::exp(scores[ki] - max_s);
                 scores[ki] = p;
@@ -774,6 +776,44 @@ inline void gqa_attention_seq_cpu(
     }
 }
 
+// Standard Pre-Norm fused residual add + optional bias + optional RMSNorm CPU reference:
+//   x_inout[m, h] += y_in[m, h] + (y_bias ? y_bias[h] : 0)
+//   if (norm_out) norm_out[m, h] = rmsnorm(x_inout[m, :], weight, eps)
+inline void gqa_residual_add_rmsnorm_cpu(
+    float* x_inout,
+    const float* y_in,
+    const float* y_bias,
+    const float* weight,
+    float* norm_out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    bool add_unit_offset = false,
+    bool round_residual_bf16 = true) {
+    for (int t = 0; t < num_tokens; ++t) {
+        float* xr = x_inout + static_cast<size_t>(t) * hidden_size;
+        const float* yr = y_in + static_cast<size_t>(t) * hidden_size;
+        float* nr = norm_out ? (norm_out + static_cast<size_t>(t) * hidden_size) : nullptr;
+        double sq_x = 0.0;
+        for (int h = 0; h < hidden_size; ++h) {
+            const float b = y_bias ? y_bias[h] : 0.0f;
+            float xv = xr[h] + yr[h] + b;
+            if (round_residual_bf16) {
+                xv = gqa_bf16_round(xv);
+            }
+            xr[h] = xv;
+            sq_x += static_cast<double>(xv) * static_cast<double>(xv);
+        }
+        if (nr != nullptr) {
+            const float inv = 1.0f / std::sqrt(static_cast<float>(sq_x / hidden_size) + eps);
+            for (int h = 0; h < hidden_size; ++h) {
+                const float w = weight ? (add_unit_offset ? (1.0f + weight[h]) : weight[h]) : 1.0f;
+                nr[h] = xr[h] * inv * w;
+            }
+        }
+    }
+}
+
 // ============================================================================
 // CUDA Kernel Parameter Structs & Launch API
 // ============================================================================
@@ -786,6 +826,23 @@ struct GqaRmsNormParams {
     int32_t num_tokens = 0;
     int32_t hidden_size = kGqaMuseHiddenSize;
     float eps = kGqaMuseRmsNormEps;
+    bool add_unit_offset = false;
+    bool pdl_wait = false;
+    bool pdl_trigger = false;
+};
+
+// Standard Pre-Norm fused residual add + optional bias + optional RMSNorm:
+//   x_inout[m, :] += y_in[m, :] + (y_bias ? y_bias[:] : 0)
+//   if (norm_out) norm_out[m, :] = rmsnorm(x_inout[m, :], weight, eps)
+struct GqaResidualRmsNormParams {
+    __nv_bfloat16* x_inout = nullptr;       // [num_tokens, hidden_size]
+    const __nv_bfloat16* y_in = nullptr;    // [num_tokens, hidden_size]
+    const __nv_bfloat16* y_bias = nullptr;  // optional [hidden_size]
+    const __nv_bfloat16* weight = nullptr;  // optional [hidden_size] (nullptr -> 1.0)
+    __nv_bfloat16* norm_out = nullptr;      // optional [num_tokens, hidden_size] (nullptr -> skip norm)
+    int32_t num_tokens = 0;
+    int32_t hidden_size = 0;
+    float eps = kGqaDefaultRmsNormEps;
     bool add_unit_offset = false;
     bool pdl_wait = false;
     bool pdl_trigger = false;
@@ -841,6 +898,32 @@ struct GqaQkvPrepParams {
 
     bool pdl_wait = false;
     bool pdl_trigger = false;
+
+    // Optional extensions (default-null / default-1.0 preserves full backward compatibility):
+    // - qkv_bias: [num_q_heads*head_dim + 2*num_kv_heads*head_dim] BF16 bias added before norm/RoPE.
+    // - rope_inv_freq: [head_dim / 2] FP32 device table (YaRN / custom frequencies; nullptr uses theta).
+    // - rope_concentration: magnitude multiplier applied to both cos and sin (YaRN mscale).
+    // - k_chunk_out / v_chunk_out: when non-null on LocalSwaBf16, writes rotated chunk K/V
+    //   contiguously [num_tokens, num_kv_heads, head_dim] instead of writing into the SWA ring.
+    const __nv_bfloat16* qkv_bias = nullptr;
+    const float* rope_inv_freq = nullptr;
+    float rope_concentration = 1.0f;
+    __nv_bfloat16* k_chunk_out = nullptr;
+    __nv_bfloat16* v_chunk_out = nullptr;
+};
+
+// Commits trailing min(q_len, swa_kv.window_size) tokens per sequence from contiguous
+// chunk K/V scratch buffers into the physical SWA ring at (pos % swa_kv.window_size).
+struct GqaSwaRingCommitTailParams {
+    const __nv_bfloat16* k_chunk = nullptr; // [total_q_tokens, num_kv_heads, head_dim]
+    const __nv_bfloat16* v_chunk = nullptr; // [total_q_tokens, num_kv_heads, head_dim]
+    const int32_t* cu_q_seqlens = nullptr;  // [num_seqs + 1]
+    const int32_t* seq_slot_ids = nullptr;  // [num_seqs]
+    const int32_t* seq_kv_lens = nullptr;   // [num_seqs] total KV length incl. current Q chunk
+    int32_t num_seqs = 0;
+    SwaRingKvView swa_kv{};
+    bool pdl_wait = false;
+    bool pdl_trigger = false;
 };
 
 struct GqaPrefillParams {
@@ -877,6 +960,14 @@ struct GqaPrefillParams {
     // Optional tighter per-sequence upper bound for grid.x only. Must cover every
     // cu_q_seqlens[i+1] - cu_q_seqlens[i]. Zero uses max_q_len.
     int32_t grid_max_q_len = 0;
+
+    // Optional extensions (default-null preserves full backward compatibility):
+    // - attn_sinks: [num_q_heads] BF16 learnable per-head sink logits joined in softmax denominator.
+    // - k_chunk / v_chunk: when non-null on LocalSwaBf16, reads k_pos < (seq_kv_len - q_len) from
+    //   swa_kv ring and k_pos >= (seq_kv_len - q_len) from contiguous [total_q_tokens, KV, D] buffers.
+    const __nv_bfloat16* attn_sinks = nullptr;
+    const __nv_bfloat16* k_chunk = nullptr;
+    const __nv_bfloat16* v_chunk = nullptr;
 };
 
 struct GqaDecodeParams {
@@ -908,6 +999,9 @@ struct GqaDecodeParams {
 
     bool pdl_wait = false;
     bool pdl_trigger = false;
+
+    // Optional [num_q_heads] BF16 learnable per-head sink logits joined in softmax denominator.
+    const __nv_bfloat16* attn_sinks = nullptr;
 };
 
 // DFlash2-16 5-layer bidirectional-block + causal-context SWA-2048 GQA attention
@@ -940,6 +1034,7 @@ enum class Nvfp4ActScaleMode : uint8_t;
 
 // Launch functions (defined across paged_gqa_{rmsnorm,prep,prefill,decode}.cu)
 void launch_gqa_rmsnorm(const GqaRmsNormParams& params, cudaStream_t stream);
+void launch_gqa_residual_add_rmsnorm(const GqaResidualRmsNormParams& params, cudaStream_t stream);
 void launch_gqa_fused_norm_residual(const GqaFusedNormResidualParams& params, cudaStream_t stream);
 // Fused PostNorm + Residual + PreNorm -> direct NVFP4 [M, H/2] + SF.
 // Bit-exact (0 byte diffs) vs launch_gqa_fused_norm_residual + quantize_bf16_to_nvfp4_swizzled.
@@ -955,6 +1050,7 @@ void launch_gqa_fused_norm_residual_to_nvfp4(
     bool swizzled_sf,
     cudaStream_t stream);
 void launch_gqa_qkv_prep(const GqaQkvPrepParams& params, cudaStream_t stream);
+void launch_gqa_swa_ring_commit_tail(const GqaSwaRingCommitTailParams& params, cudaStream_t stream);
 void launch_gqa_prefill(const GqaPrefillParams& params, cudaStream_t stream);
 void launch_gqa_decode(const GqaDecodeParams& params, cudaStream_t stream);
 void launch_dflash2_gqa_attn(const DFlash2GqaAttnParams& params, cudaStream_t stream);

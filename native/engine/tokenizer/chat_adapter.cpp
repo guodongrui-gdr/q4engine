@@ -2988,6 +2988,1308 @@ private:
     std::vector<int32_t> stop_ids_;
 };
 
+// -----------------------------------------------------------------------------
+// GPT-OSS Harmony chat template, streaming parser, and tokenizer adapter
+// -----------------------------------------------------------------------------
+
+constexpr std::string_view kGptOssDefaultIdentity =
+    "You are ChatGPT, a large language model trained by OpenAI.";
+constexpr std::string_view kGptOssDefaultCutoff = "2024-06";
+
+constexpr std::string_view kGptOssStartTok = "<|start|>";
+constexpr std::string_view kGptOssChannelTok = "<|channel|>";
+constexpr std::string_view kGptOssMessageTok = "<|message|>";
+constexpr std::string_view kGptOssEndTok = "<|end|>";
+constexpr std::string_view kGptOssConstrainTok = "<|constrain|>";
+constexpr std::string_view kGptOssCallTok = "<|call|>";
+constexpr std::string_view kGptOssReturnTok = "<|return|>";
+constexpr std::string_view kGptOssEndOfTextTok = "<|endoftext|>";
+
+constexpr int64_t kGptOssDefaultEndOfTextId = 199999;
+constexpr int64_t kGptOssDefaultReturnId = 200002;
+constexpr int64_t kGptOssDefaultConstrainId = 200003;
+constexpr int64_t kGptOssDefaultChannelId = 200005;
+constexpr int64_t kGptOssDefaultStartId = 200006;
+constexpr int64_t kGptOssDefaultEndId = 200007;
+constexpr int64_t kGptOssDefaultMessageId = 200008;
+constexpr int64_t kGptOssDefaultCallId = 200012;
+
+enum class GptOssTag : uint8_t {
+    Start,
+    Channel,
+    Message,
+    End,
+    Constrain,
+    Call,
+    Return,
+    EndOfText,
+};
+
+std::string_view gptoss_tag_text(GptOssTag tag) noexcept {
+    switch (tag) {
+        case GptOssTag::Start: return kGptOssStartTok;
+        case GptOssTag::Channel: return kGptOssChannelTok;
+        case GptOssTag::Message: return kGptOssMessageTok;
+        case GptOssTag::End: return kGptOssEndTok;
+        case GptOssTag::Constrain: return kGptOssConstrainTok;
+        case GptOssTag::Call: return kGptOssCallTok;
+        case GptOssTag::Return: return kGptOssReturnTok;
+        case GptOssTag::EndOfText: return kGptOssEndOfTextTok;
+    }
+    return {};
+}
+
+bool gptoss_json_array_contains_string(const json::Value* arr_v,
+                                       std::string_view target) noexcept {
+    if (arr_v == nullptr || !arr_v->is_array()) return false;
+    for (const auto& elem : *arr_v->as_array()) {
+        if (const std::string* s = elem.as_string(); s != nullptr && *s == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gptoss_is_truthy_bool(const json::Value* v) noexcept {
+    return v != nullptr && v->as_bool() != nullptr && *v->as_bool();
+}
+
+std::string_view gptoss_get_string(const json::Value* v) noexcept {
+    return (v != nullptr && v->as_string() != nullptr) ? std::string_view(*v->as_string())
+                                                        : std::string_view{};
+}
+
+// Render a JSON Schema property into TypeScript type syntax matching chat_template.jinja.
+std::string gptoss_render_typescript_type(const json::Value& param_spec, int depth = 0) {
+    if (depth > 16 || !param_spec.is_object()) {
+        return "any";
+    }
+
+    const json::Value* type_v = param_spec.find("type");
+    const std::string_view type_str = gptoss_get_string(type_v);
+
+    if (type_str == "array") {
+        std::string out;
+        const json::Value* items = param_spec.find("items");
+        if (items != nullptr && items->is_object()) {
+            const std::string_view item_type = gptoss_get_string(items->find("type"));
+            if (item_type == "string") {
+                out = "string[]";
+            } else if (item_type == "number" || item_type == "integer") {
+                out = "number[]";
+            } else if (item_type == "boolean") {
+                out = "boolean[]";
+            } else {
+                const std::string inner = gptoss_render_typescript_type(*items, depth + 1);
+                if (inner == "object | object" || inner.size() > 50) {
+                    out = "any[]";
+                } else {
+                    out = inner + "[]";
+                }
+            }
+        } else {
+            out = "any[]";
+        }
+        if (gptoss_is_truthy_bool(param_spec.find("nullable"))) {
+            out.append(" | null");
+        }
+        return out;
+    }
+
+    if (type_v != nullptr && type_v->is_array() && !type_v->as_array()->empty()) {
+        const auto& arr = *type_v->as_array();
+        std::string out;
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.append(" | ");
+            if (const std::string* s = arr[i].as_string()) {
+                out.append(*s);
+            } else {
+                out.append(json::dump(arr[i], /*spaced=*/false));
+            }
+        }
+        return out;
+    }
+
+    if (const json::Value* one_of = param_spec.find("oneOf");
+        one_of != nullptr && one_of->is_array() && !one_of->as_array()->empty()) {
+        const auto& variants = *one_of->as_array();
+        bool has_object_variants = false;
+        for (const auto& variant : variants) {
+            if (variant.is_object() && gptoss_get_string(variant.find("type")) == "object") {
+                has_object_variants = true;
+                break;
+            }
+        }
+        if (has_object_variants && variants.size() > 1) {
+            return "any";
+        }
+        std::string out;
+        for (size_t i = 0; i < variants.size(); ++i) {
+            const auto& variant = variants[i];
+            out.append(gptoss_render_typescript_type(variant, depth + 1));
+            if (variant.is_object()) {
+                const std::string_view desc = gptoss_get_string(variant.find("description"));
+                if (!desc.empty()) {
+                    out.append("// ");
+                    out.append(desc);
+                }
+                if (const json::Value* def = variant.find("default"); def != nullptr) {
+                    out.append(" // default: ");
+                    out.append(json::dump(*def, /*spaced=*/true));
+                }
+            }
+            if (i + 1 < variants.size()) {
+                out.append(" | ");
+            }
+        }
+        return out;
+    }
+
+    if (type_str == "string") {
+        if (const json::Value* enum_v = param_spec.find("enum");
+            enum_v != nullptr && enum_v->is_array() && !enum_v->as_array()->empty()) {
+            const auto& vals = *enum_v->as_array();
+            std::string out;
+            out.push_back('"');
+            for (size_t i = 0; i < vals.size(); ++i) {
+                if (i > 0) out.append("\" | \"");
+                if (const std::string* s = vals[i].as_string()) {
+                    out.append(*s);
+                } else {
+                    out.append(json::dump(vals[i], /*spaced=*/false));
+                }
+            }
+            out.push_back('"');
+            return out;
+        }
+        std::string out = "string";
+        if (gptoss_is_truthy_bool(param_spec.find("nullable"))) {
+            out.append(" | null");
+        }
+        return out;
+    }
+
+    if (type_str == "number" || type_str == "integer") {
+        return "number";
+    }
+    if (type_str == "boolean") {
+        return "boolean";
+    }
+    if (type_str == "object") {
+        const json::Value* props = param_spec.find("properties");
+        if (props != nullptr && props->is_object() && !props->as_object()->empty()) {
+            const json::Value* required = param_spec.find("required");
+            const auto& prop_list = *props->as_object();
+            std::string out = "{\n";
+            for (size_t i = 0; i < prop_list.size(); ++i) {
+                const auto& [prop_name, prop_spec] = prop_list[i];
+                out.append(prop_name);
+                if (!gptoss_json_array_contains_string(required, prop_name)) {
+                    out.push_back('?');
+                }
+                out.append(": ");
+                out.append(gptoss_render_typescript_type(prop_spec, depth + 1));
+                if (i + 1 < prop_list.size()) {
+                    out.append(", ");
+                }
+            }
+            out.push_back('}');
+            return out;
+        }
+        return "object";
+    }
+
+    return "any";
+}
+
+// Render TypeScript `namespace functions { ... }` declarations matching chat_template.jinja.
+std::string gptoss_render_tool_namespace(std::string_view namespace_name,
+                                         std::span<const ToolDefinition> tools) {
+    std::string out;
+    out.reserve(256 + tools.size() * 192);
+    out.append("## ");
+    out.append(namespace_name);
+    out.append("\n\nnamespace ");
+    out.append(namespace_name);
+    out.append(" {\n\n");
+
+    for (const auto& tool : tools) {
+        json::Value root;
+        const bool parsed = json::parse(tool.raw_json, root) && root.is_object();
+        const json::Value* fn = nullptr;
+        json::Value fallback;
+        if (parsed) {
+            fn = root.find("function");
+            if (fn == nullptr || !fn->is_object()) {
+                fn = &root;
+            }
+        } else {
+            json::Value::Object obj;
+            obj.emplace_back("name", json::Value(tool.name));
+            fallback = json::Value(std::move(obj));
+            fn = &fallback;
+        }
+
+        std::string_view fn_name = gptoss_get_string(fn->find("name"));
+        if (fn_name.empty()) {
+            fn_name = tool.name;
+        }
+        const std::string_view fn_desc = gptoss_get_string(fn->find("description"));
+
+        out.append("// ");
+        out.append(fn_desc);
+        out.push_back('\n');
+        out.append("type ");
+        out.append(fn_name);
+        out.append(" = ");
+
+        const json::Value* params = fn->find("parameters");
+        const json::Value* props =
+            (params != nullptr && params->is_object()) ? params->find("properties") : nullptr;
+        if (props != nullptr && props->is_object() && !props->as_object()->empty()) {
+            const json::Value* required = params->find("required");
+            out.append("(_: {\n");
+            for (const auto& [param_name, param_spec] : *props->as_object()) {
+                if (param_spec.is_object()) {
+                    const std::string_view pdesc = gptoss_get_string(param_spec.find("description"));
+                    if (!pdesc.empty()) {
+                        out.append("// ");
+                        out.append(pdesc);
+                        out.push_back('\n');
+                    }
+                }
+                out.append(param_name);
+                if (!gptoss_json_array_contains_string(required, param_name)) {
+                    out.push_back('?');
+                }
+                out.append(": ");
+                out.append(gptoss_render_typescript_type(param_spec));
+                if (param_spec.is_object()) {
+                    if (const json::Value* def = param_spec.find("default"); def != nullptr) {
+                        const json::Value* enum_v = param_spec.find("enum");
+                        const json::Value* one_of = param_spec.find("oneOf");
+                        const bool has_enum =
+                            enum_v != nullptr && enum_v->is_array() && !enum_v->as_array()->empty();
+                        const bool has_one_of =
+                            one_of != nullptr && one_of->is_array() && !one_of->as_array()->empty();
+                        if (has_enum) {
+                            out.append(", // default: ");
+                            if (const std::string* ds = def->as_string()) {
+                                out.append(*ds);
+                            } else {
+                                out.append(json::dump(*def, /*spaced=*/true));
+                            }
+                        } else if (has_one_of) {
+                            out.append("// default: ");
+                            if (const std::string* ds = def->as_string()) {
+                                out.append(*ds);
+                            } else {
+                                out.append(json::dump(*def, /*spaced=*/true));
+                            }
+                        } else {
+                            out.append(", // default: ");
+                            out.append(json::dump(*def, /*spaced=*/true));
+                        }
+                    }
+                }
+                out.append(",\n");
+            }
+            out.append("}) => any;\n\n");
+        } else {
+            out.append("() => any;\n\n");
+        }
+    }
+
+    out.append("} // namespace ");
+    out.append(namespace_name);
+    return out;
+}
+
+std::string gptoss_format_tool_args(std::string_view raw_args) {
+    const std::string_view trimmed = trim_ascii_ws(raw_args);
+    if (trimmed.empty()) {
+        return "{}";
+    }
+    json::Value parsed;
+    if (json::parse(trimmed, parsed)) {
+        return std::string(trimmed);
+    }
+    return mg_json_quote_str(raw_args);
+}
+
+std::string gptoss_resolve_tool_name(const std::vector<ChatMessage>& messages,
+                                     size_t msg_idx,
+                                     const ChatMessage& tm,
+                                     const std::string& last_tool_call_name) {
+    if (!tm.tool_call_id.empty()) {
+        // When a preceding assistant message made parallel calls, match by tool_call_id first.
+        for (size_t k = msg_idx; k > 0; --k) {
+            const ChatMessage& prev = messages[k - 1];
+            if (prev.role == "assistant") {
+                if (prev.tool_calls.size() > 1) {
+                    for (const auto& tc : prev.tool_calls) {
+                        if (tc.id == tm.tool_call_id && !tc.name.empty()) {
+                            return tc.name;
+                        }
+                    }
+                }
+                break;
+            }
+            if (prev.role != "tool") {
+                break;
+            }
+        }
+    }
+    if (!last_tool_call_name.empty()) {
+        return last_tool_call_name;
+    }
+    if (!tm.name.empty()) {
+        return tm.name;
+    }
+    if (!tm.tool_call_id.empty()) {
+        for (size_t k = msg_idx; k > 0; --k) {
+            for (const auto& tc : messages[k - 1].tool_calls) {
+                if (tc.id == tm.tool_call_id && !tc.name.empty()) {
+                    return tc.name;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+// Shared GPT-OSS Harmony chat template visitor used by both text rendering and
+// anti-injection token encoding so both paths stay byte-for-byte identical.
+template <typename EmitTagFn, typename EmitTextFn>
+void visit_gptoss_chat_template(const ChatCompletionRequest& req,
+                                std::span<const ToolDefinition> active_tools,
+                                const GptOssTemplateOptions& opts,
+                                EmitTagFn&& emit_tag_raw,
+                                EmitTextFn&& emit_text_raw) {
+    std::string text_buf;
+    text_buf.reserve(512);
+
+    auto flush_text = [&]() {
+        if (!text_buf.empty()) {
+            emit_text_raw(std::string_view(text_buf));
+            text_buf.clear();
+        }
+    };
+    auto emit_tag = [&](GptOssTag tag) {
+        flush_text();
+        emit_tag_raw(tag);
+    };
+    auto append_text = [&](std::string_view sv) {
+        if (!sv.empty()) {
+            text_buf.append(sv);
+        }
+    };
+
+    const std::string_view identity =
+        opts.model_identity.empty() ? kGptOssDefaultIdentity
+                                    : std::string_view(opts.model_identity);
+    const std::string_view cutoff =
+        opts.cutoff_date.empty() ? kGptOssDefaultCutoff : std::string_view(opts.cutoff_date);
+    const std::string_view effort =
+        resolve_gptoss_reasoning_effort(req.reasoning_effort, req.enable_thinking);
+
+    // 1. System message.
+    emit_tag(GptOssTag::Start);
+    append_text("system");
+    emit_tag(GptOssTag::Message);
+    append_text(identity);
+    append_text("\nKnowledge cutoff: ");
+    append_text(cutoff);
+    append_text("\n");
+    if (!opts.omit_current_date) {
+        const std::string cdate =
+            opts.current_date.empty() ? format_today_utc_or_local() : opts.current_date;
+        if (!cdate.empty()) {
+            append_text("Current date: ");
+            append_text(cdate);
+            append_text("\n\n");
+        }
+    }
+    append_text("Reasoning: ");
+    append_text(effort);
+    append_text("\n\n");
+    append_text(
+        "# Valid channels: analysis, commentary, final. Channel must be included for every message.");
+    if (!active_tools.empty()) {
+        append_text("\nCalls to these tools must go to the commentary channel: 'functions'.");
+    }
+    emit_tag(GptOssTag::End);
+
+    // 2. Leading developer/system message and optional tool declarations.
+    std::string_view developer_message;
+    size_t loop_start = 0;
+    if (!req.messages.empty() &&
+        (req.messages[0].role == "developer" || req.messages[0].role == "system")) {
+        developer_message = req.messages[0].content;
+        loop_start = 1;
+    }
+
+    if (!developer_message.empty() || !active_tools.empty()) {
+        emit_tag(GptOssTag::Start);
+        append_text("developer");
+        emit_tag(GptOssTag::Message);
+        if (!developer_message.empty()) {
+            append_text("# Instructions\n\n");
+            append_text(developer_message);
+            append_text("\n\n");
+        }
+        if (!active_tools.empty()) {
+            append_text("# Tools\n\n");
+            append_text(gptoss_render_tool_namespace("functions", active_tools));
+        }
+        emit_tag(GptOssTag::End);
+    }
+
+    // 3. Remaining conversation messages.
+    std::string last_tool_call_name;
+    const size_t n = req.messages.size();
+    for (size_t i = loop_start; i < n; ++i) {
+        const ChatMessage& m = req.messages[i];
+        const bool is_last = (i + 1 == n);
+
+        if (m.role == "assistant") {
+            if (!m.tool_calls.empty()) {
+                bool future_final_found = false;
+                for (size_t j = i + 1; j < n; ++j) {
+                    if (req.messages[j].role == "assistant" &&
+                        req.messages[j].tool_calls.empty()) {
+                        future_final_found = true;
+                        break;
+                    }
+                }
+                const std::string_view analysis =
+                    !m.reasoning_content.empty() ? std::string_view(m.reasoning_content)
+                                                 : std::string_view(m.content);
+                if (!analysis.empty() && !future_final_found) {
+                    emit_tag(GptOssTag::Start);
+                    append_text("assistant");
+                    emit_tag(GptOssTag::Channel);
+                    append_text("analysis");
+                    emit_tag(GptOssTag::Message);
+                    append_text(analysis);
+                    emit_tag(GptOssTag::End);
+                }
+                for (const auto& tc : m.tool_calls) {
+                    emit_tag(GptOssTag::Start);
+                    append_text("assistant to=functions.");
+                    append_text(tc.name);
+                    emit_tag(GptOssTag::Channel);
+                    append_text("commentary json");
+                    emit_tag(GptOssTag::Message);
+                    append_text(gptoss_format_tool_args(tc.arguments));
+                    emit_tag(GptOssTag::Call);
+                    last_tool_call_name = tc.name;
+                }
+            } else if (is_last && !opts.add_generation_prompt) {
+                if (!m.reasoning_content.empty()) {
+                    emit_tag(GptOssTag::Start);
+                    append_text("assistant");
+                    emit_tag(GptOssTag::Channel);
+                    append_text("analysis");
+                    emit_tag(GptOssTag::Message);
+                    append_text(m.reasoning_content);
+                    emit_tag(GptOssTag::End);
+                }
+                emit_tag(GptOssTag::Start);
+                append_text("assistant");
+                emit_tag(GptOssTag::Channel);
+                append_text("final");
+                emit_tag(GptOssTag::Message);
+                append_text(m.content);
+                emit_tag(GptOssTag::Return);
+                last_tool_call_name.clear();
+            } else {
+                emit_tag(GptOssTag::Start);
+                append_text("assistant");
+                emit_tag(GptOssTag::Channel);
+                append_text("final");
+                emit_tag(GptOssTag::Message);
+                append_text(m.content);
+                emit_tag(GptOssTag::End);
+                last_tool_call_name.clear();
+            }
+        } else if (m.role == "tool") {
+            const std::string tool_name =
+                gptoss_resolve_tool_name(req.messages, i, m, last_tool_call_name);
+            emit_tag(GptOssTag::Start);
+            append_text("functions.");
+            append_text(tool_name);
+            append_text(" to=assistant");
+            emit_tag(GptOssTag::Channel);
+            append_text("commentary");
+            emit_tag(GptOssTag::Message);
+            append_text(mg_json_quote_str(m.content));
+            emit_tag(GptOssTag::End);
+        } else if (m.role == "user") {
+            emit_tag(GptOssTag::Start);
+            append_text("user");
+            emit_tag(GptOssTag::Message);
+            append_text(m.content);
+            emit_tag(GptOssTag::End);
+        }
+    }
+
+    // 4. Generation prompt.
+    if (opts.add_generation_prompt) {
+        emit_tag(GptOssTag::Start);
+        append_text("assistant");
+    }
+
+    flush_text();
+}
+
+// -----------------------------------------------------------------------------
+// GPT-OSS Harmony streaming output parser
+// -----------------------------------------------------------------------------
+
+class GptOssHarmonyStreamParser final : public IChatStreamParser {
+public:
+    struct TokenIds {
+        int64_t start = kGptOssDefaultStartId;
+        int64_t channel = kGptOssDefaultChannelId;
+        int64_t message = kGptOssDefaultMessageId;
+        int64_t end = kGptOssDefaultEndId;
+        int64_t constrain = kGptOssDefaultConstrainId;
+        int64_t call = kGptOssDefaultCallId;
+        int64_t return_tok = kGptOssDefaultReturnId;
+        int64_t endoftext = kGptOssDefaultEndOfTextId;
+    };
+
+    GptOssHarmonyStreamParser(std::unique_ptr<IDecodeStream> stream,
+                              const std::vector<ToolDefinition>& active_tools,
+                              uint64_t call_group_id,
+                              TokenIds ids)
+        : stream_(std::move(stream)),
+          active_tools_(active_tools),
+          call_group_id_(call_group_id),
+          ids_(ids) {
+        chunk_.reserve(64);
+        scan_buf_.reserve(64);
+        pre_channel_buf_.reserve(64);
+        channel_buf_.reserve(64);
+        tool_buf_.reserve(256);
+    }
+
+    bool push_token(int32_t token_id, const EventFn& emit) override {
+        const int64_t id = static_cast<int64_t>(token_id);
+
+        if (auto tag = match_special_token(id); tag.has_value()) {
+            // Flush any pending multi-byte UTF-8 fragment and buffered scan bytes
+            // belonging to the segment before this structural boundary.
+            chunk_.clear();
+            stream_->flush_into(chunk_);
+            stream_->reset();
+            if (!chunk_.empty() || !scan_buf_.empty()) {
+                if (!feed_decoded_text(chunk_, /*flush_all=*/true, emit)) {
+                    return false;
+                }
+            }
+            return handle_tag(*tag, emit);
+        }
+
+        chunk_.clear();
+        stream_->step_into(id, chunk_);
+        if (chunk_.empty()) {
+            return true;
+        }
+        return feed_decoded_text(chunk_, /*flush_all=*/false, emit);
+    }
+
+    void flush(const EventFn& emit) override {
+        if (flushed_) return;
+        flushed_ = true;
+
+        chunk_.clear();
+        stream_->flush_into(chunk_);
+        stream_->reset();
+        if (!chunk_.empty() || !scan_buf_.empty()) {
+            (void)feed_decoded_text(chunk_, /*flush_all=*/true, emit);
+        }
+
+        if (state_ == State::ExpectPreChannel) {
+            if (!pre_channel_buf_.empty() && !saw_start_token_in_segment_) {
+                std::string pending = std::move(pre_channel_buf_);
+                pre_channel_buf_.clear();
+                state_ = State::InBody;
+                body_mode_ = BodyMode::FallbackContent;
+                (void)emit_content(pending, emit);
+            }
+            pre_channel_buf_.clear();
+            return;
+        }
+
+        if (state_ == State::InBody && body_mode_ == BodyMode::ToolCall) {
+            (void)finalize_tool_call(/*closed_by_tag=*/false, emit);
+        }
+    }
+
+    [[nodiscard]] const std::string& content_text() const noexcept override { return content_; }
+    [[nodiscard]] const std::string& reasoning_text() const noexcept override { return reasoning_; }
+    [[nodiscard]] const std::vector<ToolCall>& tool_calls() const noexcept override { return tool_calls_; }
+    [[nodiscard]] size_t tool_parse_failures() const noexcept override { return tool_parse_fail_; }
+    [[nodiscard]] bool has_unclosed_tool_call() const noexcept override { return unclosed_tool_; }
+
+private:
+    enum class State : uint8_t {
+        ExpectPreChannel,
+        InChannelHeader,
+        InConstrain,
+        InBody,
+    };
+
+    enum class BodyMode : uint8_t {
+        FallbackContent,
+        Reasoning,
+        Content,
+        ToolCall,
+    };
+
+    struct LiteralTagEntry {
+        std::string_view text;
+        GptOssTag tag;
+    };
+
+    static constexpr LiteralTagEntry kLiteralTags[] = {
+        {kGptOssStartTok, GptOssTag::Start},
+        {kGptOssChannelTok, GptOssTag::Channel},
+        {kGptOssMessageTok, GptOssTag::Message},
+        {kGptOssEndTok, GptOssTag::End},
+        {kGptOssConstrainTok, GptOssTag::Constrain},
+        {kGptOssCallTok, GptOssTag::Call},
+        {kGptOssReturnTok, GptOssTag::Return},
+        {kGptOssEndOfTextTok, GptOssTag::EndOfText},
+    };
+
+    [[nodiscard]] std::optional<GptOssTag> match_special_token(int64_t id) const noexcept {
+        if (ids_.start >= 0 && id == ids_.start) return GptOssTag::Start;
+        if (ids_.channel >= 0 && id == ids_.channel) return GptOssTag::Channel;
+        if (ids_.message >= 0 && id == ids_.message) return GptOssTag::Message;
+        if (ids_.end >= 0 && id == ids_.end) return GptOssTag::End;
+        if (ids_.constrain >= 0 && id == ids_.constrain) return GptOssTag::Constrain;
+        if (ids_.call >= 0 && id == ids_.call) return GptOssTag::Call;
+        if (ids_.return_tok >= 0 && id == ids_.return_tok) return GptOssTag::Return;
+        if (ids_.endoftext >= 0 && id == ids_.endoftext) return GptOssTag::EndOfText;
+        return std::nullopt;
+    }
+
+    static bool is_horiz_ws(char c) noexcept {
+        return c == ' ' || c == '\t';
+    }
+
+    // Return true if `s` could still be a valid pre-<|channel|> Harmony header
+    // (optional role "assistant" and/or recipient "to=<target>") with no newlines.
+    static bool could_be_pre_channel_header(std::string_view s) noexcept {
+        if (s.size() > 160) return false;
+        for (char c : s) {
+            if (c == '\n' || c == '\r') return false;
+        }
+        while (!s.empty() && is_horiz_ws(s.front())) {
+            s.remove_prefix(1);
+        }
+        if (s.empty()) return true;
+
+        auto check_to_prefix = [](std::string_view rem) noexcept -> bool {
+            if (rem.empty()) return true;
+            if (rem.size() < 3) {
+                return std::string_view("to=").starts_with(rem);
+            }
+            if (!rem.starts_with("to=")) return false;
+            rem.remove_prefix(3);
+            // Allow recipient token followed by optional trailing horizontal whitespace only.
+            size_t i = 0;
+            while (i < rem.size() && !is_horiz_ws(rem[i])) ++i;
+            while (i < rem.size() && is_horiz_ws(rem[i])) ++i;
+            return i == rem.size();
+        };
+
+        constexpr std::string_view kAssistant = "assistant";
+        if (s.size() < kAssistant.size()) {
+            if (kAssistant.starts_with(s)) return true;
+            return check_to_prefix(s);
+        }
+        if (s.starts_with(kAssistant)) {
+            std::string_view after = s.substr(kAssistant.size());
+            if (after.empty()) return true;
+            if (!is_horiz_ws(after.front())) return false;
+            while (!after.empty() && is_horiz_ws(after.front())) {
+                after.remove_prefix(1);
+            }
+            return check_to_prefix(after);
+        }
+        return check_to_prefix(s);
+    }
+
+    static std::string_view extract_recipient_token(std::string_view text) noexcept {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            while (pos < text.size() &&
+                   std::isspace(static_cast<unsigned char>(text[pos]))) {
+                ++pos;
+            }
+            if (pos >= text.size()) break;
+            const size_t tok_start = pos;
+            while (pos < text.size() &&
+                   !std::isspace(static_cast<unsigned char>(text[pos]))) {
+                ++pos;
+            }
+            const std::string_view tok = text.substr(tok_start, pos - tok_start);
+            if (tok.starts_with("to=") && tok.size() > 3) {
+                return tok.substr(3);
+            }
+        }
+        return {};
+    }
+
+    [[nodiscard]] bool matches_active_tool_name(std::string_view name) const noexcept {
+        for (const auto& t : active_tools_) {
+            if (t.name == name) return true;
+        }
+        return false;
+    }
+
+    bool emit_reasoning(std::string_view text, const EventFn& emit) {
+        if (text.empty()) return true;
+        reasoning_.append(text);
+        return !emit || emit(ChatStreamEvent{.reasoning_delta = text});
+    }
+
+    bool emit_content(std::string_view text, const EventFn& emit) {
+        if (text.empty()) return true;
+        content_.append(text);
+        return !emit || emit(ChatStreamEvent{.content_delta = text});
+    }
+
+    void reset_for_next_header(bool saw_start_token) {
+        pre_channel_buf_.clear();
+        channel_buf_.clear();
+        constrain_buf_.clear();
+        tool_buf_.clear();
+        current_tool_name_.clear();
+        state_ = State::ExpectPreChannel;
+        body_mode_ = BodyMode::Content;
+        saw_start_token_in_segment_ = saw_start_token;
+    }
+
+    void enter_body_from_header() {
+        const std::string_view ch_trimmed = trim_ascii_ws(channel_buf_);
+        size_t ch_end = 0;
+        while (ch_end < ch_trimmed.size() &&
+               !std::isspace(static_cast<unsigned char>(ch_trimmed[ch_end]))) {
+            ++ch_end;
+        }
+        const std::string_view channel = ch_trimmed.substr(0, ch_end);
+        const std::string_view ch_rest = ch_trimmed.substr(ch_end);
+
+        std::string_view recipient = extract_recipient_token(pre_channel_buf_);
+        if (recipient.empty()) {
+            recipient = extract_recipient_token(ch_rest);
+        }
+
+        current_tool_name_.clear();
+        tool_buf_.clear();
+        state_ = State::InBody;
+
+        if (channel == "analysis") {
+            body_mode_ = BodyMode::Reasoning;
+        } else if (channel == "commentary") {
+            if (recipient.starts_with("functions.") && recipient.size() > 10) {
+                current_tool_name_.assign(recipient.substr(10));
+                body_mode_ = BodyMode::ToolCall;
+            } else if (!recipient.empty() && recipient != "assistant" && recipient != "user" &&
+                       matches_active_tool_name(recipient)) {
+                current_tool_name_.assign(recipient);
+                body_mode_ = BodyMode::ToolCall;
+            } else {
+                body_mode_ = BodyMode::Content;
+            }
+        } else {
+            body_mode_ = BodyMode::Content;
+        }
+
+        pre_channel_buf_.clear();
+        channel_buf_.clear();
+        constrain_buf_.clear();
+    }
+
+    void coerce_json_args_inplace(json::Value& parsed, std::string_view fn_name) const {
+        if (!parsed.is_object()) return;
+        const std::unordered_map<std::string, std::string>* param_types = nullptr;
+        for (const auto& t : active_tools_) {
+            if (t.name == fn_name) {
+                param_types = &t.param_types;
+                break;
+            }
+        }
+        if (param_types == nullptr || param_types->empty()) return;
+
+        auto* obj = parsed.as_object();
+        if (obj == nullptr) return;
+        for (auto& [k, v] : *obj) {
+            const auto it = param_types->find(k);
+            if (it == param_types->end()) continue;
+            const std::string_view kind = it->second;
+            if (const std::string* sv = v.as_string(); sv != nullptr && kind != "string") {
+                v = mg_coerce_param_value(*sv, kind);
+            } else if (kind == "integer" && v.is_double()) {
+                const double dv = *v.as_double();
+                if (std::isfinite(dv) && std::trunc(dv) == dv &&
+                    dv >= static_cast<double>(std::numeric_limits<int64_t>::min()) &&
+                    dv <= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+                    v = json::Value(static_cast<int64_t>(dv));
+                }
+            }
+        }
+    }
+
+    bool finalize_tool_call(bool closed_by_tag, const EventFn& emit) {
+        std::string raw_buf = std::move(tool_buf_);
+        std::string fn_name = std::move(current_tool_name_);
+        tool_buf_.clear();
+        current_tool_name_.clear();
+
+        const std::string_view trimmed = trim_ascii_ws(raw_buf);
+        json::Value parsed;
+        bool valid_object = false;
+        if (trimmed.empty() && closed_by_tag && !fn_name.empty()) {
+            parsed = json::Value::make_object();
+            valid_object = true;
+        } else if (!trimmed.empty() && json::parse(trimmed, parsed) && parsed.is_object()) {
+            valid_object = true;
+        }
+
+        if (valid_object && !fn_name.empty()) {
+            coerce_json_args_inplace(parsed, fn_name);
+            ToolCall tc{};
+            const size_t idx = tool_calls_.size();
+            tc.id = "call_" + std::to_string(call_group_id_) + "_" + std::to_string(idx);
+            tc.type = "function";
+            tc.name = std::move(fn_name);
+            tc.arguments = json::dump(parsed, /*spaced=*/false);
+            tool_calls_.push_back(std::move(tc));
+            return !emit || emit(ChatStreamEvent{.tool_call = &tool_calls_.back(),
+                                                 .tool_call_index = idx});
+        }
+
+        if (!closed_by_tag) {
+            unclosed_tool_ = true;
+        }
+        ++tool_parse_fail_;
+        return emit_content(raw_buf, emit);
+    }
+
+    bool handle_tag(GptOssTag tag, const EventFn& emit) {
+        switch (tag) {
+            case GptOssTag::Start: {
+                if (state_ == State::InBody && body_mode_ == BodyMode::ToolCall) {
+                    if (!finalize_tool_call(/*closed_by_tag=*/true, emit)) return false;
+                }
+                reset_for_next_header(/*saw_start_token=*/true);
+                return true;
+            }
+            case GptOssTag::Channel: {
+                if (state_ == State::InBody && body_mode_ == BodyMode::ToolCall) {
+                    if (!finalize_tool_call(/*closed_by_tag=*/true, emit)) return false;
+                    pre_channel_buf_.clear();
+                } else if (state_ == State::InBody) {
+                    pre_channel_buf_.clear();
+                }
+                channel_buf_.clear();
+                constrain_buf_.clear();
+                state_ = State::InChannelHeader;
+                return true;
+            }
+            case GptOssTag::Constrain: {
+                if (state_ == State::InChannelHeader) {
+                    constrain_buf_.clear();
+                    state_ = State::InConstrain;
+                }
+                return true;
+            }
+            case GptOssTag::Message: {
+                if (state_ == State::InChannelHeader || state_ == State::InConstrain) {
+                    enter_body_from_header();
+                } else if (state_ == State::ExpectPreChannel) {
+                    // Message token arrived without an explicit channel; emit as content.
+                    pre_channel_buf_.clear();
+                    channel_buf_.clear();
+                    constrain_buf_.clear();
+                    state_ = State::InBody;
+                    body_mode_ = BodyMode::Content;
+                }
+                return true;
+            }
+            case GptOssTag::Call:
+            case GptOssTag::End:
+            case GptOssTag::Return:
+            case GptOssTag::EndOfText: {
+                if (state_ == State::InBody && body_mode_ == BodyMode::ToolCall) {
+                    if (!finalize_tool_call(/*closed_by_tag=*/true, emit)) return false;
+                }
+                reset_for_next_header(/*saw_start_token=*/false);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    bool feed_plain_segment(std::string_view text, const EventFn& emit) {
+        if (text.empty()) return true;
+
+        if (state_ == State::ExpectPreChannel) {
+            pre_channel_buf_.append(text);
+            if (!could_be_pre_channel_header(pre_channel_buf_)) {
+                std::string pending = std::move(pre_channel_buf_);
+                pre_channel_buf_.clear();
+                state_ = State::InBody;
+                body_mode_ = BodyMode::FallbackContent;
+                return emit_content(pending, emit);
+            }
+            return true;
+        }
+
+        if (state_ == State::InChannelHeader) {
+            channel_buf_.append(text);
+            if (channel_buf_.find('\n') != std::string::npos || channel_buf_.size() > 256) {
+                std::string pending = std::move(channel_buf_);
+                channel_buf_.clear();
+                pre_channel_buf_.clear();
+                state_ = State::InBody;
+                body_mode_ = BodyMode::FallbackContent;
+                return emit_content(pending, emit);
+            }
+            return true;
+        }
+
+        if (state_ == State::InConstrain) {
+            constrain_buf_.append(text);
+            if (constrain_buf_.find('\n') != std::string::npos || constrain_buf_.size() > 64) {
+                std::string pending = std::move(constrain_buf_);
+                constrain_buf_.clear();
+                state_ = State::InBody;
+                body_mode_ = BodyMode::FallbackContent;
+                return emit_content(pending, emit);
+            }
+            return true;
+        }
+
+        // State::InBody
+        switch (body_mode_) {
+            case BodyMode::Reasoning:
+                return emit_reasoning(text, emit);
+            case BodyMode::ToolCall:
+                tool_buf_.append(text);
+                return true;
+            case BodyMode::Content:
+            case BodyMode::FallbackContent:
+                return emit_content(text, emit);
+        }
+        return true;
+    }
+
+    // Scan decoded UTF-8 text for literal Harmony structural tags while holding back
+    // incomplete tag prefixes so structural tags never leak into visible text.
+    bool feed_decoded_text(std::string_view text, bool flush_all, const EventFn& emit) {
+        scan_buf_.append(text);
+        while (!scan_buf_.empty()) {
+            const size_t pos = scan_buf_.find("<|");
+            if (pos == std::string::npos) {
+                if (!flush_all && scan_buf_.back() == '<') {
+                    if (scan_buf_.size() > 1) {
+                        const std::string_view safe(scan_buf_.data(), scan_buf_.size() - 1);
+                        if (!feed_plain_segment(safe, emit)) {
+                            scan_buf_.clear();
+                            return false;
+                        }
+                        scan_buf_.erase(0, scan_buf_.size() - 1);
+                    }
+                    break;
+                }
+                std::string pending = std::move(scan_buf_);
+                scan_buf_.clear();
+                return feed_plain_segment(pending, emit);
+            }
+
+            if (pos > 0) {
+                const std::string_view prefix(scan_buf_.data(), pos);
+                if (!feed_plain_segment(prefix, emit)) {
+                    scan_buf_.clear();
+                    return false;
+                }
+                scan_buf_.erase(0, pos);
+            }
+
+            // scan_buf_ now starts with "<|". Check for a full Harmony tag match or strict prefix.
+            bool matched_full = false;
+            bool is_partial_prefix = false;
+            for (const auto& entry : kLiteralTags) {
+                if (std::string_view(scan_buf_).starts_with(entry.text)) {
+                    scan_buf_.erase(0, entry.text.size());
+                    if (!handle_tag(entry.tag, emit)) {
+                        scan_buf_.clear();
+                        return false;
+                    }
+                    matched_full = true;
+                    break;
+                }
+                if (entry.text.starts_with(scan_buf_)) {
+                    is_partial_prefix = true;
+                }
+            }
+            if (matched_full) {
+                continue;
+            }
+            if (is_partial_prefix) {
+                if (!flush_all) {
+                    break;
+                }
+                std::string pending = std::move(scan_buf_);
+                scan_buf_.clear();
+                return feed_plain_segment(pending, emit);
+            }
+
+            // "<|" cannot match any Harmony structural tag; consume the two bytes as plain text.
+            if (!feed_plain_segment("<|", emit)) {
+                scan_buf_.clear();
+                return false;
+            }
+            scan_buf_.erase(0, 2);
+        }
+        return true;
+    }
+
+    std::unique_ptr<IDecodeStream> stream_;
+    const std::vector<ToolDefinition>& active_tools_;
+    uint64_t call_group_id_ = 0;
+    TokenIds ids_;
+
+    State state_ = State::ExpectPreChannel;
+    BodyMode body_mode_ = BodyMode::Content;
+    bool saw_start_token_in_segment_ = false;
+    bool flushed_ = false;
+    bool unclosed_tool_ = false;
+    size_t tool_parse_fail_ = 0;
+
+    std::string chunk_;
+    std::string scan_buf_;
+    std::string pre_channel_buf_;
+    std::string channel_buf_;
+    std::string constrain_buf_;
+    std::string current_tool_name_;
+    std::string tool_buf_;
+    std::string content_;
+    std::string reasoning_;
+    std::vector<ToolCall> tool_calls_;
+};
+
+// -----------------------------------------------------------------------------
+// GPT-OSS ChatAdapter (model architecture GptOss, registered as "gpt_oss")
+// -----------------------------------------------------------------------------
+
+class GptOssChatAdapter final : public IChatTokenizerAdapter {
+public:
+    GptOssChatAdapter(ModelSpec spec, BpeTokenizer tok)
+        : tok_(std::move(tok)) {
+        auto resolve_id = [this](std::string_view token, int64_t fallback) -> int64_t {
+            const int64_t id = tok_.added_token_id(token);
+            return id >= 0 ? id : fallback;
+        };
+
+        endoftext_id_ = resolve_id(kGptOssEndOfTextTok, kGptOssDefaultEndOfTextId);
+        return_id_ = resolve_id(kGptOssReturnTok, kGptOssDefaultReturnId);
+        constrain_id_ = resolve_id(kGptOssConstrainTok, kGptOssDefaultConstrainId);
+        channel_id_ = resolve_id(kGptOssChannelTok, kGptOssDefaultChannelId);
+        start_id_ = resolve_id(kGptOssStartTok, kGptOssDefaultStartId);
+        end_id_ = resolve_id(kGptOssEndTok, kGptOssDefaultEndId);
+        message_id_ = resolve_id(kGptOssMessageTok, kGptOssDefaultMessageId);
+        call_id_ = resolve_id(kGptOssCallTok, kGptOssDefaultCallId);
+
+        // Stop tokens: <|return|> (200002), <|endoftext|> (199999), <|call|> (200012),
+        // plus any valid in-vocab EOS tokens declared in spec.eos_token_ids.
+        // <|end|> (200007) is not a stop token because it separates channels within a turn.
+        dedup_push_valid_stop(stop_ids_, return_id_);
+        dedup_push_valid_stop(stop_ids_, endoftext_id_);
+        dedup_push_valid_stop(stop_ids_, call_id_);
+        const size_t vocab_sz = tok_.vocab_size();
+        for (int32_t id : spec.eos_token_ids) {
+            if (id >= 0 && (vocab_sz == 0 || static_cast<size_t>(id) < vocab_sz)) {
+                dedup_push_valid_stop(stop_ids_, static_cast<int64_t>(id));
+            }
+        }
+    }
+
+    [[nodiscard]] std::string_view adapter_name() const noexcept override {
+        return "gpt_oss";
+    }
+
+    [[nodiscard]] ModelArchitecture architecture() const noexcept override {
+        return ModelArchitecture::GptOss;
+    }
+
+    [[nodiscard]] bool is_loaded() const noexcept override {
+        return tok_.is_loaded();
+    }
+
+    [[nodiscard]] size_t vocab_size() const noexcept override {
+        return tok_.vocab_size();
+    }
+
+    [[nodiscard]] size_t num_merges() const noexcept override {
+        return tok_.num_merges();
+    }
+
+    [[nodiscard]] std::vector<int32_t> stop_token_ids() const override {
+        return stop_ids_;
+    }
+
+    [[nodiscard]] bool is_eos_token(int64_t id) const noexcept override {
+        for (int32_t s : stop_ids_) {
+            if (static_cast<int64_t>(s) == id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] int64_t added_token_id(std::string_view token) const noexcept override {
+        return tok_.added_token_id(token);
+    }
+
+    void encode_into(std::string_view text,
+                     std::vector<int64_t>& out,
+                     bool parse_special) const override {
+        tok_.encode_into(text, out, parse_special);
+    }
+
+    void decode_into(std::span<const int64_t> ids,
+                     std::string& out,
+                     bool skip_special) const override {
+        tok_.decode_into(ids, out, skip_special);
+    }
+
+    [[nodiscard]] std::unique_ptr<IDecodeStream> make_decode_stream(
+        bool skip_special) const override {
+        return std::make_unique<BpeDecodeStream>(tok_, skip_special);
+    }
+
+    [[nodiscard]] std::string_view resolve_reasoning_effort(
+        const ChatCompletionRequest& req) const noexcept override {
+        return resolve_gptoss_reasoning_effort(req.reasoning_effort, req.enable_thinking);
+    }
+
+    [[nodiscard]] std::unique_ptr<IChatStreamParser> make_chat_stream_parser(
+        const std::vector<ToolDefinition>& active_tools,
+        std::string_view /*effective_effort*/,
+        uint64_t call_group_id) const override {
+        GptOssHarmonyStreamParser::TokenIds ids{
+            .start = start_id_,
+            .channel = channel_id_,
+            .message = message_id_,
+            .end = end_id_,
+            .constrain = constrain_id_,
+            .call = call_id_,
+            .return_tok = return_id_,
+            .endoftext = endoftext_id_,
+        };
+        return std::make_unique<GptOssHarmonyStreamParser>(
+            make_decode_stream(/*skip_special=*/true),
+            active_tools,
+            call_group_id,
+            ids);
+    }
+
+    void encode_cli_prompt(std::string_view system_prompt,
+                           bool has_system,
+                           std::string_view user_prompt,
+                           std::vector<int64_t>& out) const override {
+        out.clear();
+        if (!has_system) {
+            tok_.encode_into(user_prompt, out, /*parse_special=*/true);
+            return;
+        }
+        ChatCompletionRequest req{};
+        if (!system_prompt.empty()) {
+            req.messages.push_back(
+                ChatMessage{.role = "system", .content = std::string(system_prompt)});
+        }
+        req.messages.push_back(
+            ChatMessage{.role = "user", .content = std::string(user_prompt)});
+        std::vector<int32_t> ids;
+        encode_chat_request(req, ids, tok_.vocab_size());
+        out.reserve(ids.size());
+        for (int32_t id : ids) {
+            out.push_back(static_cast<int64_t>(id));
+        }
+    }
+
+    void encode_chat_request(const ChatCompletionRequest& req,
+                             std::vector<int32_t>& out_ids,
+                             size_t max_vocab) const override {
+        out_ids.clear();
+        const size_t tok_vocab = tok_.vocab_size();
+        const size_t vocab_limit = (max_vocab > 0) ? max_vocab : tok_vocab;
+        out_ids.reserve(256 + req.messages.size() * 96);
+
+        auto resolve_tag_id = [&](GptOssTag tag) noexcept -> int64_t {
+            switch (tag) {
+                case GptOssTag::Start: return start_id_;
+                case GptOssTag::Channel: return channel_id_;
+                case GptOssTag::Message: return message_id_;
+                case GptOssTag::End: return end_id_;
+                case GptOssTag::Constrain: return constrain_id_;
+                case GptOssTag::Call: return call_id_;
+                case GptOssTag::Return: return return_id_;
+                case GptOssTag::EndOfText: return endoftext_id_;
+            }
+            return -1;
+        };
+
+        // Structural Harmony tags become special token IDs directly; untrusted text
+        // bodies are always tokenized with parse_special=false to prevent tag injection.
+        auto emit_tag = [&](GptOssTag tag) {
+            const int64_t id = resolve_tag_id(tag);
+            if (id >= 0 && static_cast<uint64_t>(id) < static_cast<uint64_t>(vocab_limit)) {
+                out_ids.push_back(static_cast<int32_t>(id));
+            }
+        };
+
+        auto emit_plain_text = [&](std::string_view text) {
+            if (text.empty()) return;
+            const size_t start_idx = out_ids.size();
+            tok_.encode_into(text, out_ids, /*add_special=*/false);
+            clamp_encoded_tail(out_ids, start_idx, vocab_limit, tok_vocab);
+        };
+
+        std::vector<ToolDefinition> scratch_tools;
+        const std::span<const ToolDefinition> active_tools =
+            resolve_active_tools_for_req(req, scratch_tools);
+
+        GptOssTemplateOptions opts{};
+        visit_gptoss_chat_template(req, active_tools, opts, emit_tag, emit_plain_text);
+
+        if (out_ids.empty() && start_id_ >= 0 &&
+            static_cast<uint64_t>(start_id_) < static_cast<uint64_t>(vocab_limit)) {
+            out_ids.push_back(static_cast<int32_t>(start_id_));
+        }
+    }
+
+private:
+    BpeTokenizer tok_;
+    int64_t endoftext_id_ = kGptOssDefaultEndOfTextId;
+    int64_t return_id_ = kGptOssDefaultReturnId;
+    int64_t constrain_id_ = kGptOssDefaultConstrainId;
+    int64_t channel_id_ = kGptOssDefaultChannelId;
+    int64_t start_id_ = kGptOssDefaultStartId;
+    int64_t end_id_ = kGptOssDefaultEndId;
+    int64_t message_id_ = kGptOssDefaultMessageId;
+    int64_t call_id_ = kGptOssDefaultCallId;
+    std::vector<int32_t> stop_ids_;
+};
+
 class GenericBpeChatAdapter final : public IChatTokenizerAdapter {
 public:
     GenericBpeChatAdapter(ModelSpec spec, BpeTokenizer tok)
@@ -3212,6 +4514,17 @@ std::unique_ptr<IChatTokenizerAdapter> make_hy41_adapter(
         return nullptr;
     }
     return std::make_unique<Hy41ChatAdapter>(spec, std::move(tok));
+}
+
+std::unique_ptr<IChatTokenizerAdapter> make_gptoss_adapter(
+    const ModelSpec& spec,
+    const std::filesystem::path& model_dir,
+    std::string* error) {
+    BpeTokenizer tok;
+    if (!load_bpe_tokenizer_checked(model_dir, tok, error)) {
+        return nullptr;
+    }
+    return std::make_unique<GptOssChatAdapter>(spec, std::move(tok));
 }
 
 std::unique_ptr<IChatTokenizerAdapter> make_generic_bpe_adapter(
@@ -3808,6 +5121,40 @@ bool parse_hy41_tool_calls(std::string_view text,
     return !out.empty();
 }
 
+std::string_view resolve_gptoss_reasoning_effort(
+    std::string_view reasoning_effort,
+    bool enable_thinking) noexcept {
+    if (!enable_thinking) {
+        return "low";
+    }
+    if (reasoning_effort == "low" || reasoning_effort == "medium" ||
+        reasoning_effort == "high") {
+        return reasoning_effort;
+    }
+    if (reasoning_effort == "off" || reasoning_effort == "none") {
+        return "low";
+    }
+    return "medium";
+}
+
+std::string render_gptoss_chat_prompt(
+    const ChatCompletionRequest& req,
+    const GptOssTemplateOptions& opts) {
+    std::vector<ToolDefinition> scratch_tools;
+    const std::span<const ToolDefinition> active_tools =
+        resolve_active_tools_for_req(req, scratch_tools);
+
+    std::string out;
+    out.reserve(512 + req.messages.size() * 192);
+    visit_gptoss_chat_template(
+        req,
+        active_tools,
+        opts,
+        [&](GptOssTag tag) { out.append(gptoss_tag_text(tag)); },
+        [&](std::string_view text) { out.append(text); });
+    return out;
+}
+
 std::unique_ptr<IChatStreamParser> IChatTokenizerAdapter::make_chat_stream_parser(
     const std::vector<ToolDefinition>& /*active_tools*/,
     std::string_view /*effective_effort*/,
@@ -3842,6 +5189,13 @@ ChatAdapterRegistry::ChatAdapterRegistry() {
             ModelArchitecture::Hy41Flash,
             "hy41-bpe",
             &make_hy41_adapter,
+        });
+    adapters_.emplace(
+        ModelArchitecture::GptOss,
+        ChatAdapterDescriptor{
+            ModelArchitecture::GptOss,
+            "gpt_oss",
+            &make_gptoss_adapter,
         });
     adapters_.emplace(
         ModelArchitecture::GenericDense,

@@ -124,6 +124,9 @@ std::string_view format_model_budget_label(const ModelSpec& spec) noexcept {
     if (spec.arch == ModelArchitecture::Hy41Flash) {
         return "Hy4.1-flash-INT4";
     }
+    if (spec.arch == ModelArchitecture::GptOss) {
+        return spec.num_hidden_layers == 36 ? "gpt-oss-120b" : "gpt-oss";
+    }
     if (!spec.architecture_class.empty()) {
         return spec.architecture_class;
     }
