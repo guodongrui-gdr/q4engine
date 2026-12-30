@@ -3,11 +3,46 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .history import Retention
+
+
+def normalize_public_origin(origin: str) -> str:
+    """Validate and canonicalize an external http(s)://host[:port] origin."""
+    if not origin:
+        return ""
+    try:
+        u = urlsplit(origin)
+        port = u.port
+    except ValueError:
+        raise ValueError(
+            "Public origin must be http(s)://host[:port] with no path, query, or credentials"
+        ) from None
+    if (
+        u.scheme not in ("http", "https")
+        or u.username is not None
+        or u.password is not None
+        or not u.hostname
+        or u.path
+        or u.query
+        or u.fragment
+        or (port is not None and not 1 <= port <= 65535)
+        or not re.fullmatch(
+            r"https?://([A-Za-z0-9.-]{1,253}|\[[A-Fa-f0-9:]{1,45}\])(:\d{1,5})?",
+            origin,
+        )
+    ):
+        raise ValueError(
+            "Public origin must be http(s)://host[:port] with no path, query, or credentials"
+        )
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    default_port = 443 if u.scheme == "https" else 80
+    suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{u.scheme}://{host}{suffix}"
 
 
 def local_url(url: str) -> str:
@@ -38,6 +73,7 @@ class Settings:
     port: int = 31005
     interval: float = 2.0
     host: str = "127.0.0.1"
+    public_origin: str = ""
     api_key: str = field(default="", repr=False)
     admin_key: str = field(default="", repr=False)
     password_hash: str = field(default="", repr=False)
@@ -55,9 +91,11 @@ class Settings:
     prometheus_token: str = field(default="", repr=False)
     scrape_token: str = field(default="", repr=False)
     retention: Retention = field(default_factory=Retention)
+    bench_bin: Path | None = None
 
     def validate(self) -> None:
         self.engine_url = local_url(self.engine_url)
+        self.public_origin = normalize_public_origin(self.public_origin)
         if self.host not in ("127.0.0.1", "0.0.0.0"):
             raise ValueError("Console host must be 127.0.0.1 or 0.0.0.0")
         if not 1 <= self.port <= 65535 or self.port == urlsplit(self.engine_url).port:
@@ -92,6 +130,12 @@ class Settings:
             ):
                 raise ValueError("Set a Prometheus HTTP(S) URL without credentials and an instance")
         self.model_roots = tuple(p.expanduser().resolve() for p in self.model_roots)
+        if self.bench_bin is not None:
+            if not self.binary or not self.model_roots:
+                raise ValueError("--bench-bin requires --server-bin and --model-root")
+            self.bench_bin = self.bench_bin.expanduser().resolve()
+            if not self.bench_bin.is_file() or not os.access(self.bench_bin, os.X_OK):
+                raise ValueError("--bench-bin must be an executable file")
         self.data_dir = self.data_dir.expanduser().resolve()
         roots = [*self.model_roots, Path("/var/models").resolve()]
         for variable in (
@@ -100,6 +144,7 @@ class Settings:
             "Q4_MUSE_MODEL_DIR",
             "Q4_MUSE_DFLASH2_MODEL_DIR",
             "Q4_HY41_MODEL_DIR",
+            "Q4_GPTOSS_MODEL_DIR",
         ):
             if os.environ.get(variable):
                 roots.append(Path(os.environ[variable]).expanduser().resolve())

@@ -1,9 +1,19 @@
-import { blankReply, type Prompt, type Reply } from './chat';
+import { blankReply, type Prompt, type Reply, type ChatSettings, type ChatFailure } from './chat';
+
+export interface ChatProfile {
+  settings: ChatSettings;
+  system: string;
+  toolInput: string;
+}
 
 export interface Attempt {
   response: Reply;
   stopped?: boolean;
   failed?: boolean;
+  failure?: ChatFailure;
+  trace?: { run_id: string; request_id: number };
+  profile?: ChatProfile;
+  rates?: { ms: number; rate: number }[];
   first: number | null;
   elapsed: number | null;
   duration: number | null;
@@ -22,8 +32,12 @@ export interface Turn {
   selected: number;
 }
 
+export function emptyAttempt(): Attempt {
+  return { response: blankReply(), first: null, elapsed: null, duration: null };
+}
+
 function emptyVersion(): Version {
-  return { attempt: { response: blankReply(), first: null, elapsed: null, duration: null } };
+  return { attempt: emptyAttempt() };
 }
 
 export function answer(turn: Turn): Attempt {

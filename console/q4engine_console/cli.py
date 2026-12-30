@@ -28,6 +28,11 @@ def parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help="Console bind address. Use 0.0.0.0 only on trusted networks (default 127.0.0.1)",
     )
+    cli.add_argument(
+        "--public-origin",
+        default="",
+        help="Exact external http(s)://host[:port] origin when serving behind a reverse proxy",
+    )
     cli.add_argument("--port", type=int, default=31005, help="Console port (default 31005)")
     cli.add_argument("--engine-url", default="http://127.0.0.1:31004", help="Loopback q4_serve URL")
     cli.add_argument(
@@ -38,6 +43,11 @@ def parser() -> argparse.ArgumentParser:
     )
     cli.add_argument(
         "--server-bin", type=Path, help="Enable process management with this q4_serve binary"
+    )
+    cli.add_argument(
+        "--bench-bin",
+        type=Path,
+        help="Enable isolated GPU tests using this q4_bench executable. Requires --server-bin and --model-root",
     )
     cli.add_argument(
         "--engine-bind-host",
@@ -112,9 +122,11 @@ def main() -> None:
             data_dir=args.data_dir,
             engine_url=args.engine_url,
             host=args.host,
+            public_origin=args.public_origin,
             port=args.port,
             interval=args.interval,
             binary=args.server_bin,
+            bench_bin=args.bench_bin,
             engine_bind_host=args.engine_bind_host,
             engine_cors_origin=args.engine_cors_origin,
             engine_log=args.engine_log,
@@ -146,6 +158,7 @@ def main() -> None:
         app,
         host=args.host,
         port=args.port,
+        ws="none",
         access_log=False,
         proxy_headers=False,
         timeout_graceful_shutdown=10,

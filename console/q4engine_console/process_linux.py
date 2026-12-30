@@ -49,9 +49,16 @@ def validate_idle_context(value: str) -> None:
         raise ProcessError("Expected one idle GPU context as PID:START_TICKS:BOOT_ID")
 
 
-def _gpu_query(flag: str) -> str:
+def _validate_gpu_index(gpu_index: int) -> str:
+    if type(gpu_index) is not int or gpu_index < 0:
+        raise ProcessError("GPU index must be non-negative")
+    return str(gpu_index)
+
+
+def _gpu_query(flag: str, gpu_index: int = 0) -> str:
+    device = _validate_gpu_index(gpu_index)
     result = subprocess.run(
-        ["/usr/bin/nvidia-smi", "-i", "0", flag, "--format=csv,noheader,nounits"],
+        ["/usr/bin/nvidia-smi", "-i", device, flag, "--format=csv,noheader,nounits"],
         check=True,
         capture_output=True,
         text=True,
@@ -61,18 +68,23 @@ def _gpu_query(flag: str) -> str:
     return result.stdout.strip()
 
 
-def _context_idle(idle_context: str) -> bool:
+def _query_device(flag: str, gpu_index: int) -> str:
+    return _gpu_query(flag) if gpu_index == 0 else _gpu_query(flag, gpu_index)
+
+
+def _context_idle(idle_context: str, gpu_index: int = 0) -> bool:
     """Check for a stable empty device or one explicitly identified idle context."""
+    _validate_gpu_index(gpu_index)
     previous = None
     for sample in range(3):
         if sample:
             time.sleep(0.5)
         memory, utilization = map(
-            int, _gpu_query("--query-gpu=memory.used,utilization.gpu").split(",")
+            int, _query_device("--query-gpu=memory.used,utilization.gpu", gpu_index).split(",")
         )
         if not 0 <= memory <= 1300 or utilization != 0:
             return False
-        apps = _gpu_query("--query-compute-apps=pid,used_memory").splitlines()
+        apps = _query_device("--query-compute-apps=pid,used_memory", gpu_index).splitlines()
         state = ""
         if apps:
             if len(apps) != 1:
@@ -94,25 +106,33 @@ def _context_idle(idle_context: str) -> bool:
     return True
 
 
-def _gpu_idle(idle_context: str | None = None) -> bool:
-    if os.environ.get("CUDA_VISIBLE_DEVICES", "0") != "0":
-        raise ProcessError("Managed GPU launches require the single GPU at device 0", 409)
+def _gpu_idle(idle_context: str | None = None, gpu_index: int = 0) -> bool:
+    device = _validate_gpu_index(gpu_index)
+    if os.environ.get("CUDA_VISIBLE_DEVICES", device) != device:
+        raise ProcessError(f"Managed GPU launches require the single GPU at device {device}", 409)
 
     try:
         if idle_context is not None:
-            return _context_idle(idle_context)
-        if _gpu_query("--query-compute-apps=pid"):
+            return (
+                _context_idle(idle_context)
+                if gpu_index == 0
+                else _context_idle(idle_context, gpu_index)
+            )
+        if _query_device("--query-compute-apps=pid", gpu_index):
             return False
-        raw = _gpu_query("--query-gpu=memory.used,utilization.gpu")
+        raw = _query_device("--query-gpu=memory.used,utilization.gpu", gpu_index)
         memory, utilization = map(int, raw.split(","))
         return 0 <= memory <= 1300 and 0 <= utilization <= 3
     except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
-        raise ProcessError("Cannot confirm that GPU 0 is idle", 503) from exc
+        raise ProcessError(f"Cannot confirm that GPU {device} is idle", 503) from exc
 
 
 @contextmanager
-def gpu_lease(dry_run: bool, idle_context: str | None = None) -> Iterator[tuple[int, ...]]:
+def gpu_lease(
+    dry_run: bool, idle_context: str | None = None, gpu_index: int = 0
+) -> Iterator[tuple[int, ...]]:
     """Acquire before checking GPU state. Never hold the lock while waiting to retry."""
+    _validate_gpu_index(gpu_index)
     if idle_context is not None:
         validate_idle_context(idle_context)
     if dry_run:
@@ -124,7 +144,9 @@ def gpu_lease(dry_run: bool, idle_context: str | None = None) -> Iterator[tuple[
                 fd = stack.enter_context(exclusive_lock(_GPU_LOCK))
             except BlockingIOError:
                 fd = -1
-            if fd >= 0 and _gpu_idle(idle_context):
+            if fd >= 0 and (
+                _gpu_idle(idle_context) if gpu_index == 0 else _gpu_idle(idle_context, gpu_index)
+            ):
                 yield (fd,)
                 return
         if attempt < 5:

@@ -182,6 +182,8 @@ void test_muse_budget_from_engine() {
     bc.dflash_block_size = 16;
     const BudgetSnapshot snap_df = muse_backend_budget_from_engine(bc);
     const MuseEngineMemoryPlan plan_df = plan_muse_engine_memory(to_muse_engine_config(bc));
+    expect(snap_df.draft_bytes == plan_df.dflash_total_vram_bytes,
+           "DFlash2 draft budget includes weights, KV Cache and workspace");
     expect(snap_df.total_vram_bytes() == plan_df.total_vram_bytes,
            "DFlash2 BudgetSnapshot matches plan_muse_engine_memory exactly");
     expect(snap_df.total_vram_bytes() > snap_fp4.total_vram_bytes(),

@@ -1,0 +1,113 @@
+.reply-compare.paired {
+  width: min(1080px, calc(100vw - 24px));
+}
+.reply-view-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+.reply-compare .dialog-footer {
+  justify-content: space-between;
+}
+.diff-view {
+  display: grid;
+  gap: 2px;
+  font: 12.5px/1.65 var(--mono);
+}
+.diff-view > .caption {
+  font-family: var(--font);
+  margin-bottom: 6px;
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-line.add {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.diff-line.add .diff-mark {
+  color: var(--green);
+  font-weight: 600;
+}
+.diff-line.remove {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+.diff-line.remove .diff-mark {
+  color: var(--red);
+  font-weight: 600;
+}
+.diff-mark {
+  user-select: none;
+  color: var(--muted);
+}
+.reply-column {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.reply-column > .flex:last-child {
+  margin-top: auto;
+}
+.reply-column .rows {
+  gap: 6px;
+}
+.reply-compare .reply-choice {
+  width: auto;
+}
+.reply-body {
+  min-width: 0;
+  max-height: 35dvh;
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--input);
+}
+.paired .reply-body {
+  height: clamp(140px, 28dvh, 340px);
+}
+.reply-body > * + * {
+  margin-top: 8px;
+}
+.reply-compare .plain,
+.reply-compare summary {
+  overflow-wrap: anywhere;
+}
+.reply-compare details {
+  font-size: 13px;
+  color: var(--sub);
+}
+.reply-compare details .plain {
+  color: var(--sub);
+  margin-top: 6px;
+}
+.reply-settings {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.reply-settings .plain {
+  max-height: 20dvh;
+  overflow-y: auto;
+}
+.reply-setting.changed {
+  color: var(--accent);
+  font-weight: 500;
+}
+.reply-setting small {
+  margin-inline-start: 6px;
+  font-weight: 400;
+}
+@media (max-width: 700px) {
+  .reply-column + .reply-column {
+    border-top: 1px solid var(--strong-line);
+    padding-top: var(--pad);
+  }
+}

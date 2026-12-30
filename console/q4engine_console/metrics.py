@@ -17,6 +17,8 @@ GAUGES = (
     "kv_pages_reclaimable_idle",
     "resident_states_used",
     "resident_states_total",
+    "connections_active",
+    "connections_max",
     "uptime_seconds",
 )
 COUNTERS = (
@@ -29,6 +31,7 @@ COUNTERS = (
     "admission_kv_watermark_deferrals_total",
     "requests_error_total",
     "requests_rejected_503_total",
+    "requests_cancelled_total",
     "mtp_accepted_tokens_total",
     "mtp_rejected_tokens_total",
     "dflash_drafted_tokens_total",
@@ -39,7 +42,12 @@ COUNTERS = (
     "session_idle_state_evictions_total",
     "prompt_tokens_total",
 )
-HISTORY_METRICS = frozenset("q4engine_" + key for key in GAUGES + COUNTERS)
+ABSOLUTE_COUNTERS = (
+    "dflash_verify_steps_total",
+    "hy41_scheduler_mixed_prefill_decode_steps_total",
+    "mixed_batch_steps_total",
+)
+HISTORY_METRICS = frozenset("q4engine_" + key for key in GAUGES + COUNTERS + ABSOLUTE_COUNTERS)
 MetricMap = dict[str, float]
 Record = dict[str, Any]
 
@@ -95,6 +103,7 @@ def rates(values: MetricMap) -> dict[str, float | None]:
         "watermark_deferrals": values.get("admission_kv_watermark_deferrals_total"),
         "errors": values.get("requests_error_total"),
         "rejected": values.get("requests_rejected_503_total"),
+        "cancelled": values.get("requests_cancelled_total"),
         "mtp_accept_rate": mtp_rate,
         "dflash_accept_rate": ratio("dflash_accepted_tokens_total", "dflash_drafted_tokens_total"),
         "prefix_hit_rate": ratio("prefix_hit_tokens_total", "prompt_tokens_total"),

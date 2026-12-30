@@ -11,16 +11,27 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import httpx
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
-from .collector import Collector
+from .auth import COOKIE
+from .collector import STORAGE_ERRORS, Collector
+from .events import ALERTS, CONFIG_MODES, Operations, event
 from .history import pack
 from .metrics import Record, now_ms
 from .process import unverified
 
 STALE = "Configuration changed. Refresh and validate again."
+
+
+class RestorePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    revision: int = Field(ge=0)
+    run_id: str | None
 
 
 @dataclass
@@ -39,7 +50,133 @@ class Control:
         self.engine = collector.engine
         self.busy = asyncio.Lock()
         self.previews: dict[str, Preview] = {}
-        self.audit = collector.settings.data_dir / "changes.jsonl"
+        self.operations = Operations(collector.settings.data_dir)
+        self.audit = self.operations.audit
+
+    def router(self) -> APIRouter:
+        router = APIRouter()
+
+        @router.get("/operations")
+        def operations(
+            start_ms: int = Query(default=0, ge=0, le=2**63 - 1),
+            end_ms: int = Query(default=2**63 - 1, ge=0, le=2**63 - 1),
+            model_id: str = "",
+            run_id: str = "",
+            kind: Literal["config", "model", "cache", "alert", "benchmark"] | None = None,
+            limit: int = Query(default=100, ge=1, le=500),
+            offset: int = Query(default=0, ge=0, le=2**63 - 1),
+        ) -> Record:
+            if start_ms > end_ms:
+                raise HTTPException(422, "Invalid time range")
+            try:
+                return self.operations.query(
+                    start_ms, end_ms, model_id, run_id, kind, limit, offset
+                )
+            except STORAGE_ERRORS as exc:
+                raise HTTPException(503, "Operation history unavailable") from exc
+
+        @router.post("/operations/preview")
+        async def preview(request: Request, payload: RestorePreview) -> Record:
+            try:
+                original = await asyncio.to_thread(self.operations.get, payload.id)
+            except STORAGE_ERRORS as exc:
+                raise HTTPException(503, "Operation history unavailable") from exc
+            if not original:
+                raise HTTPException(404, "Operation no longer available")
+            if not original["restorable"] or original["run_id"] != payload.run_id:
+                raise HTTPException(409, STALE)
+            patch = {key: pair["old"] for key, pair in original["changes"].items()}
+            return await self.validate(
+                request.cookies[COOKIE], payload.revision, payload.run_id, patch, original=original
+            )
+
+        return router
+
+    async def _record(self, row: Record) -> None:
+        # Failure in one store must not hide an engine response or prevent the other write.
+        if row["kind"] in ("config", "cache"):
+            try:
+                await asyncio.to_thread(_append, self.audit, row)
+            except OSError:
+                self.collector.audit_error = True
+        try:
+            await asyncio.to_thread(self.operations.add, row)
+        except STORAGE_ERRORS:
+            self.collector.audit_error = True
+
+    async def watch_alerts(self) -> None:
+        """Record changes to public status codes without saving raw errors or traffic."""
+        active: set[str] = set()
+        while True:
+            changed = self.collector.changed
+            snapshot = self.collector.snapshot
+            if snapshot["phase"] in ("idle", "failed"):
+                current = ALERTS.intersection(snapshot["alerts"])
+                if snapshot["process"]["state"] == "stopped":
+                    current.discard("stale")
+                else:
+                    fresh = snapshot["ready"] and snapshot["api"] and "stale" not in current
+                    for name in ("errors", "rejected"):
+                        # Gaps and the first sample after a restart have no valid interval.
+                        count = snapshot["rates"].get(name) if fresh else None
+                        is_active = name in active if count is None else count > 0
+                        if is_active:
+                            current.add(name)
+                for code in sorted(active ^ current):
+                    outcome = "raised" if code in current else "resolved"
+                    await self._record(event(snapshot, snapshot["ts"], "alert", code, outcome))
+                active = current
+            await changed.wait()
+
+    @asynccontextmanager
+    async def model_action(
+        self, operation: str, action: str, model_id: str | None
+    ) -> AsyncIterator[None]:
+        async with self.exclusive(operation):
+            snapshot = self.collector.snapshot
+            starting = action in ("start", "restore")
+            identity = {} if starting else snapshot
+            outcome = "failed"
+            target = None
+            try:
+                yield
+                outcome = "applied"
+                if action == "restore":
+                    target = snapshot["process"]["last_good_model_id"]
+                elif action != "stop":
+                    target = model_id or snapshot["model_id"]
+            finally:
+                await self._record(
+                    event(identity, now_ms(), "model", action, outcome, target=target)
+                )
+
+    async def record_benchmark(self, model_id: str, mode: str, outcome: str) -> None:
+        await self._record(event({"model_id": model_id}, now_ms(), "benchmark", mode, outcome))
+
+    async def begin_benchmark(self, *, notify: bool = True) -> None:
+        if self.busy.locked():
+            raise HTTPException(409, "A management operation is in progress")
+        await self.busy.acquire()
+        if notify:
+            try:
+                async with self.collector.lock:
+                    self.collector.notify("benchmarking")
+            except BaseException:
+                self.busy.release()
+                raise
+
+    async def notify_benchmark(self) -> None:
+        async with self.collector.lock:
+            self.collector.notify("benchmarking")
+
+    def end_benchmark(self, *, notify: bool = True) -> None:
+        try:
+            if notify:
+                self.collector.notify("")
+                self.previews.clear()
+        finally:
+            if self.busy.locked():
+                self.busy.release()
 
     @asynccontextmanager
     async def exclusive(self, phase: str = "") -> AsyncIterator[None]:
@@ -75,7 +212,13 @@ class Control:
         return current
 
     async def validate(
-        self, session: str, revision: int, run_id: str | None, patch: Record
+        self,
+        session: str,
+        revision: int,
+        run_id: str | None,
+        patch: Record,
+        *,
+        original: Record | None = None,
     ) -> Record:
         async with self.exclusive():
             now = time.monotonic()
@@ -83,6 +226,15 @@ class Control:
                 k: p for k, p in self.previews.items() if p.session != session and p.expires > now
             }
             current = await self._current(revision, run_id)
+            # Undo only the selected fields. Preserve unrelated subsequent edits.
+            if original and (
+                original["model_id"] != current["model_id"]
+                or any(
+                    current["settings"].get(k) != pair["new"]
+                    for k, pair in original["changes"].items()
+                )
+            ):
+                raise HTTPException(409, STALE)
             # Only existing settings may be forwarded or appear in audit records.
             if (
                 not patch
@@ -91,6 +243,8 @@ class Control:
             ):
                 raise HTTPException(422, "Invalid configuration fields")
             expected = await self.engine.admin("/admin/config/validate", patch)
+            if not isinstance(expected.get("mode"), str) or expected["mode"] not in CONFIG_MODES:
+                raise HTTPException(502, "Invalid configuration update mode")
             if (
                 expected["revision"] != revision
                 or expected.get("run_id", run_id) != run_id
@@ -145,6 +299,7 @@ class Control:
         expected: Record | None,
     ) -> Record:
         outcome = "unconfirmed"
+        revision = None
         try:
             try:
                 result = await self.engine.admin(path, payload, before)
@@ -171,6 +326,7 @@ class Control:
                     ):
                         # The write response was lost but the requested state is verified.
                         outcome = "verified"
+                        revision = actual["revision"]
                         return {**actual, "mode": mode}
                 raise HTTPException(
                     502, "Outcome unconfirmed. Check the status before retrying."
@@ -185,13 +341,13 @@ class Control:
                     raise HTTPException(409, STALE)
                 result = {**after, "mode": mode}
             outcome = "applied"
+            revision = result.get("revision", before["revision"])
             return result
         finally:
-            event = {"ts": now_ms(), "mode": mode, "changes": changes, "result": outcome}
-            try:
-                await asyncio.to_thread(_append, self.audit, event)
-            except OSError:
-                self.collector.audit_error = True
+            kind = "config" if expected is not None else "cache"
+            await self._record(
+                event(before, now_ms(), kind, mode, outcome, changes=changes, revision=revision)
+            )
 
 
 def _append(path: Path, event: Record) -> None:

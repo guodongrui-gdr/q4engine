@@ -2,6 +2,29 @@ export type NumberValue = number | null;
 export type Metrics = Record<string, number | undefined>;
 export type Settings = Record<string, number | boolean | string>;
 
+export interface ArchCapabilities {
+  kv_cache_dtypes: string[];
+  default_kv_cache_dtype: string;
+  max_batch_size: number;
+  uses_resident_states: boolean;
+  supports_mtp: boolean;
+  supports_external_draft: boolean;
+  supports_dflash_block_size: boolean;
+  max_dflash_block_size: number;
+  reasoning_efforts: string[];
+}
+
+export interface Session {
+  authenticated: boolean;
+  expired?: boolean;
+}
+
+export interface EngineLog {
+  enabled: boolean;
+  lines: string[];
+  truncated: boolean;
+}
+
 export interface GPU {
   name: string;
   used_bytes: NumberValue;
@@ -24,7 +47,9 @@ export type Rates = Record<
   | 'dflash_accept_rate'
   | 'prefix_hit_rate',
   NumberValue
->;
+> & {
+  cancelled?: NumberValue;
+};
 
 export interface Sample {
   architecture?: string | null;
@@ -32,16 +57,22 @@ export interface Sample {
   run_id: string | null;
   model_id: string | null;
   metrics: Metrics;
+  totals?: Metrics;
+  peaks?: Metrics;
+  peak_ts?: Metrics;
+  partial?: boolean;
   rates: Rates;
   gpu: GPU | null;
 }
 
 export interface Snapshot extends Sample {
+  max_model_len?: NumberValue;
   engine_url?: string;
   last_ok_ms: NumberValue;
   online: boolean;
   ready: boolean;
   architecture: string | null;
+  capabilities?: ArchCapabilities | null;
   dry_run: boolean | null;
   revision: NumberValue;
   persistent: boolean | null;
@@ -55,7 +86,8 @@ export interface Snapshot extends Sample {
     | 'stopping'
     | 'switching'
     | 'restarting'
-    | 'loading';
+    | 'loading'
+    | 'benchmarking';
   admin: boolean;
   api: boolean;
   tracking: boolean;
@@ -67,6 +99,8 @@ export interface Snapshot extends Sample {
 }
 
 export interface ProcessInfo {
+  progress?: 'preparing' | 'stopping' | 'waiting_gpu' | 'spawning' | 'loading' | 'checking_ready' | null;
+  elapsed_ms?: NumberValue;
   managed: boolean;
   state: 'external' | 'stopped' | 'starting' | 'loading' | 'running' | 'stopping' | 'failed';
   model_id: string | null;
@@ -80,9 +114,11 @@ export interface ProcessInfo {
 export type ProcessAction = 'start' | 'stop' | 'switch' | 'restart' | 'restore';
 
 export interface Model {
+  presets?: { name: string; options: Settings }[];
+  capabilities?: ArchCapabilities | null;
   id: string;
   path: string;
-  architecture: 'qwen4_moe' | 'muse_glimmer' | 'hy_v4_flash' | 'unknown';
+  architecture: 'qwen4_moe' | 'muse_glimmer' | 'hy_v4_flash' | 'gpt_oss' | 'unknown';
   available: boolean;
   dry_run: boolean;
   error: string | null;
@@ -96,6 +132,7 @@ export interface Models {
 }
 
 export interface Config {
+  budget?: Partial<Record<string, number | boolean>>;
   run_id: string | null;
   architecture: string;
   model_id: string;
@@ -184,4 +221,4 @@ export interface Requests {
   items: Trace[];
 }
 
-export type Page = 'overview' | 'models' | 'monitor' | 'requests' | 'cache' | 'config' | 'chat';
+export type Page = 'overview' | 'models' | 'monitor' | 'requests' | 'cache' | 'config' | 'chat' | 'benchmark';

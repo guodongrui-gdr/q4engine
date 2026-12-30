@@ -1,9 +1,22 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode, type FormEvent } from 'react';
+import {
+  Component,
+  createContext,
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type FormEvent,
+} from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   ArrowRight,
   Boxes,
+  ChartNoAxesCombined,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -14,11 +27,15 @@ import {
   LayoutDashboard,
   LockKeyhole,
   LogOut,
+  Maximize,
   Menu,
+  Minimize,
   MessagesSquare,
   Moon,
   PanelLeft,
   Radio,
+  Rows2,
+  Rows3,
   Server,
   SlidersHorizontal,
   Sun,
@@ -27,16 +44,29 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import i18n, { compactSidebar, preferredTheme, remember, translate, useText } from './i18n';
+import i18n, { compactSidebar, denseLayout, preferredTheme, remember, translate, useText } from './i18n';
 import { api, ApiError, endSession, queries } from './api';
-import { LiveProvider, useLive } from './live';
-import { clock, modelName, serviceState, statusTone } from './format';
-import { Badge, IconButton, Loading, Notice, Spinner } from './components/UI';
-import type { Page } from './types';
+import { ChatProvider } from './chatStore';
+import { LiveProvider, useEngineState, useLive } from './live';
+import { clock, duration, gib, known, metric, modelName, serviceState, statusTone } from './format';
+import { Badge, Dialog, IconButton, Loading, Notice, Spinner, TextLink } from './components/UI';
+import type { Page, Session } from './types';
+
+const UnsavedGuardContext = createContext<((dirty: boolean) => void) | null>(null);
+
+export function useUnsavedGuard(dirty: boolean) {
+  const register = useContext(UnsavedGuardContext);
+  useEffect(() => {
+    if (!register) return;
+    register(dirty);
+    return () => register(false);
+  }, [register, dirty]);
+}
 
 const pages = {
   overview: lazy(() => import('./pages/Overview')),
   monitor: lazy(() => import('./pages/Monitor')),
+  benchmark: lazy(() => import('./pages/Benchmark')),
   requests: lazy(() => import('./pages/Requests')),
   cache: lazy(() => import('./pages/Cache')),
   models: lazy(() => import('./pages/Models')),
@@ -46,6 +76,7 @@ const pages = {
 const icons: Record<Page, LucideIcon> = {
   overview: LayoutDashboard,
   monitor: Activity,
+  benchmark: ChartNoAxesCombined,
   requests: Waypoints,
   cache: Database,
   models: Boxes,
@@ -53,7 +84,7 @@ const icons: Record<Page, LucideIcon> = {
   chat: MessagesSquare,
 };
 const groups = [
-  ['workspace', ['overview', 'models', 'chat']],
+  ['workspace', ['overview', 'models', 'chat', 'benchmark']],
   ['monitoring', ['monitor', 'requests', 'cache']],
   ['management', ['config']],
 ] as const;
@@ -99,7 +130,7 @@ function Preferences({ theme, setTheme }: { theme: Theme; setTheme: (theme: Them
   );
 }
 
-function Login({ children }: { children: ReactNode }) {
+function Login({ expired, children }: { expired: boolean; children: ReactNode }) {
   const t = useText();
   const [visible, setVisible] = useState(false);
   const [error, setError] = useState('');
@@ -112,7 +143,7 @@ function Login({ children }: { children: ReactNode }) {
     setBusy(true);
     setError('');
     try {
-      const result = await api<{ authenticated: boolean }>('login', { password });
+      const result = await api<Session>('login', { password });
       input.value = '';
       if (result.authenticated) queries.setQueryData(['session'], result);
       else setError(t('passwordError'));
@@ -142,6 +173,7 @@ function Login({ children }: { children: ReactNode }) {
         <h1>{t('signIn')}</h1>
         <p>{t('loginHint')}</p>
         <form onSubmit={submit}>
+          {expired && !error && <Notice tone="amber">{t('sessionExpired')}</Notice>}
           {location.protocol === 'http:' && !window.isSecureContext && <Notice>{t('httpWarning')}</Notice>}
           <label htmlFor="password">{t('password')}</label>
           <div className="password-field">
@@ -175,7 +207,7 @@ function Login({ children }: { children: ReactNode }) {
 }
 
 function Alerts({ page }: { page: Page }) {
-  const { snapshot: s, connected } = useLive();
+  const s = useEngineState();
   const t = useText();
   const alerts = [...new Set(s.alerts)].filter((code) => {
     if (code === 'tracking_unavailable') return page === 'requests';
@@ -183,13 +215,22 @@ function Alerts({ page }: { page: Page }) {
     if (code === 'stale') return !s.alerts.includes('offline') && !s.alerts.includes('api_key');
     return true;
   });
-  if (!connected) return <Notice tone="red">{t('retryNetwork')}</Notice>;
+  if (!s.connected) return <Notice tone="red">{t('retryNetwork')}</Notice>;
   if (s.alerts.includes('ownership_unverified'))
     return <Notice tone="red">{t('alert_ownership_unverified')}</Notice>;
   if (s.phase === 'failed')
     return (
       <Notice tone="red">
         {t(s.process.state === 'failed' ? 'alert_process_error' : 'requiresRestart')}
+      </Notice>
+    );
+  if (s.phase === 'benchmarking')
+    return (
+      <Notice
+        tone="amber"
+        action={page !== 'benchmark' ? <TextLink href="#/benchmark">{t('benchmark')}</TextLink> : undefined}
+      >
+        {t('benchmarking')} · {t('benchmarkingNotice')}
       </Notice>
     );
   if (s.phase !== 'idle')
@@ -225,6 +266,8 @@ function Alerts({ page }: { page: Page }) {
 function Header({ children, toggleMenu }: { children: ReactNode; toggleMenu: () => void }) {
   const { snapshot: s, connected } = useLive();
   const t = useText();
+  const uptime = metric(s, 'uptime_seconds');
+  const fresh = connected && s.online && s.api && s.phase === 'idle' && !s.alerts.includes('stale');
   return (
     <header className="topbar">
       <IconButton icon={Menu} label={t('menu')} className="mobile-only" onClick={toggleMenu} />
@@ -248,6 +291,25 @@ function Header({ children, toggleMenu }: { children: ReactNode; toggleMenu: () 
         <Badge tone="amber">{t('simulated')}</Badge>
       )}
       <div className="topbar-spacer" />
+      {fresh && (
+        <div className="engine-stats" aria-label={t('currentEngine')} role="group">
+          {known(uptime) && (
+            <span>
+              {t('uptime')} <b>{duration(Math.floor(uptime) * 1000)}</b>
+            </span>
+          )}
+          {known(s.revision) && (
+            <a href="#/config">
+              {t('revision')} <b>r{s.revision}</b>
+            </a>
+          )}
+          {known(s.gpu?.used_bytes) && (
+            <span>
+              {t('memory')} <b>{gib(s.gpu.used_bytes)} GiB</b>
+            </span>
+          )}
+        </div>
+      )}
       <span className="last-update" title={t('lastUpdate')}>
         <Radio size={15} />
         <span>{clock(s.last_ok_ms)}</span>
@@ -262,13 +324,95 @@ function Shell({ children }: { children: ReactNode }) {
   const [hash, setHash] = useState(location.hash);
   const [mobile, setMobile] = useState(false);
   const [compact, setCompact] = useState(compactSidebar);
+  const [dense, setDense] = useState(denseLayout);
+  const [fullscreen, setFullscreen] = useState(false);
   const [logoutError, setLogoutError] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [pendingHash, setPendingHash] = useState<string | null>(null);
+  const dirtyRef = useRef(false);
+  const hashRef = useRef(hash);
+  const allowHashRef = useRef<string | null>(null);
+  hashRef.current = hash;
+  const registerDirty = useCallback((next: boolean) => {
+    dirtyRef.current = next;
+    setDirty(next);
+  }, []);
   const key = hash.split('?')[0].replace(/^#\/?/, '');
   const page: Page = Object.hasOwn(pages, key) ? (key as Page) : 'overview';
   const PageContent = pages[page];
+  const monitoring = ['overview', 'monitor', 'cache', 'requests'].includes(page);
+  function toggleScreen() {
+    if (fullscreen) {
+      setFullscreen(false);
+      return;
+    }
+    setMobile(false);
+    setFullscreen(true);
+    // The navigation can also be hidden in browsers that deny the Fullscreen API.
+    void document.documentElement.requestFullscreen?.().catch(() => {});
+  }
+  useEffect(() => {
+    if (!monitoring) setFullscreen(false);
+  }, [monitoring]);
+  useEffect(() => {
+    if (!fullscreen) return;
+    const exit = () => {
+      if (!document.fullscreenElement) setFullscreen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open]')) setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', exit);
+    window.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('fullscreenchange', exit);
+      window.removeEventListener('keydown', escape);
+      if (document.fullscreenElement === document.documentElement)
+        void document.exitFullscreen().catch(() => {});
+    };
+  }, [fullscreen]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const interceptLink = (event: MouseEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      )
+        return;
+      const link = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
+      if (!link) return;
+      const next = link.getAttribute('href');
+      if (!next || next === location.hash) return;
+      event.preventDefault();
+      setMobile(false);
+      setPendingHash(next);
+    };
+    window.addEventListener('beforeunload', warn);
+    document.addEventListener('click', interceptLink, true);
+    return () => {
+      window.removeEventListener('beforeunload', warn);
+      document.removeEventListener('click', interceptLink, true);
+    };
+  }, [dirty]);
   useEffect(() => {
     const change = () => {
-      setHash(location.hash);
+      const next = location.hash;
+      if (allowHashRef.current !== null && allowHashRef.current === next) {
+        allowHashRef.current = null;
+      } else if (dirtyRef.current && next !== hashRef.current) {
+        history.replaceState(null, '', hashRef.current || '#/config');
+        setPendingHash(next);
+        return;
+      }
+      setHash(next);
       setMobile(false);
       window.scrollTo(0, 0);
     };
@@ -282,6 +426,18 @@ function Shell({ children }: { children: ReactNode }) {
       window.removeEventListener('keydown', keyboard);
     };
   }, []);
+  function confirmLeave() {
+    if (pendingHash === null) return;
+    const next = pendingHash;
+    setPendingHash(null);
+    dirtyRef.current = false;
+    setDirty(false);
+    allowHashRef.current = next;
+    location.hash = next;
+    setHash(next);
+    setMobile(false);
+    window.scrollTo(0, 0);
+  }
   useEffect(() => {
     document.title = t(page) + ' · Q4Engine Console';
   }, [page, t]);
@@ -294,7 +450,17 @@ function Shell({ children }: { children: ReactNode }) {
     }
   }
   return (
-    <div className={'shell' + (mobile ? ' mobile-open' : '') + (compact ? ' compact' : '')}>
+    <div
+      className={[
+        'shell',
+        mobile && 'mobile-open',
+        compact && 'compact',
+        dense && 'dense',
+        fullscreen && 'fullscreen',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
       <aside className="sidebar">
         <div className="side-header">
           <Brand />
@@ -357,16 +523,59 @@ function Shell({ children }: { children: ReactNode }) {
         />
       )}
       <div className="workspace" inert={mobile || undefined}>
-        <Header toggleMenu={() => setMobile(true)}>{children}</Header>
+        <Header toggleMenu={() => setMobile(true)}>
+          <div className="display-tools">
+            <IconButton
+              icon={dense ? Rows2 : Rows3}
+              label={t(dense ? 'normalLayout' : 'denseLayout')}
+              aria-pressed={dense}
+              className="toggle-density"
+              onClick={() => {
+                remember('dense', dense ? '0' : '1');
+                setDense(!dense);
+              }}
+            />
+            {monitoring && (
+              <IconButton
+                icon={fullscreen ? Minimize : Maximize}
+                label={t(fullscreen ? 'leaveMonitor' : 'enterMonitor')}
+                className="toggle-fullscreen"
+                aria-pressed={fullscreen}
+                onClick={toggleScreen}
+              />
+            )}
+          </div>
+          {children}
+        </Header>
         <main className={'content page-' + page}>
           {logoutError && <Notice tone="red">{t('networkError')}</Notice>}
           <Alerts page={page} />
-          <Boundary key={hash}>
-            <Suspense fallback={<Loading />}>
-              <PageContent />
-            </Suspense>
-          </Boundary>
+          <UnsavedGuardContext.Provider value={registerDirty}>
+            <Boundary key={hash}>
+              <Suspense fallback={<Loading />}>
+                <PageContent />
+              </Suspense>
+            </Boundary>
+          </UnsavedGuardContext.Provider>
         </main>
+        {pendingHash !== null && (
+          <Dialog
+            title={t('unsavedNavTitle')}
+            onClose={() => setPendingHash(null)}
+            footer={
+              <>
+                <button className="button" onClick={() => setPendingHash(null)}>
+                  {t('stayOnPage')}
+                </button>
+                <button className="button danger" onClick={confirmLeave}>
+                  {t('leaveAndDiscard')}
+                </button>
+              </>
+            }
+          >
+            <p>{t('unsavedNavHint')}</p>
+          </Dialog>
+        )}
       </div>
     </div>
   );
@@ -399,7 +608,7 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(preferredTheme);
   const { data, isPending, isError } = useQuery({
     queryKey: ['session'],
-    queryFn: ({ signal }) => api<{ authenticated: boolean }>('session', undefined, signal),
+    queryFn: ({ signal }) => api<Session>('session', undefined, signal),
     staleTime: Infinity,
   });
   useEffect(() => {
@@ -415,10 +624,12 @@ export default function App() {
   return (
     <Boundary>
       {!data.authenticated ? (
-        <Login>{prefs}</Login>
+        <Login expired={!!data.expired}>{prefs}</Login>
       ) : (
         <LiveProvider fallback={(error) => (error ? <ReloadError network /> : <Loading />)}>
-          <Shell>{prefs}</Shell>
+          <ChatProvider>
+            <Shell>{prefs}</Shell>
+          </ChatProvider>
         </LiveProvider>
       )}
     </Boundary>

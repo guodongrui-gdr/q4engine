@@ -20,24 +20,29 @@ import {
   Code2,
   Ellipsis,
   MessageSquarePlus,
+  Columns2,
+  Waypoints,
   RotateCcw,
   SlidersHorizontal,
   Square,
   UserRound,
 } from 'lucide-react';
-import { request } from '../api';
-import { consumeCompletion, parseTools, snippet, type ChatSettings } from '../chat';
 import {
-  answer,
-  begin,
-  DecodeWindow,
-  decodeRate,
-  messagesFor,
-  selectVersion,
-  updateLast,
-  type Turn,
-} from '../conversation';
-import { useLive } from '../live';
+  parseTools,
+  resolveReasoningEffort,
+  snippet,
+  supportedReasoningEfforts,
+  validSampling,
+  type ChatSettings,
+} from '../chat';
+import { answer, decodeRate, selectVersion, type ChatProfile, type Turn } from '../conversation';
+import { runChat } from '../chatRun';
+import { useChatStore } from '../chatStore';
+import { CompareSetup, PromptTemplates, SamplingFields } from '../components/ChatControls';
+import { ReplyCompare } from '../components/ReplyCompare';
+import { ChatTelemetry } from '../components/ChatTelemetry';
+import { TraceDrawer } from '../components/TraceTable';
+import { useEngineState } from '../live';
 import { dash, modelName, duration, ms, num } from '../format';
 import { useText } from '../i18n';
 import { CodeCopy, MessageCopy } from '../components/CodeCopy';
@@ -45,13 +50,65 @@ import { Badge, Dialog, Heading, Notice, Panel, Rows, Segments, Spinner, TextLin
 import './playground.css';
 
 const Markdown = lazy(() => import('../components/Markdown'));
-const defaults: ChatSettings = {
-  temperature: 0.7,
-  top_p: 0.9,
-  top_k: 20,
-  max_tokens: 1024,
-  enable_thinking: true,
-};
+const STREAM_MARKDOWN_INTERVAL_MS = 150;
+
+const StreamingMarkdown = memo(function StreamingMarkdown({
+  value,
+  streaming,
+}: {
+  value: string;
+  streaming: boolean;
+}) {
+  const [rendered, setRendered] = useState(value);
+  const latest = useRef(value);
+  const timer = useRef<number | null>(null);
+  const lastUpdate = useRef(0);
+  latest.current = value;
+
+  useEffect(() => {
+    if (!streaming) {
+      if (timer.current !== null) {
+        window.clearTimeout(timer.current);
+        timer.current = null;
+      }
+      lastUpdate.current = 0;
+      setRendered(value);
+      return;
+    }
+    const now = performance.now();
+    const remaining = STREAM_MARKDOWN_INTERVAL_MS - (now - lastUpdate.current);
+    if (remaining <= 0) {
+      if (timer.current !== null) {
+        window.clearTimeout(timer.current);
+        timer.current = null;
+      }
+      lastUpdate.current = now;
+      setRendered(value);
+      return;
+    }
+    if (timer.current === null) {
+      timer.current = window.setTimeout(() => {
+        timer.current = null;
+        lastUpdate.current = performance.now();
+        setRendered(latest.current);
+      }, remaining);
+    }
+  }, [value, streaming]);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const shown = streaming ? rendered : value;
+  return (
+    <Suspense fallback={<div className="plain">{shown}</div>}>
+      <Markdown value={shown} />
+    </Suspense>
+  );
+});
 
 function pretty(value: string) {
   try {
@@ -68,6 +125,8 @@ const Response = memo(function Response({
   pending,
   onRetry,
   onSelect,
+  onCompare,
+  onTrace,
 }: {
   turn: Turn;
   index: number;
@@ -75,12 +134,16 @@ const Response = memo(function Response({
   pending: boolean;
   onRetry?: (index: number) => void;
   onSelect?: (index: number, version: number) => void;
+  onCompare?: (index: number) => void;
+  onTrace: (reference: { run_id: string; request_id: number }) => void;
 }) {
   const attempt = answer(turn);
   const r = attempt.response;
+  const trace = attempt.trace;
   const total = turn.versions.length;
   const rate = decodeRate(attempt, pending);
   const t = useText();
+  const traceLabel = t(trace ? 'chatTrace' : 'chatTraceMissing');
   return (
     <>
       <section className="chat-message">
@@ -111,11 +174,7 @@ const Response = memo(function Response({
               <MessageCopy text={r.reasoning} label={t('copyReasoning')} />
             </details>
           )}
-          {r.content && (
-            <Suspense fallback={<div className="plain">{r.content}</div>}>
-              {pending ? <div className="plain">{r.content}</div> : <Markdown value={r.content} />}
-            </Suspense>
-          )}
+          {r.content && <StreamingMarkdown value={r.content} streaming={pending} />}
           {r.tools.map((call, index) => (
             <details className="tool-preview" key={index} open>
               <summary>
@@ -132,7 +191,7 @@ const Response = memo(function Response({
               {t(attempt.first === null ? 'waitingToken' : 'generating')}
             </div>
           )}
-          {attempt.failed && <Notice tone="red">{t('chatFailed')}</Notice>}
+          {attempt.failed && <Notice tone="red">{t(attempt.failure ?? 'chatFailed')}</Notice>}
           {attempt.stopped && <div className="caption">{t('chatStopped')}</div>}
           {!pending &&
             !attempt.failed &&
@@ -152,6 +211,30 @@ const Response = memo(function Response({
             >
               <RotateCcw size={16} aria-hidden />
             </button>
+            {attempt.profile && (
+              <button
+                type="button"
+                className="chat-action chat-compare"
+                title={t(total > 1 ? 'replyCompareTitle' : 'replyDetailsTitle')}
+                aria-label={t(total > 1 ? 'replyCompareTitle' : 'replyDetailsTitle')}
+                onClick={() => onCompare?.(index)}
+                disabled={!onCompare}
+              >
+                {total > 1 ? <Columns2 size={16} /> : <SlidersHorizontal size={16} />}
+              </button>
+            )}
+            {(trace || (!pending && !attempt.failed)) && (
+              <button
+                type="button"
+                className="chat-action chat-trace"
+                title={traceLabel}
+                aria-label={traceLabel}
+                disabled={!trace}
+                onClick={() => trace && onTrace(trace)}
+              >
+                <Waypoints size={16} />
+              </button>
+            )}
             {total > 1 && (
               <div className="chat-versions" role="group" aria-label={t('replyVersions')}>
                 <button
@@ -198,13 +281,27 @@ const Response = memo(function Response({
 
 function Conversation({ model }: { model: string }) {
   const t = useText();
-  const { snapshot: s, connected } = useLive();
-  const [settings, setSettings] = useState(defaults);
-  const [system, setSystem] = useState('');
-  const [toolInput, setToolInput] = useState('');
-  const [input, setInput] = useState('');
-  const [turns, setTurns] = useState<Turn[]>([]);
-  const [sending, setSending] = useState(false);
+  const s = useEngineState();
+  const {
+    turns,
+    system,
+    toolInput,
+    sampling,
+    input,
+    runId,
+    setTurns,
+    setSystem,
+    setToolInput,
+    setSampling,
+    setInput,
+    clearChat,
+    resetOptions,
+  } = useChatStore();
+  const [setup, setSetup] = useState(false);
+  const [compare, setCompare] = useState<number | null>(null);
+  const [trace, setTrace] = useState<{ run_id: string; request_id: number } | null>(null);
+  const [step, setStep] = useState<'A' | 'B' | 'single' | null>(null);
+  const sending = step !== null;
   const [options, setOptions] = useState(true);
   const [example, setExample] = useState<'curl' | 'Python' | null>(null);
   const [showScroll, setShowScroll] = useState(false);
@@ -212,27 +309,43 @@ function Conversation({ model }: { model: string }) {
   const output = useRef<HTMLDivElement>(null);
   const anchor = useRef<{ index: number; top: number; previous: boolean } | null>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const prevRunId = useRef<string | null>(runId);
   const tools = useMemo(() => parseTools(toolInput), [toolInput]);
-  const ready = connected && s.ready && s.api && s.phase === 'idle';
+  const efforts = useMemo(
+    () => supportedReasoningEfforts(s.architecture, s.capabilities),
+    [s.architecture, s.capabilities],
+  );
+  const ready = s.connected && s.ready && s.api && s.phase === 'idle';
   const last = turns.length ? answer(turns[turns.length - 1]) : undefined;
   const response = last?.response;
   const tokenCount = response?.usage?.completion_tokens;
   const speed = decodeRate(last, sending);
-  const valid =
-    Object.values(settings).every((value) => typeof value === 'boolean' || Number.isFinite(value)) &&
-    settings.temperature >= 0 &&
-    settings.temperature <= 100 &&
-    settings.top_p >= 0.000001 &&
-    settings.top_p <= 1 &&
-    Number.isInteger(settings.max_tokens) &&
-    settings.max_tokens > 0 &&
-    Number.isInteger(settings.top_k) &&
-    settings.top_k >= -1 &&
-    settings.top_k <= 1000000;
+  const settings = useMemo<ChatSettings>(() => {
+    const reasoning_effort = resolveReasoningEffort(sampling.reasoning_effort, efforts);
+    return {
+      ...sampling,
+      reasoning_effort,
+      enable_thinking: reasoning_effort
+        ? reasoning_effort !== 'off' && reasoning_effort !== 'no_think'
+        : sampling.enable_thinking,
+    };
+  }, [sampling, efforts]);
+  const valid = validSampling(settings);
   const code = example ? snippet(example, s.engine_url || 'http://127.0.0.1:31004', model, settings) : '';
   const canSend = ready && valid && tools !== null && !sending;
 
   useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => {
+    if (runId && prevRunId.current && runId !== prevRunId.current) {
+      abort.current?.abort();
+      setSetup(false);
+      setCompare(null);
+      setTrace(null);
+      setExample(null);
+      setShowScroll(false);
+    }
+    if (runId) prevRunId.current = runId;
+  }, [runId]);
   useLayoutEffect(() => {
     const log = output.current;
     if (!log) return;
@@ -254,74 +367,61 @@ function Conversation({ model }: { model: string }) {
     setShowScroll(log.scrollHeight - log.scrollTop - log.clientHeight > 90);
   }, [turns, showScroll]);
 
-  const chooseVersion = useCallback((index: number, version: number) => {
-    if (abort.current) return;
-    const actions = output.current?.querySelector<HTMLElement>(`[data-reply="${index}"]`);
-    if (actions) {
-      anchor.current = {
-        index,
-        top: actions.getBoundingClientRect().top,
-        previous: document.activeElement?.classList.contains('version-prev') ?? false,
-      };
-    }
-    setTurns((current) => selectVersion(current, index, version));
-  }, []);
+  const chooseVersion = useCallback(
+    (index: number, version: number) => {
+      if (abort.current) return;
+      const actions = output.current?.querySelector<HTMLElement>(`[data-reply="${index}"]`);
+      if (actions) {
+        anchor.current = {
+          index,
+          top: actions.getBoundingClientRect().top,
+          previous: document.activeElement?.classList.contains('version-prev') ?? false,
+        };
+      }
+      setTurns((current) => selectVersion(current, index, version));
+    },
+    [setTurns],
+  );
 
   const generate = useCallback(
-    async (prompt: string, retryIndex?: number) => {
+    async (prompt: string, retryIndex?: number, alternate?: ChatSettings) => {
       if (!canSend || abort.current || !prompt.trim()) return;
-      const branch = begin(turns, prompt, retryIndex);
-      if (branch === turns) return;
-      const messages = messagesFor(branch, system);
       const controller = new AbortController();
       abort.current = controller;
-      const turn = { ...answer(branch[branch.length - 1]) };
-      const meter = new DecodeWindow();
-      const started = performance.now();
       if (retryIndex === undefined) setInput('');
-      setSending(true);
       setShowScroll(false);
-      const publish = () => setTurns(updateLast(branch, turn));
-      setTurns(branch);
-      let frame = 0;
+      let secondStarted = false;
       try {
-        const res = await request('chat', { messages, ...settings, tools }, controller.signal);
-        if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream'))
-          throw new Error('Invalid reply');
-        await consumeCompletion(res.body, (reply, token) => {
-          const elapsed = performance.now() - started;
-          if (reply.usage !== turn.response.usage) {
-            turn.liveRate = meter.sample(reply.usage) ?? turn.liveRate;
-          }
-          if (
-            token ||
-            (reply.usage?.completion_tokens && reply.usage.decode_ms !== undefined && turn.first === null)
-          ) {
-            turn.first ??= elapsed;
-            turn.duration = elapsed - turn.first;
-          }
-          turn.elapsed = elapsed;
-          turn.response = reply;
-          if (!frame)
-            frame = requestAnimationFrame(() => {
-              frame = 0;
-              publish();
-            });
+        await runChat({
+          turns,
+          prompt,
+          retryIndex,
+          alternate,
+          profile: { settings, system, toolInput },
+          signal: controller.signal,
+          publish: (next, currentStep) => {
+            setTurns(next);
+            setStep(currentStep);
+            if (currentStep === 'B' && !secondStarted) {
+              secondStarted = true;
+              setCompare(next.length - 1);
+            }
+          },
         });
-      } catch {
-        turn.stopped = controller.signal.aborted;
-        turn.failed = !turn.stopped;
       } finally {
-        cancelAnimationFrame(frame);
-        turn.elapsed = performance.now() - started;
-        publish();
         abort.current = null;
-        setSending(false);
-        if (retryIndex === undefined) textarea.current?.focus({ preventScroll: true });
+        setStep(null);
+        if (retryIndex === undefined && !secondStarted) textarea.current?.focus({ preventScroll: true });
       }
     },
-    [canSend, turns, system, settings, tools],
+    [canSend, turns, system, settings, toolInput, setInput, setTurns],
   );
+  function restore(profile: ChatProfile) {
+    setSampling(profile.settings);
+    setSystem(profile.system);
+    setToolInput(profile.toolInput);
+    setOptions(true);
+  }
   const retry = useCallback(
     (index: number) => {
       if (turns[index]) void generate(turns[index].input, index);
@@ -339,8 +439,7 @@ function Conversation({ model }: { model: string }) {
           className="button"
           type="button"
           onClick={() => {
-            setTurns([]);
-            setInput('');
+            clearChat();
             setShowScroll(false);
           }}
           disabled={sending || !turns.length}
@@ -395,6 +494,8 @@ function Conversation({ model }: { model: string }) {
                   pending={sending && index === turns.length - 1}
                   onRetry={canSend ? retry : undefined}
                   onSelect={sending ? undefined : chooseVersion}
+                  onCompare={sending ? undefined : setCompare}
+                  onTrace={setTrace}
                 />
               ))
             )}
@@ -410,6 +511,35 @@ function Conversation({ model }: { model: string }) {
                 <ArrowDown size={16} />
               </button>
             )}
+            <div className="chat-compose-tools">
+              <PromptTemplates
+                disabled={sending}
+                toolInput={toolInput}
+                insert={(text, tool) => {
+                  setInput((draft) => (draft ? draft + '\n\n' + text : text));
+                  if (tool) {
+                    setToolInput(tool);
+                    setOptions(true);
+                  }
+                  textarea.current?.focus({ preventScroll: true });
+                }}
+              />
+              <button
+                type="button"
+                className="button small chat-ab"
+                onClick={() => setSetup(true)}
+                disabled={!input.trim() || !canSend}
+                title={t('chatCompareTitle')}
+                aria-label={t('chatCompareTitle')}
+              >
+                <Columns2 size={14} /> A/B
+              </button>
+              {(step === 'A' || step === 'B') && (
+                <span className="caption" role="status">
+                  {t('generating')} · {step}
+                </span>
+              )}
+            </div>
             <div className="input-box">
               <textarea
                 name="prompt"
@@ -466,15 +596,7 @@ function Conversation({ model }: { model: string }) {
           <Panel
             title={t('chatConfig')}
             action={
-              <button
-                className="text-link"
-                disabled={sending}
-                onClick={() => {
-                  setSettings(defaults);
-                  setSystem('');
-                  setToolInput('');
-                }}
-              >
+              <button className="text-link" disabled={sending} onClick={resetOptions}>
                 {t('reset')}
               </button>
             }
@@ -491,41 +613,7 @@ function Conversation({ model }: { model: string }) {
                   autoComplete="off"
                 />
               </label>
-              <div className="field-grid">
-                {(
-                  [
-                    ['temperature', 'Temperature', 0, 100, 'any'],
-                    ['top_p', 'Top P', 0.000001, 1, 'any'],
-                    ['top_k', 'Top K', -1, 1000000, 1],
-                    ['max_tokens', t('maxTokens'), 1, undefined, 1],
-                  ] as const
-                ).map(([key, title, min, max, step]) => (
-                  <label className="field" key={key}>
-                    {title}
-                    <input
-                      type="number"
-                      name={key}
-                      form="chat"
-                      disabled={sending}
-                      min={min}
-                      max={max}
-                      step={step}
-                      required
-                      value={Number.isFinite(settings[key]) ? settings[key] : ''}
-                      onChange={(e) => setSettings({ ...settings, [key]: e.target.valueAsNumber })}
-                    />
-                  </label>
-                ))}
-              </div>
-              <label className="flex">
-                <input
-                  type="checkbox"
-                  disabled={sending}
-                  checked={settings.enable_thinking}
-                  onChange={(e) => setSettings({ ...settings, enable_thinking: e.target.checked })}
-                />
-                {t('enableThinking')}
-              </label>
+              <SamplingFields settings={settings} efforts={efforts} change={setSampling} disabled={sending} />
               <details>
                 <summary>{t('tools')}</summary>
                 <p className="caption">{t('toolsHint')}</p>
@@ -542,7 +630,6 @@ function Conversation({ model }: { model: string }) {
                 />
               </details>
               {tools === null && <Notice tone="red">{t('toolsError')}</Notice>}
-              {!valid && <Notice>{t('invalidSampling')}</Notice>}
             </div>
           </Panel>
           <Panel
@@ -567,9 +654,33 @@ function Conversation({ model }: { model: string }) {
                 [t('outcome'), response?.finish || dash],
               ]}
             />
+            <ChatTelemetry attempt={last} limit={s.max_model_len} />
           </Panel>
         </div>
       </div>
+      {setup && (
+        <CompareSetup
+          settings={settings}
+          efforts={efforts}
+          close={() => setSetup(false)}
+          ready={canSend && !!input.trim()}
+          start={(alternate) => {
+            setSetup(false);
+            void generate(input, undefined, alternate);
+          }}
+        />
+      )}
+      {compare !== null && turns[compare] && !trace && !example && (
+        <ReplyCompare
+          turn={turns[compare]}
+          pending={sending}
+          close={() => setCompare(null)}
+          onRestore={restore}
+          onSelect={(version) => chooseVersion(compare, version)}
+          onStop={() => abort.current?.abort()}
+        />
+      )}
+      {trace && <TraceDrawer selected={trace} close={() => setTrace(null)} />}
       {example && (
         <Dialog title={t('snippets')} className="code-dialog" onClose={() => setExample(null)}>
           <CodeCopy
@@ -596,6 +707,6 @@ function Conversation({ model }: { model: string }) {
 }
 
 export default function Playground() {
-  const { snapshot: s } = useLive();
-  return <Conversation key={s.run_id ?? 'unavailable'} model={modelName(s.model_id)} />;
+  const s = useEngineState();
+  return <Conversation model={modelName(s.model_id)} />;
 }

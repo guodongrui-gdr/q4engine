@@ -11,6 +11,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -20,14 +21,41 @@ import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+from time import monotonic_ns
 from urllib.parse import urlsplit
 
 from . import process_linux as linux
 from .history import check_database_files
-from .process_models import Model, ProcessError, discover, launch_flags
+from .launch_values import LAUNCH_ONLY, launch_values, override_keys
+from .process_models import QWEN, Model, ProcessError, capabilities, discover, launch_flags
 
 _START_TIMEOUT = 600.0
 _STOP_TIMEOUT = 30.0
+_PRESET_LIMIT = 32
+_LOG_TAIL_MAX_BYTES = 256 * 1024
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_SECRET_ENV_RE = re.compile(
+    r"(?i)\b(Q4_(?:API_KEY|ADMIN_KEY|CONSOLE_PASSWORD(?:_HASH)?|CONSOLE_(?:SCRAPE|PROMETHEUS)_TOKEN))"
+    r"\s*([=:])\s*([^\s'\"`,;}\]]+|'[^']*'|\"[^\"]*\")"
+)
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--(?:api-key|admin-key))(?:\s+|=)([^\s'\"`,;}\]]+|'[^']*'|\"[^\"]*\")"
+)
+_Launch = tuple[Model, list[str], Path]
+
+
+def _sanitize_log_line(line: str, configured_secrets: tuple[str, ...]) -> str:
+    cleaned = _ANSI_RE.sub("", line)
+    cleaned = _CTRL_RE.sub("", cleaned)
+    for secret in configured_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _SECRET_ENV_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _SECRET_FLAG_RE.sub(r"\1 [REDACTED]", cleaned)
+    return cleaned
 
 
 def unverified(status: Model) -> bool:
@@ -47,6 +75,22 @@ def _private_dir(path: Path) -> Path:
 
 def _key(model: Model) -> str:
     return str(model["path"] or model["id"])
+
+
+def _presets(db: sqlite3.Connection, key: str | None = None) -> dict[str, list[Model]]:
+    rows = db.execute(
+        "SELECT model, name, options FROM presets"
+        + (" WHERE model=?" if key is not None else "")
+        + " ORDER BY model, name COLLATE NOCASE, name",
+        (key,) if key is not None else (),
+    )
+    presets: dict[str, list[Model]] = {}
+    try:
+        for model, name, raw in rows:
+            presets.setdefault(model, []).append({"name": name, "options": json.loads(raw)})
+        return presets
+    except (ValueError, RecursionError) as exc:
+        raise ProcessError("Cannot read saved launch presets", 503) from exc
 
 
 def _read_owner(raw: str) -> Model | None:
@@ -99,7 +143,11 @@ class ProcessManager:
         api_key: str = "",
         admin_key: str = "",
         allow_dry_run: bool = False,
+        gpu_index: int | None = 0,
     ) -> None:
+        if gpu_index is not None and (type(gpu_index) is not int or gpu_index < 0):
+            raise ProcessError("GPU index must be non-negative")
+        self._gpu_index = 0 if gpu_index is None else gpu_index
         self._roots = tuple(Path(root).expanduser().resolve() for root in model_roots)
         self._dir = Path(data_dir).expanduser().resolve()
         if any(self._dir.is_relative_to(root) for root in (*self._roots, Path("/var/models"))):
@@ -154,6 +202,8 @@ class ProcessManager:
         self._state = "external" if binary is None else "stopped"
         self._error: str | None = None
         self._target: str | None = None
+        self._progress: str | None = None
+        self._operation_start = 0
         self._owner: Model | None = None
         self._last_good: Model | None = None
         self._child: subprocess.Popen[bytes] | None = None
@@ -163,10 +213,30 @@ class ProcessManager:
         self._runtime = _private_dir(self._dir / "runtime")
         self._tails = _private_dir(self._dir / "tails")
         self._db = self._dir / "process.sqlite3"
-        os.close(os.open(self._db, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+        # Closing a separate descriptor on an existing database can drop SQLite's process locks.
+        try:
+            db_info = self._db.lstat()
+        except FileNotFoundError:
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                os.close(os.open(self._db, flags, 0o600))
+            except FileExistsError:
+                pass
+            db_info = self._db.lstat()
+        if (
+            not stat.S_ISREG(db_info.st_mode)
+            or db_info.st_nlink != 1
+            or db_info.st_uid != os.geteuid()
+            or db_info.st_mode & 0o077
+        ):
+            raise ProcessError("Expected a private process database", 503)
         with closing(self._connect()) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS settings (model TEXT PRIMARY KEY, options TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS presets (
+                    model TEXT NOT NULL, name TEXT NOT NULL, options TEXT NOT NULL,
+                    PRIMARY KEY(model, name)
+                );
                 CREATE TABLE IF NOT EXISTS lifecycle (id INTEGER PRIMARY KEY, current TEXT, last_good TEXT);
             """)
         self._load()
@@ -291,6 +361,7 @@ class ProcessManager:
             ):
                 state = "external"
             owner = self._owner if state != "external" else None
+            progress = self._progress
             return {
                 "managed": state != "external",
                 "state": state,
@@ -300,28 +371,106 @@ class ProcessManager:
                 "pid": owner["pid"] if owner else None,
                 "dry_run": bool(owner and owner["model"]["dry_run"]),
                 "error": self._error,
+                "progress": progress,
+                "elapsed_ms": (monotonic_ns() - self._operation_start) // 1_000_000
+                if progress
+                else None,
             }
 
-    def _catalog(self) -> tuple[dict[str, Model], dict[str, Model]]:
+    def _catalog(
+        self, *, include_presets: bool = False
+    ) -> tuple[dict[str, Model], dict[str, Model]]:
         try:
             models, drafts = discover(self._roots, self._allow_dry_run)
             profiles: dict[str, str] = {}
+            presets: dict[str, list[Model]] = {}
             if self._binary:
                 with closing(self._connect()) as db:
+                    db.execute("BEGIN")
                     profiles = dict(db.execute("SELECT model, options FROM settings"))
+                    if include_presets:
+                        presets = _presets(db)
             for model in models.values():
-                model["options"] = json.loads(profiles.get(_key(model), "{}"))
+                key = _key(model)
+                model["options"] = json.loads(profiles.get(key, "{}"))
+                # Keep presets out of the launch profile used to locate runtime overrides.
+                if include_presets:
+                    model["presets"] = presets.get(key, [])
             return models, drafts
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise ProcessError("Cannot read the model catalog or launch settings", 503) from exc
 
     def models(self) -> Model:
-        models, drafts = self._catalog()
+        models, drafts = self._catalog(include_presets=True)
+        items = []
+        for model in models.values():
+            entry = dict(model)
+            if entry.get("available"):
+                entry["capabilities"] = capabilities(entry["architecture"])
+            items.append(entry)
         return {
             "process": self.status(),
-            "models": list(models.values()),
+            "models": items,
             "drafts": list(drafts.values()),
         }
+
+    def tail_log(self, max_bytes: int = 32768) -> Model:
+        """Read a bounded, sanitized tail of the configured engine log file."""
+        if self._log is None:
+            return {"enabled": False, "lines": [], "truncated": False}
+        limit = max(1, min(int(max_bytes), _LOG_TAIL_MAX_BYTES))
+        try:
+            directory = os.open(self._log.parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if os.readlink(f"/proc/self/fd/{directory}") != str(self._log.parent):
+                    raise ProcessError("Cannot verify the engine log directory", 503)
+                fd = os.open(
+                    self._log.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory,
+                )
+            finally:
+                os.close(directory)
+        except FileNotFoundError:
+            return {"enabled": True, "lines": [], "truncated": False}
+        except OSError as exc:
+            raise ProcessError("Cannot open the configured engine log", 503) from exc
+
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                os.close(fd)
+                raise ProcessError(
+                    "Use a private engine log owned by the Console user (mode 0600)"
+                )
+            size = info.st_size
+            truncated = size > limit
+            offset = max(0, size - limit)
+            with os.fdopen(fd, "rb") as stream:
+                if offset > 0:
+                    stream.seek(offset - 1)
+                    raw = stream.read(limit + 1)
+                    starts_at_line = raw[:1] == b"\n"
+                    raw = raw[1:]
+                else:
+                    starts_at_line = True
+                    raw = stream.read(limit)
+        except ProcessError:
+            raise
+        except OSError as exc:
+            raise ProcessError("Cannot read the configured engine log", 503) from exc
+
+        text = raw.decode("utf-8", errors="replace")
+        if truncated and not starts_at_line and "\n" in text:
+            text = text.split("\n", 1)[1]
+        configured = (self._api_key, self._admin_key)
+        lines = [_sanitize_log_line(line, configured) for line in text.splitlines()]
+        return {"enabled": True, "lines": lines, "truncated": truncated}
 
     @contextmanager
     def _control(self) -> Iterator[None]:
@@ -343,11 +492,15 @@ class ProcessManager:
         except (OSError, sqlite3.Error) as exc:
             raise ProcessError("Cannot access process state or start the engine", 503) from exc
         finally:
-            self._target = None
+            with self._snapshot:
+                self._target = self._progress = None
             self._busy.release()
 
     def save(self, payload: Model) -> Model:
-        if not isinstance(payload, dict) or set(payload) != {"id", "options"}:
+        if not isinstance(payload, dict) or set(payload) - {"expected_options"} != {
+            "id",
+            "options",
+        }:
             raise ProcessError("Expected a model ID and launch options")
         with self._control():
             models, drafts = self._catalog()
@@ -355,6 +508,8 @@ class ProcessManager:
             if not isinstance(model_id, str) or model_id not in models:
                 raise ProcessError("Unknown model ID", 404)
             model = models[model_id]
+            if "expected_options" in payload and model["options"] != payload["expected_options"]:
+                raise ProcessError("Launch options changed. Refresh Models and retry.", 409)
             options = payload["options"]
             launch_flags(model, options, drafts)
             with closing(self._connect()) as db, db:
@@ -364,7 +519,54 @@ class ProcessManager:
                 )
             return dict(model, options=options)
 
-    def _prepare(self, model_id: str | None, restore: bool) -> tuple[Model, list[str], Path]:
+    def preset(self, payload: Model, *, delete: bool = False) -> Model:
+        """Edit a named copy without changing the model's next launch."""
+        raw_name = payload.get("name")
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name.isprintable()
+            or not 1 <= len(raw_name.strip()) <= 48
+        ):
+            raise ProcessError("Use a preset name with 1 to 48 printable characters")
+        name = raw_name.strip()
+        with self._control():
+            models, drafts = self._catalog()
+            model_id = payload.get("id")
+            if not isinstance(model_id, str) or model_id not in models:
+                raise ProcessError("Unknown model ID", 404)
+            model = models[model_id]
+            key = _key(model)
+            options = payload.get("options")
+            if not delete:
+                if not isinstance(options, dict):
+                    raise ProcessError("Expected launch options")
+                launch_flags(model, options, drafts)
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                saved = {p["name"]: p["options"] for p in _presets(db, key).get(key, [])}
+                if "expected_options" in payload and saved.get(name) != payload["expected_options"]:
+                    raise ProcessError("Launch preset changed. Refresh Models and retry.", 409)
+                if delete:
+                    if name not in saved:
+                        raise ProcessError("Unknown launch preset", 404)
+                    db.execute("DELETE FROM presets WHERE model=? AND name=?", (key, name))
+                else:
+                    if name not in saved and len(saved) >= _PRESET_LIMIT:
+                        raise ProcessError("Each model supports up to 32 launch presets")
+                    db.execute(
+                        "INSERT OR REPLACE INTO presets VALUES(?,?,?)",
+                        (key, name, json.dumps(options, sort_keys=True)),
+                    )
+                return {"presets": _presets(db, key).get(key, [])}
+
+    def _runtime_file(self, model: Model, cors: str) -> Path:
+        # Each launch profile has its own saved overrides, including when restoring.
+        profile = json.dumps(model, sort_keys=True).encode()
+        if cors:
+            profile += b"\0cors=" + cors.encode()
+        return self._runtime / (hashlib.sha256(profile).hexdigest() + ".json")
+
+    def _prepare(self, model_id: str | None, restore: bool) -> _Launch:
         binary = self._binary
         if not binary or not binary.is_file() or not os.access(binary, os.X_OK):
             raise ProcessError("The configured q4_serve executable is unavailable", 503)
@@ -391,12 +593,7 @@ class ProcessManager:
         flags = launch_flags(model, model["options"], drafts)
         _private_dir(self._runtime)
         _private_dir(self._tails)
-        # Reusing a previous hot override for a new launch profile could silently
-        # defeat the operator's requested change. Return to it when restoring.
-        profile = json.dumps(model, sort_keys=True).encode()
-        if self._cors_origin:
-            profile += b"\0cors=" + self._cors_origin.encode()
-        runtime = self._runtime / (hashlib.sha256(profile).hexdigest() + ".json")
+        runtime = self._runtime_file(model, self._cors_origin)
         if runtime.is_symlink() or (
             runtime.exists() and (not runtime.is_file() or runtime.stat().st_nlink != 1)
         ):
@@ -423,7 +620,9 @@ class ProcessManager:
             ):
                 raise ProcessError("Cannot verify engine ownership", 409)
             headers = {}
-            if self._api_key and route != "/ready":
+            if route == "/admin/config":
+                headers["Authorization"] = "Bearer " + self._admin_key
+            elif self._api_key and route != "/ready":
                 headers["Authorization"] = "Bearer " + self._api_key
             conn.request("GET", route, headers=headers)
             response = conn.getresponse()
@@ -465,6 +664,7 @@ class ProcessManager:
             if linux.owns_listener(child.pid, self._bind_host, self._port):
                 if linux.identity(owner) != "owned":
                     raise ProcessError("Cannot verify engine ownership", 409)
+                self._progress = "checking_ready"
                 if self._ready(owner) and child.poll() is None:
                     return
             time.sleep(0.15)
@@ -526,9 +726,18 @@ class ProcessManager:
         )
         if model["dry_run"]:
             env["CUDA_VISIBLE_DEVICES"] = ""
+        elif self._gpu_index != 0:
+            env["CUDA_VISIBLE_DEVICES"] = str(self._gpu_index)
         tail_id = uuid.uuid4().hex if self._admin_key else ""
         tail = self._tails / (tail_id + ".json")
-        with linux.gpu_lease(model["dry_run"], self._idle_context) as fds:
+        self._progress = "spawning" if model["dry_run"] else "waiting_gpu"
+        lease = (
+            linux.gpu_lease(model["dry_run"], self._idle_context)
+            if self._gpu_index == 0
+            else linux.gpu_lease(model["dry_run"], self._idle_context, self._gpu_index)
+        )
+        with lease as fds:
+            self._progress = "spawning"
             if not linux.port_free(self._bind_host, self._port):
                 raise ProcessError("Engine port is occupied", 409)
             if tail_id:
@@ -563,10 +772,12 @@ class ProcessManager:
                 host=self._bind_host,
                 port=self._port,
                 tail=tail_id,
+                cors_origin=self._cors_origin,
             )
             with self._snapshot:
                 self._owner = owner
                 self._state = "loading"
+                self._progress = "loading"
             self._persist()
             self._wait_ready(child, owner)
             self._mark_running(owner)
@@ -594,6 +805,7 @@ class ProcessManager:
         owner = self._owner
         if not owner:
             raise ProcessError("No managed process to stop", 409)
+        self._progress = "stopping"
         linux.terminate(owner)
         self._state = owner["state"] = "stopping"
         self._persist()
@@ -617,32 +829,110 @@ class ProcessManager:
             self._state = "stopped"
         self._persist()
 
-    def action(self, action: str, model_id: str | None = None) -> Model:
+    def _plan(self, action: str, model_id: str | None) -> _Launch | None:
         if action not in ("start", "stop", "switch", "restart", "restore"):
             raise ProcessError("Unknown process action")
+        if action in ("switch", "restart", "stop"):
+            if not self._owner:
+                raise ProcessError("No managed process is running", 409)
+            if self._state == "stopping" and action != "stop":
+                raise ProcessError("The managed process is still stopping", 409)
+            current_id = self._owner["model"]["id"]
+            if action in ("restart", "stop") and model_id not in (None, current_id):
+                raise ProcessError("The selected model is no longer running", 409)
+            if action == "stop":
+                return None
+            if action == "restart":
+                model_id = current_id
+        elif self._owner:
+            raise ProcessError("A managed process is already running", 409)
+        return self._prepare(model_id, action == "restore")
+
+    def _preview(self, action: str, plan: _Launch | None) -> Model:
+        """Read the running instance and the selected launch under the same process lock."""
+        owner = self._owner
+        config: Model = {}
+        current: Model | None = None
+        current_overrides: list[str] = []
+        if owner and self._admin_key and self._state == "running":
+            model = owner["model"]
+            config = self._get("/admin/config", owner)
+            if config.get("model_id") == model["id"] and isinstance(config.get("settings"), dict):
+                current = dict(config["settings"])
+                current["max_connections"] = 128
+                if model.get("architecture") == QWEN:
+                    current["mtp_depth"] = 0
+                for key in LAUNCH_ONLY:
+                    if key in model["options"]:
+                        current[key] = model["options"][key]
+                # A corrupt old file must never prevent stopping the process or
+                # switching to a working profile.
+                try:
+                    cors = owner.get("cors_origin", self._cors_origin)
+                    if cors in ("", "*") and model.get("architecture"):
+                        runtime = self._runtime_file(model, cors)
+                        current_overrides = override_keys(runtime, model)
+                except ProcessError:
+                    pass
+                if "max_kv_pages" in current_overrides:
+                    current.pop("gpu_memory_utilization", None)
+        if plan:
+            target, flags, runtime = plan
+            settings, overrides, automatic = launch_values(target, runtime, self._cors_origin)
+        else:
+            # Only a stop request has no new launch configuration.
+            assert owner is not None
+            target, flags = owner["model"], []
+            settings, overrides, automatic = {}, [], []
+        result: Model = {
+            "pid": owner["pid"] if owner else None,
+            "model_id": target["id"],
+            "path": target.get("path", ""),
+            "architecture": target.get("architecture"),
+            "dry_run": target["dry_run"],
+            "run_id": config.get("run_id"),
+            "revision": config.get("revision"),
+            "current": current,
+            "current_overrides": current_overrides,
+            "next": settings,
+            "overrides": overrides,
+            "automatic": automatic,
+        }
+        # Bind the confirmation to the process identity even without admin access.
+        # Include the launch flags so a different draft path also invalidates it.
+        identity = owner["marker"] if owner else None
+        binding = [action, identity, target, flags, result]
+        result["confirmation"] = hashlib.sha256(
+            json.dumps(binding, sort_keys=True).encode()
+        ).hexdigest()
+        return result
+
+    def preview(self, action: str, model_id: str | None = None) -> Model:
+        with self._control():
+            return self._preview(action, self._plan(action, model_id))
+
+    def action(
+        self, action: str, model_id: str | None = None, confirmation: str | None = None
+    ) -> Model:
         with self._control(), ExitStack() as stack:
-            if action in ("switch", "restart", "stop"):
-                if not self._owner:
-                    raise ProcessError("No managed process is running", 409)
-                if self._state == "stopping" and action != "stop":
-                    raise ProcessError("The managed process is still stopping", 409)
-                current_id = self._owner["model"]["id"]
-                if action in ("restart", "stop") and model_id not in (None, current_id):
-                    raise ProcessError("The selected model is no longer running", 409)
-                if action == "restart":
-                    model_id = current_id
-            elif self._owner:
-                raise ProcessError("A managed process is already running", 409)
-            if action != "stop":
-                model, args, runtime = self._prepare(model_id, action == "restore")
+            with self._snapshot:
+                self._operation_start = monotonic_ns()
+                self._progress = "preparing"
+            plan = self._plan(action, model_id)
+            if (
+                confirmation is not None
+                and confirmation != self._preview(action, plan)["confirmation"]
+            ):
+                raise ProcessError("Instance or launch settings changed. Preview again.", 409)
+            if plan:
                 output = stack.enter_context(self._output())
-                self._target = model["id"]
+                self._target = plan[0]["id"]
             self._error = None
             if self._owner:
                 self._stop()
-            if action != "stop":
+            if plan:
                 try:
-                    self._spawn(model, args, runtime, output)
+                    self._spawn(*plan, output)
                 except (ProcessError, OSError, sqlite3.Error) as exc:
                     if self._state != "stopping":
                         self._state = "failed"
@@ -650,5 +940,5 @@ class ProcessManager:
                         str(exc) if isinstance(exc, ProcessError) else "Unable to start the engine"
                     )
                     raise
-            self._target = None
+            self._target = self._progress = None
             return self.status()

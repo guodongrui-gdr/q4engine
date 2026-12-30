@@ -40,6 +40,7 @@ async def console(settings: Settings) -> AsyncIterator[tuple[httpx.AsyncClient, 
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
+                ws="none",
                 log_config=None,
                 access_log=False,
                 proxy_headers=False,
@@ -130,7 +131,7 @@ async def test_external_stream_and_final_snapshot(
             start.raise_for_status()
             ready = await asyncio.wait_for(event(lambda s: s["ready"] and s["tracking"]), 10)
             assert ready["dry_run"] and ready["metrics"]["q4engine_dry_run"] == 1
-            body = {"prompt": prompt, "top_k": 1, "max_tokens": 24}
+            body = {"model": MODEL, "prompt": prompt, "top_k": 1, "max_tokens": 24}
             short = await external.post("/v1/completions", json=body)
             output = short.raise_for_status().json()["choices"][0]["text"]
             assert len(output) > 12

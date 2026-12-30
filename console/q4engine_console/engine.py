@@ -40,6 +40,46 @@ def _detail(response: httpx.Response) -> str:
     return "Engine operation failed. Check the service status before retrying."
 
 
+def _context_error(event: object) -> bool:
+    # Backend exception text may include user data. Only return a fixed category.
+    if not isinstance(event, dict) or not isinstance(event.get("error"), dict):
+        return False
+    message = event["error"].get("message")
+    return isinstance(message, str) and message.startswith(
+        (
+            "Context length exceeded.",
+            "prompt_ids + max_tokens exceeds ",
+            "Hy41EngineBackend: prompt and requested output exceed the KV Cache token limit",
+        )
+    )
+
+
+async def _chat_error(response: httpx.Response) -> HTTPException:
+    status = response.status_code
+    if status in (400, 422):
+        data = bytearray()
+        try:
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > 4096:
+                    return HTTPException(422, "chat_invalid")
+                data.extend(chunk)
+            if _context_error(json.loads(data)):
+                return HTTPException(422, "chat_context")
+        except (ValueError, RecursionError, httpx.HTTPError):
+            pass
+        return HTTPException(422, "chat_invalid")
+    if status in (401, 403):
+        # Do not expire a valid Console session for an engine credential error.
+        return HTTPException(502, "chat_auth")
+    if status == 413:
+        return HTTPException(413, "chat_size")
+    if status in (408, 504):
+        return HTTPException(504, "chat_timeout")
+    if status in (429, 503):
+        return HTTPException(503, "chat_busy")
+    return HTTPException(502, "chat_unavailable")
+
+
 class Engine:
     def __init__(self, settings: Settings):
         self.client = httpx.AsyncClient(
@@ -51,13 +91,21 @@ class Engine:
         )
         self.admin_headers = bearer(settings.admin_key)
         self.api_headers = bearer(settings.api_key)
+        self._trace_grant = ""
 
     async def get(self, path: str) -> httpx.Response:
         if path.startswith("/admin/"):
             headers = self.admin_headers
         else:
             headers = self.api_headers if path not in ("/health", "/ready") else {}
-        return await self.client.get(path, headers=headers)
+        response = await self.client.get(path, headers=headers)
+        if path.partition("?")[0] == "/admin/requests" and self.admin_headers:
+            # Only the authenticated trace feed can opt a local chat into correlation.
+            grant = response.headers.get("X-Q4-Trace-Grant", "")
+            self._trace_grant = (
+                grant if response.is_success and re.fullmatch("[0-9a-f]{32}", grant) else ""
+            )
+        return response
 
     async def admin(
         self, path: str, payload: Record | None = None, condition: Record | None = None
@@ -89,26 +137,50 @@ class Engine:
         return result
 
     async def open_chat(self, body: Record) -> httpx.Response:
+        headers = self.api_headers.copy()
+        if self._trace_grant:
+            headers["X-Q4-Trace-Grant"] = self._trace_grant
         request = self.client.build_request(
             "POST",
             "/v1/chat/completions",
             json=body,
-            headers=self.api_headers,
+            headers=headers,
             timeout=httpx.Timeout(600, connect=5, pool=5),
         )
-        response = await self.client.send(request, stream=True)
+        try:
+            response = await self.client.send(request, stream=True)
+        except httpx.TimeoutException:
+            raise HTTPException(504, "chat_timeout") from None
+        except httpx.HTTPError:
+            raise HTTPException(502, "chat_unavailable") from None
         if not response.is_success or not response.headers.get("content-type", "").startswith(
             "text/event-stream"
         ):
-            await response.aclose()
-            raise HTTPException(
-                502, f"Engine rejected the chat request (HTTP {response.status_code})"
-            )
+            try:
+                error = await _chat_error(response)
+            finally:
+                await response.aclose()
+            raise error
         return response
+
+    def chat_headers(self, response: httpx.Response) -> dict[str, str]:
+        headers = {"X-Accel-Buffering": "no"}
+        run_id = response.headers.get("X-Q4-Run-Id", "")
+        request_id = response.headers.get("X-Q4-Request-Id", "")
+        if (
+            self._trace_grant
+            and run_id != self._trace_grant
+            and re.fullmatch("[0-9a-f]{32}", run_id)
+            and re.fullmatch("[1-9][0-9]{0,15}", request_id)
+            and int(request_id) <= 2**53 - 1
+        ):
+            headers.update({"X-Q4-Run-Id": run_id, "X-Q4-Request-Id": request_id})
+        return headers
 
 
 async def chat_stream(response: httpx.Response) -> AsyncIterator[bytes]:
     """Close the upstream stream promptly on user cancellation or browser disconnect."""
+    failure = b'data: {"error":{"message":"Stream interrupted"}}\n\n'
     try:
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
@@ -120,10 +192,14 @@ async def chat_stream(response: httpx.Response) -> AsyncIterator[bytes]:
             # A failure after HTTP 200 may include the engine's raw exception message.
             event = json.loads(payload)
             if not isinstance(event, dict) or "error" in event:
+                if _context_error(event):
+                    failure = b'data: {"error":{"code":"chat_context"}}\n\n'
                 break
             yield (line + "\n\n").encode()
+    except httpx.TimeoutException:
+        failure = b'data: {"error":{"code":"chat_timeout"}}\n\n'
     except (httpx.HTTPError, ValueError, RecursionError):
         pass
     finally:
         await response.aclose()
-    yield b'data: {"error":{"message":"Stream interrupted"}}\n\n'
+    yield failure

@@ -1,0 +1,100 @@
+.bench-setup code {
+  border: 1px solid var(--line);
+  background: var(--input);
+  padding: 14px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.bench-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.bench-modes .button {
+  font-size: 12px;
+  padding: 7px 11px;
+  color: var(--sub);
+}
+.bench-modes [aria-pressed='true'] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+}
+.bench-safety {
+  display: flex;
+  flex-direction: column;
+}
+.bench-safety .rows {
+  margin-bottom: var(--gap);
+}
+.bench-safety > .stack {
+  margin-top: auto;
+}
+.bench-guard {
+  border-top: 1px solid var(--separator);
+  padding-top: var(--gap);
+}
+.bench-guard h3 {
+  color: var(--sub);
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.bench-steps {
+  list-style: none;
+  padding: 12px 14px;
+  margin-bottom: var(--gap);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  background: var(--input);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.bench-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.bench-step-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-family: var(--mono);
+  font-size: 11px;
+  border: 1px solid var(--strong-line);
+  color: var(--muted);
+}
+.bench-step.done {
+  color: var(--green);
+}
+.bench-step.done .bench-step-index {
+  border-color: color-mix(in srgb, var(--green) 50%, transparent);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+.bench-step.active {
+  color: var(--accent);
+}
+.bench-step.active .bench-step-index {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.bench-step-sep {
+  color: var(--strong-line);
+  font-size: 12px;
+}
+@media (max-width: 700px) {
+  .bench-active .grid-two > .stack {
+    border-top: 1px solid var(--separator);
+    padding-top: var(--gap);
+  }
+}

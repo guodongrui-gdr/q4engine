@@ -20,34 +20,14 @@ import {
   traceKey,
   width,
 } from '../format';
-import { href, match, rangeOf, type Filter, type Range } from '../history';
+import { href, rangeOf, type Filter } from '../history';
+import { historicalFilter } from '../performance';
 import type { Trace, Requests } from '../types';
-import { Badge, Dialog, Empty, Label, Notice, Panel, Rows, TextLink } from './UI';
+import { Badge, Dialog, Empty, Label, Loading, Notice, Panel, Rows, TextLink } from './UI';
+import { isActive, matchesTrace, timelineBreakdown, type Sort, type Order } from '../requestFilters';
 import './traces.css';
 
-export const activePhases = [
-  'received',
-  'tokenize',
-  'admission',
-  'waiting_prefill',
-  'prefill',
-  'decode',
-] as const;
-export const completedPhases = [
-  'completed',
-  'cancelled',
-  'rejected',
-  'timeout',
-  'failed',
-  'unknown',
-] as const;
-export const isActive = (phase: string) => activePhases.some((p) => p === phase);
-export type Sort = 'started_at_ms' | 'ttft_ms' | 'elapsed_ms' | 'decode_tok_s';
-export type Order = 'asc' | 'desc';
-
-export function matchesTrace(r: Trace, filter: Filter, range: Range) {
-  return match(r, filter) && r.started_at_ms >= range.start_ms && r.started_at_ms <= range.end_ms;
-}
+export { matchesTrace } from '../requestFilters';
 
 // An interrupted request can reappear after reconnecting. The cached "unknown"
 // row is provisional, while a confirmed outcome always supersedes a live snapshot.
@@ -86,13 +66,20 @@ function Phase({ phase }: { phase: Trace['phase'] }) {
   );
 }
 
-function TraceDrawer({ selected, close }: { selected: Trace; close: () => void }) {
+type DrawerProps = {
+  selected: Trace | Pick<Trace, 'run_id' | 'request_id'>;
+  close: () => void;
+};
+
+export function TraceDrawer({ selected, close }: DrawerProps) {
   const { snapshot: s } = useLive();
   const t = useText();
-  const live = s.active.find((p) => sameTrace(p, selected));
-  const done = s.last_completed.find((p) => sameTrace(p, selected));
-  const incomplete = !finalTrace(selected) && !live && !done;
-  const { data } = useQuery({
+  const initial = 'phase' in selected ? selected : undefined;
+  const matches = (p: Trace) => sameTrace(p, selected);
+  const live = s.active.find(matches);
+  const done = s.last_completed.find(matches);
+  const incomplete = !finalTrace(initial) && !live && !done;
+  const { data, error, isPending } = useQuery({
     queryKey: ['request', selected.run_id, selected.request_id],
     queryFn: ({ signal }) =>
       api<Requests>(
@@ -101,28 +88,54 @@ function TraceDrawer({ selected, close }: { selected: Trace; close: () => void }
         signal,
       ),
     enabled: incomplete,
-    refetchInterval: (q) => (finalTrace(q.state.data?.items[0]) ? false : 4000),
+    staleTime: 0,
+    refetchInterval: (q) => (!s.tracking || finalTrace(q.state.data?.items[0]) ? false : 4000),
   });
-  const r = displayedTrace(selected, live, done, data?.items[0]);
-  const segments = [
-    [t('tokenize'), r.tokenize_ms, 'var(--blue)'],
-    [t('queueDuration'), r.queue_wait_ms, 'var(--amber)'],
-    [t('queuedTwo'), r.prefill_wait_ms, 'var(--teal)'],
-    [t('prefill'), r.prefill_ms, 'var(--violet)'],
-    [t('decode'), r.decode_ms, 'var(--accent)'],
-  ] as const;
-  const total = segments.reduce((acc, [, n]) => acc + (n ?? 0), 0);
+  const saved = data?.items[0];
+  const r = initial ? displayedTrace(initial, live, done, saved) : (done ?? live ?? saved);
   return (
     <Dialog
       drawer
       className="trace-drawer"
       title={
         <>
-          {t('detailTitle')} <span className="mono">#{r.request_id}</span>
+          {t('detailTitle')} <span className="mono">#{selected.request_id}</span>
         </>
       }
       onClose={close}
     >
+      {incomplete && error && <Notice tone="red">{errorText(error)}</Notice>}
+      {r ? (
+        <TraceDetails r={r} live={!!live} incomplete={incomplete} />
+      ) : isPending ? (
+        <Loading />
+      ) : (
+        !error && (
+          <Notice>
+            {s.tracking ? t('traceAwaiting') : !s.admin ? managementHint(s) : t('alert_tracking_unavailable')}
+          </Notice>
+        )
+      )}
+    </Dialog>
+  );
+}
+
+function TraceDetails({ r, live, incomplete }: { r: Trace; live: boolean; incomplete: boolean }) {
+  const t = useText();
+  const segments: [string, number | null, string][] = [
+    [t('tokenize'), r.tokenize_ms, 'var(--blue)'],
+    [t('queueDuration'), r.queue_wait_ms, 'var(--amber)'],
+    [t('queuedTwo'), r.prefill_wait_ms, 'var(--teal)'],
+    [t('prefill'), r.prefill_ms, 'var(--violet)'],
+    [t('decode'), r.decode_ms, 'var(--accent)'],
+  ];
+  const { total, other, overlap } = timelineBreakdown(
+    r.elapsed_ms,
+    segments.map(([, n]) => n),
+  );
+  if (other !== null && other > 0) segments.push([t('traceUnclassified'), other, 'var(--muted)']);
+  return (
+    <>
       {incomplete && isActive(r.phase) && <Notice>{t('traceLiveOnly')}</Notice>}
       <div className="trace-summary">
         <Phase phase={r.phase} />
@@ -151,7 +164,8 @@ function TraceDrawer({ selected, close }: { selected: Trace; close: () => void }
       </div>
       <section>
         <h3>{t('execution')}</h3>
-        {total > 0 && (
+        {overlap && <p className="caption">{t('traceOverlapNote')}</p>}
+        {!overlap && total !== null && total > 0 && (
           <div className="timeline" aria-hidden>
             {segments.map(([label, n, color]) => (
               <span key={label} style={{ width: width(ratio(n, total)), background: color }} />
@@ -207,7 +221,7 @@ function TraceDrawer({ selected, close }: { selected: Trace; close: () => void }
           ]}
         />
       </section>
-    </Dialog>
+    </>
   );
 }
 
@@ -222,6 +236,13 @@ interface TableProps {
 export function TraceTable({ items, sort, order, onSort, compact = false }: TableProps) {
   const t = useText();
   const [selected, setSelected] = useState<Trace | null>(null);
+  const stage = sort === 'queue_wait_ms' || sort === 'prefill_wait_ms' || sort === 'prefill_ms' ? sort : null;
+  const stageName =
+    stage === 'queue_wait_ms'
+      ? t('queueDuration')
+      : stage === 'prefill_wait_ms'
+        ? t('queuedTwo')
+        : t('prefill');
   function sortable(key: Sort, label: string) {
     const Icon = sort === key ? (order === 'desc' ? ArrowDown : ArrowUp) : ArrowUpDown;
     return (
@@ -251,7 +272,8 @@ export function TraceTable({ items, sort, order, onSort, compact = false }: Tabl
                 {t('tokensColumn')}
               </th>
               {sortable('ttft_ms', 'TTFT')}
-              {!compact && <th scope="col">TPOT</th>}
+              {!compact && sortable('tpot_ms', 'TPOT')}
+              {stage && sortable(stage, stageName)}
               {sortable('decode_tok_s', 'tok/s')}
               {sortable('elapsed_ms', t('elapsed'))}
               <th scope="col">
@@ -271,20 +293,37 @@ export function TraceTable({ items, sort, order, onSort, compact = false }: Tabl
                     #{r.request_id}
                   </button>
                 </td>
-                <td title={exactTime(r.started_at_ms)}>{clock(r.started_at_ms, !compact)}</td>
-                <td>
+                <td className="trace-start" title={exactTime(r.started_at_ms)}>
+                  {clock(r.started_at_ms, !compact)}
+                </td>
+                <td className="trace-phase">
                   <Phase phase={r.phase} />
                 </td>
                 <td title={r.model_id} className="trace-model">
                   {r.model_id}
                 </td>
-                <td>
+                <td className="trace-tokens" data-label={t('tokensColumn')}>
                   {num(r.prompt_tokens)} <span className="muted">/</span> {num(r.completion_tokens)}
                 </td>
-                <td>{ms(r.ttft_ms)}</td>
-                {!compact && <td>{ms(r.tpot_ms)}</td>}
-                <td>{num(r.decode_tok_s, 1)}</td>
-                <td>{duration(r.elapsed_ms)}</td>
+                <td className="trace-ttft" data-label="TTFT">
+                  {ms(r.ttft_ms)}
+                </td>
+                {!compact && (
+                  <td className="trace-tpot" data-label="TPOT">
+                    {ms(r.tpot_ms)}
+                  </td>
+                )}
+                {stage && (
+                  <td className="trace-stage" data-label={stageName}>
+                    {ms(r[stage])}
+                  </td>
+                )}
+                <td className="trace-rate" data-label="tok/s">
+                  {num(r.decode_tok_s, 1)}
+                </td>
+                <td className="trace-elapsed" data-label={t('elapsed')}>
+                  {duration(r.elapsed_ms)}
+                </td>
                 <td>
                   <ChevronRight size={14} />
                 </td>
@@ -302,14 +341,16 @@ export function RecentRequests({ filter: f }: { filter: Filter }) {
   const t = useText();
   const { snapshot: s } = useLive();
   const range = rangeOf(f, s.ts);
+  const historical = historicalFilter(f);
   const history = useQuery({
-    queryKey: ['recent', f, s.run_id],
+    queryKey: ['recent', f, f.range ? null : s.run_id],
     queryFn: ({ signal }) =>
       api<Requests>(
         'requests?' +
           query({
             ...range,
             model_id: f.model_id,
+            time_mode: 'overlap',
             run_id: f.run_id,
             sort: 'started_at_ms',
             order: 'desc',
@@ -324,7 +365,7 @@ export function RecentRequests({ filter: f }: { filter: Filter }) {
   const saved = currentHistory(history.data?.items ?? [], s.active, s.last_completed);
   const items = [...s.active, ...s.last_completed, ...saved];
   const list = Array.from(new Map(items.map((r) => [traceKey(r), r])).values())
-    .filter((r) => matchesTrace(r, f, range))
+    .filter((r) => matchesTrace(r, f, range, 'overlap', s.ts))
     .sort((a, b) => b.started_at_ms - a.started_at_ms)
     .slice(0, 5);
   return (
@@ -332,7 +373,7 @@ export function RecentRequests({ filter: f }: { filter: Filter }) {
       title={t('recentRequests')}
       icon={Waypoints}
       className="trace-panel"
-      action={<TextLink href={href('requests', f)}>{t('seeAll')}</TextLink>}
+      action={<TextLink href={href('requests', f) + '&time_mode=overlap'}>{t('seeAll')}</TextLink>}
     >
       {history.error && <Notice tone="red">{errorText(history.error)}</Notice>}
       {!!list.length && <TraceTable items={list} compact />}
@@ -342,15 +383,17 @@ export function RecentRequests({ filter: f }: { filter: Filter }) {
           title={
             history.isPending
               ? t('loading')
-              : s.tracking
-                ? t('noRequests')
-                : !s.admin
-                  ? managementHint(s)
-                  : t('alert_tracking_unavailable')
+              : historical
+                ? t('noMatches')
+                : s.tracking
+                  ? t('noRequests')
+                  : !s.admin
+                    ? managementHint(s)
+                    : t('alert_tracking_unavailable')
           }
         >
-          {!s.online && <TextLink href="#/models">{t('models')}</TextLink>}
-          {s.ready && s.tracking && <TextLink href="#/chat">{t('startChat')}</TextLink>}
+          {!historical && !s.online && <TextLink href="#/models">{t('models')}</TextLink>}
+          {!historical && s.ready && s.tracking && <TextLink href="#/chat">{t('startChat')}</TextLink>}
         </Empty>
       )}
     </Panel>

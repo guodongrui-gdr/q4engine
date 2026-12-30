@@ -7,7 +7,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <random>
+#include <stdexcept>
+#include <unistd.h>
 
 namespace q4::engine {
 
@@ -22,13 +23,17 @@ int64_t unix_ms() noexcept {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-std::string new_run_id() {
-    std::random_device source;
-    std::string id;
+std::string random_hex_id() {
+    unsigned char bytes[16];
+    if (::getentropy(bytes, sizeof(bytes)) != 0) {
+        throw std::runtime_error("Could not initialize request tracking");
+    }
     constexpr char digits[] = "0123456789abcdef";
-    for (int i = 0; i < 4; ++i) {
-        auto bits = source();
-        for (int j = 0; j < 8; ++j, bits >>= 4) id.push_back(digits[bits & 15u]);
+    std::string id;
+    id.reserve(2 * sizeof(bytes));
+    for (const auto byte : bytes) {
+        id.push_back(digits[byte >> 4]);
+        id.push_back(digits[byte & 15u]);
     }
     return id;
 }
@@ -281,7 +286,8 @@ RequestScope::~RequestScope() {
 }
 
 RequestHistory::RequestHistory(std::string model_id)
-    : run_id_(new_run_id()), model_id_(std::move(model_id)), completed_(kRetainedRequests) {}
+    : run_id_(random_hex_id()), trace_grant_(random_hex_id()), model_id_(std::move(model_id)),
+      completed_(kRetainedRequests) {}
 
 RequestHistory::~RequestHistory() = default;
 
@@ -357,7 +363,14 @@ HttpResponse RequestHistory::read(std::string_view query) const {
     HttpResponse response;
     response.body = page(after, static_cast<size_t>(limit));
     response.extra_headers.emplace_back("Cache-Control", "no-store");
+    // Console can link its own streams to traces without sending the admin key
+    // to the inference route. The grant expires when this process exits.
+    response.extra_headers.emplace_back("X-Q4-Trace-Grant", trace_grant_);
     return response;
+}
+
+bool RequestHistory::allows_trace_headers(std::string_view grant) const noexcept {
+    return grant.size() == trace_grant_.size() && constant_time_equals(grant, trace_grant_);
 }
 
 std::string RequestHistory::shutdown_snapshot() const {

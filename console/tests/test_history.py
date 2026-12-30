@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from q4engine_console.history import DAY, HOUR, MINUTE, History, Retention
-from q4engine_console.metrics import increments, now_ms, rates, read_metrics
+from q4engine_console.metrics import (
+    COUNTERS,
+    GAUGES,
+    HISTORY_METRICS,
+    increments,
+    now_ms,
+    rates,
+    read_metrics,
+)
 from q4engine_console.traces import clean_page
 
 
@@ -279,3 +287,59 @@ def test_late_page_and_same_minute_switch(tmp_path):
     result = db.history(ts, ts + DAY)
     assert [row["ts"] for row in result["points"]] == [ts + 5000, ts + 12000]
     assert result["earliest_ms"] == ts + 5000 and result["latest_ms"] == ts + 12000
+
+
+def test_requests_phase_issues_filter(tmp_path):
+    db = History(tmp_path / "history.db", Retention())
+    ts = now_ms()
+    phases = ("completed", "cancelled", "rejected", "timeout", "failed")
+    rows = clean_page(
+        {
+            "run_id": "A",
+            "model_id": "test",
+            "oldest_seq": 1,
+            "latest_seq": len(phases),
+            "next_seq": len(phases),
+            "active": [],
+            "completed": [
+                {
+                    "request_id": idx,
+                    "started_at_ms": ts + idx,
+                    "ended_at_ms": ts + idx + 5,
+                    "elapsed_ms": 5,
+                    "seq": idx,
+                    "phase": phase,
+                }
+                for idx, phase in enumerate(phases, 1)
+            ],
+        }
+    )
+    db.ingest(rows)
+    db.mark_unknown(
+        [{"run_id": "A", "model_id": "test", "request_id": 99, "started_at_ms": ts + 100, "elapsed_ms": 1, "ttft_ms": None, "decode_tok_s": None}]
+    )
+    issues = db.requests(phase="issues")
+    assert issues["total"] == 4
+    assert {row["phase"] for row in issues["items"]} == {"cancelled", "rejected", "timeout", "failed"}
+    assert db.requests(phase="completed")["total"] == 1
+    assert db.requests(phase="unknown")["total"] == 1
+
+
+def test_connection_gauges_and_cancelled_rate():
+    assert "connections_active" in GAUGES
+    assert "connections_max" in GAUGES
+    assert "requests_cancelled_total" in COUNTERS
+    assert "q4engine_connections_active" in HISTORY_METRICS
+    assert "q4engine_connections_max" in HISTORY_METRICS
+    assert "q4engine_requests_cancelled_total" in HISTORY_METRICS
+    prev = {
+        "q4engine_uptime_seconds": 10.0,
+        "q4engine_requests_cancelled_total": 2.0,
+    }
+    curr = {
+        "q4engine_uptime_seconds": 15.0,
+        "q4engine_requests_cancelled_total": 5.0,
+    }
+    delta = increments(prev, curr, 5.0)
+    assert rates(delta)["cancelled"] == 3.0
+    assert rates({})["cancelled"] is None

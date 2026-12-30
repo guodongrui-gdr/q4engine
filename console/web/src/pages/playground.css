@@ -420,3 +420,35 @@
     padding: 9px;
   }
 }
+
+.chat-compose-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+}
+.chat-compose-tools .chat-templates {
+  width: 135px;
+  font-size: 12px;
+  padding: 4px 8px;
+  min-height: 30px;
+  background-color: var(--panel);
+}
+.chat-ab-dialog {
+  width: min(710px, calc(100vw - 24px));
+}
+.chat-ab-dialog .grid-two {
+  align-items: start;
+}
+.chat-ab-dialog .field-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.chat-ab-dialog .stack {
+  min-width: 0;
+}
+@media (min-width: 650px) {
+  .chat-ab-dialog .grid-two {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

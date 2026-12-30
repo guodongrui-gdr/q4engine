@@ -20,6 +20,48 @@
 .settings-preview .text-link {
   margin-top: 8px;
 }
+.config-preview-dialog {
+  width: min(560px, calc(100vw - 24px));
+}
+.settings-preview .config-budget {
+  margin-top: 16px;
+}
+.config-budget {
+  padding: 10px 12px;
+  background: var(--raised);
+  border-radius: 8px;
+}
+.config-budget summary {
+  font-size: 13px;
+  color: var(--accent);
+  font-weight: 500;
+  cursor: pointer;
+}
+.config-budget > * + * {
+  margin-top: 12px;
+}
+.config-budget .budget-meter {
+  display: flex;
+  border-radius: 4px;
+  overflow: hidden;
+  height: 7px;
+}
+.config-budget .rows {
+  gap: 10px;
+}
+.config-budget .rows dt,
+.config-budget .rows dd {
+  flex-shrink: 1;
+  font-size: 12px;
+}
+.config-budget .rows dd {
+  flex: 0 0 auto;
+  max-width: 53%;
+}
+.config-budget .budget-subset {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
 .setting {
   min-width: 0;
   display: flex;
@@ -33,6 +75,28 @@
   align-items: center;
   gap: 8px;
   overflow-wrap: anywhere;
+}
+.setting-mode {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.setting-mode.online {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.setting-mode.drain {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+.setting-mode.rebuild {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 14%, transparent);
 }
 .setting code {
   color: var(--muted);

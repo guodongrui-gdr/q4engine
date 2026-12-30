@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { blankReply } from '../src/chat';
+import { initialChatState, syncRunId } from '../src/chatStore';
 import {
   answer,
   DecodeWindow,
@@ -146,5 +147,33 @@ describe('per-reply Decode speed', () => {
     expect(decodeRate({ ...attempt, failed: true }, false)).toBeNull();
     attempt.response.usage.completion_tokens = 1;
     expect(decodeRate(attempt, false)).toBeNull();
+  });
+});
+
+describe('in-memory chat store run transitions', () => {
+  it('preserves state on same run or transient disconnects and clears on a new run', () => {
+    const initial = {
+      ...initialChatState(null),
+      input: 'Draft before connect',
+      system: 'Be brief',
+    };
+    const attached = syncRunId(initial, 'run-a');
+    expect(attached.runId).toBe('run-a');
+    expect(attached.input).toBe('Draft before connect');
+
+    const withTurns = {
+      ...attached,
+      turns: append([], 'hello', 'world'),
+      toolInput: '[]',
+    };
+    expect(syncRunId(withTurns, 'run-a')).toBe(withTurns);
+    expect(syncRunId(withTurns, null)).toBe(withTurns);
+
+    const switched = syncRunId(withTurns, 'run-b');
+    expect(switched.runId).toBe('run-b');
+    expect(switched.turns).toEqual([]);
+    expect(switched.input).toBe('');
+    expect(switched.system).toBe('');
+    expect(switched.toolInput).toBe('');
   });
 });
