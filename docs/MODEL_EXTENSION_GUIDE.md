@@ -11,9 +11,9 @@ All engine sources under `native/engine/` are organized into 5 strictly layered 
 ```mermaid
 flowchart TD
     apps["5. apps/ (cli, serve, bench)<br/>Model-agnostic entrypoints, --arch, parallel cold-start"]
-    models["4. models/ (qwen4/, muse/, hy41/, ...)<br/>Isolated architecture plugins: weights, kernels, CUDA backends"]
+    models["4. models/ (qwen4/, muse/, hy41/, gptoss/, ...)<br/>Isolated architecture plugins: weights, kernels, CUDA backends"]
     tok["3. tokenizer/<br/>Generic BpeTokenizer (Qwen4 / O200k)<br/>IChatTokenizerAdapter / ChatAdapterRegistry"]
-    ops["2. ops/<br/>Shared SM120 kernels (gemm, sampler)"]
+    ops["2. ops/<br/>Shared SM120 kernels (gemm, nvfp4_gemm, paged_gqa_attn, moe_routing, mxfp4_moe, sampler)"]
     core["1. core/<br/>ModelSpec / ModelBackendRegistry / fast_loader<br/>SessionPool / Scheduler / HTTP Server / app_backend"]
 
     apps --> models
@@ -28,9 +28,9 @@ flowchart TD
 | Layer | Directory & CMake Entry | Key Files & Responsibilities | Forbidden Dependencies |
 |---|---|---|---|
 | **Core** | `native/engine/core/`<br/>`cmake/core.cmake` (`q4_engine_core`) | `model_spec.{hpp,cpp}` (parses `config.json` / `generation_config.json`), `model_registry.hpp` (`ModelBackendRegistry`), `fast_loader.{hpp,cu}` (parallel cold-start loader), `session.{hpp,cpp}` (paged KV & pure-attention/hybrid state management), `scheduler.{hpp,cpp}` (continuous batching), `server.{hpp,cpp}` (HTTP/SSE), `app_backend.hpp` (`IEngineBackend`, `DryRunBackend`, budget estimator), `arena.hpp`, `dtype.hpp`, `weight_budget.hpp`, `spec_drafter.hpp` | `models/*`, `tokenizer/*`, `apps/*` |
-| **Ops** | `native/engine/ops/`<br/>`cmake/ops.cmake` (`q4_engine_ops`) | `gemm.{hpp,cu}`, `sampler.{hpp,cu}`: shared SM120 GEMM and lossless sampling kernels | `models/*`, `tokenizer/*`, `apps/*` |
-| **Tokenizer** | `native/engine/tokenizer/`<br/>`cmake/tokenizer.cmake` (`q4_engine_tokenizer`) | `tokenizer.{hpp,cpp}` (generic C++20 `BpeTokenizer` detecting `PretokenizerKind::Qwen4` / `PretokenizerKind::O200k`), `chat_adapter.{hpp,cpp}` (`IDecodeStream`, `IChatTokenizerAdapter`, `ChatAdapterRegistry`, `create_chat_adapter()`) | `models/*`, `apps/*` |
-| **Models** | `native/engine/models/<arch>/`<br/>`cmake/models.cmake` | Isolated per-architecture plugins: built-in plugins include `models/qwen4/`, `models/muse/` (see [MUSE_GLIMMER_SM120.md](MUSE_GLIMMER_SM120.md)), and `models/hy41/` (another reference plugin in this repository). Exposed to `apps/` via the global CMake property `Q4_MODEL_BACKEND_TARGETS` | Other model plugins, `apps/*` |
+| **Ops** | `native/engine/ops/`<br/>`cmake/ops.cmake` (`q4_engine_ops`) | `gemm.{hpp,cu}`, `nvfp4_gemm.{hpp,cu}`, `paged_gqa_attn.hpp`, `moe_routing.{hpp,cu}`, `mxfp4_moe.{hpp,cu}`, `sampler.{hpp,cu}`: shared SM120 GEMM, GQA attention, MoE routing/MXFP4, and lossless sampling kernels | `models/*`, `tokenizer/*`, `apps/*` |
+| **Tokenizer** | `native/engine/tokenizer/`<br/>`cmake/tokenizer.cmake` (`q4_engine_tokenizer`) | `tokenizer.{hpp,cpp}` (generic C++20 `BpeTokenizer` detecting `PretokenizerKind::Qwen4` / `PretokenizerKind::O200k`), `chat_adapter.{hpp,cpp}` (`IDecodeStream`, `IChatTokenizerAdapter`, `ChatAdapterRegistry`, `HarmonyChatAdapter`, `create_chat_adapter()`) | `models/*`, `apps/*` |
+| **Models** | `native/engine/models/<arch>/`<br/>`cmake/models.cmake` | Isolated per-architecture plugins: built-in plugins include `models/qwen4/`, `models/muse/` (see [MUSE_GLIMMER_SM120.md](MUSE_GLIMMER_SM120.md)), `models/hy41/`, and `models/gptoss/` (see [GPTOSS_SM120.md](GPTOSS_SM120.md)). Exposed to `apps/` via the global CMake property `Q4_MODEL_BACKEND_TARGETS` | Other model plugins, `apps/*` |
 | **Apps** | `native/engine/apps/`<br/>`cmake/apps.cmake` | Model-agnostic `cli.cpp` (`q4_cli`), `serve.cpp` (`q4_serve`), `bench.cpp` (`q4_bench`). Supports `--arch <name>` override, parallel cold-start loading, and `StartupTimer` profiling | Private model headers (dispatches via `IEngineBackend` and `IChatTokenizerAdapter`) |
 
 ### Key Naming and Compatibility Conventions

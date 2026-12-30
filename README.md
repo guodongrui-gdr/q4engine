@@ -23,6 +23,7 @@ Designed for **NVIDIA RTX PRO 6000 Blackwell Workstation Edition** (SM120, 188 S
 | **Qwen4-35B-A3B-FP8** | 40-layer hybrid (30 GDN + 10 QSA), 4-stream HC, 256 routed + 1 shared expert MoE (top-8 active) | FP8 E4M3 routed experts with original **FP32 `128×128` block scales**; FP32 GDN recurrent state; BF16/FP32 dense & `lm_head` | **1M** (`1,048,576`) tokens; QSA uses NVFP4 main KV + FP8 index cache (top-512 blocks, 4× compression) | **MTP** & **DFlash2** (lossless verification against BF16 `lm_head`) | Optional CPU-offloaded PLE table (`--ple-on-cpu`, frees ~19.07 GiB VRAM for extra KV pages) |
 | **Muse-Glimmer-1.5-30B-NVFP4 + DFlash2-16** | 52-layer dense hybrid attention (`39` local SWA-2048 + `13` global NoPE), `Q=32 / KV=2` GQA (`D=128`) | NVFP4 (`E2M1` + FP8 E4M3FN group-16 + FP32 scale); BF16 or NVFP4 paged KV cache (**3.56×** smaller KV with `--kv-cache-dtype nvfp4`) | **1M** (`1,048,576`) tokens; zero recurrent state (`uses_resident_states = false`) | **DFlash2-16** (5-layer, 16-token parallel draft block, lossless verification) | Use `--dflash-block-size 16` with the matching assistant checkpoint. |
 | **Hy4.1-flash-INT4** *(Multimodal)* | 42-layer 4-stream Identity Hyper-Connections (iHC), 1 dense + 41 LatentMoE layers (512 routed + 1 shared experts, top-16 active), 27-layer SigLIP2 ViT + 2×2 perceive adapter | Symmetric **INT4** LatentMoE (`group_size=128`), FP8 E4M3 `128×128` linear blocks, BF16/FP8 MLA KV cache, native 16-bit BF16 mmap **Engram** N-gram lookup (layers `{1, 11, 21, 31}`) | **1M** (`1,048,576`) tokens; **30** SWA-512 + **12** IndexPool sparse MLA layers (4× compression, top-512 groups / 2,048 candidates) | **DFly2.1** (5-layer, block size 8: 1 anchor + 7 draft slots, KV-share + Index-share) | Image inputs via repeatable `--image <path>` in `q4_cli`; benchmarked via `q4_bench --mode hy41` |
+| **gpt-oss-120b** | 36-layer alternating attention (`18` local SWA-128 + `18` global), `Q=64 / KV=8` GQA (`D=64`) with learnable `attn_sinks`, 128-expert MoE (top-4 active) | Native **MXFP4** routed experts (OCP FP4 E2M1 + UE8M0 block-32 scales); BF16/FP32 attention, router, embeddings & `lm_head`; BF16 KV cache | **128K** (`131,072`) tokens with YaRN RoPE; 256-token SWA ring + paged global KV (`9 MiB`/page) | — | O200k Harmony chat, streaming reasoning & tool-call adapter; benchmarked via `q4_bench --mode gptoss` |
 
 ---
 
@@ -103,6 +104,10 @@ flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/Muse-Glimmer-1.5-30B-NVFP
 # Hy4.1-flash-INT4 multimodal generation (repeatable --image requires --prompt)
 flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/Hy4.1-flash-INT4 \
   --image /path/to/photo.png --prompt "Describe this image." --max-tokens 128 --greedy
+
+# gpt-oss-120b text generation (MXFP4 MoE, Harmony chat tokens)
+flock /tmp/q4_gpu.lock ./build/q4_cli --model /path/to/gpt-oss-120b \
+  --prompt "Explain speculative decoding in two sentences." --max-tokens 128 --greedy
 ```
 
 ### `q4_serve` — OpenAI-Compatible HTTP/SSE Server
@@ -123,6 +128,11 @@ flock /tmp/q4_gpu.lock ./build/q4_serve --host 127.0.0.1 --port 31004 \
   --model-id Muse-Glimmer-1.5-30B-NVFP4 \
   --dflash-model /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --dflash-block-size 16 --max-batch-size 32 --max-kv-pages 540
+
+# gpt-oss-120b (BF16 KV cache, max context 131,072)
+flock /tmp/q4_gpu.lock ./build/q4_serve --host 127.0.0.1 --port 31004 \
+  --model /path/to/gpt-oss-120b \
+  --max-batch-size 32 --max-kv-pages 256
 ```
 
 Supported endpoints and serving features:
@@ -252,6 +262,10 @@ flock /tmp/q4_gpu.lock ./build/q4_bench --mode muse --prompt-preset real --decod
 flock /tmp/q4_gpu.lock ./build/q4_bench --mode hy41 \
   --model /path/to/Hy4.1-flash-INT4 --decode-steps 64 --json
 
+# gpt-oss-120b prefill and decode suite (also accepts Q4_GPTOSS_MODEL_DIR)
+flock /tmp/q4_gpu.lock ./build/q4_bench --mode gptoss \
+  --model /path/to/gpt-oss-120b --decode-steps 64 --json
+
 # Live HTTP/SSE end-to-end soak test (defaults to staging port 30099)
 ./scripts/prod_soak_test.py --url http://127.0.0.1:30099 \
   --soak-requests 100 --check-openai-ext --long-context
@@ -287,7 +301,7 @@ Enable `Q4_ADMIN_KEY` for per-request metrics and configuration changes. The aut
 
 ### Runtime configuration and cold starts
 
-Qwen4, Muse-Glimmer and Hy4.1 share the same management API. It is disabled by default. Set a separate secret in `Q4_ADMIN_KEY` at startup and send it as a Bearer token over loopback. Keep `/admin/` off reverse proxies and tunnels. A local proxy appears as a loopback client. The server ignores forwarding headers for authorization.
+Qwen4, Muse-Glimmer, Hy4.1 and gpt-oss-120b share the same management API. It is disabled by default. Set a separate secret in `Q4_ADMIN_KEY` at startup and send it as a Bearer token over loopback. Keep `/admin/` off reverse proxies and tunnels. A local proxy appears as a loopback client. The server ignores forwarding headers for authorization.
 
 Use `GET /admin/config` to inspect the current settings, estimated VRAM and process-local revision. Send a flat JSON patch to `POST /admin/config/validate` for a preview. Send the same patch to `POST /admin/config/reload` to apply it. A preview does not reserve memory. For example, preview a Hy4.1 update with the following command.
 
@@ -303,7 +317,7 @@ curl --fail-with-body -H "Authorization: Bearer $Q4_ADMIN_KEY" -H 'Content-Type:
 | `drain` | `enable_mixed_batch`, `max_prefill_chunk`, `max_prefill_chunk_with_decode`, `decode_steps_per_prefill_chunk`, `decode_recent_grace_steps`, `short_prefill_fast_tokens`, `short_prefill_first`, `prewarm_small_graphs`; Qwen4 also supports `enable_lpm_admission`, `prefix_coalesce_min_tokens`, `enable_tree_mtp`, `enable_mixed_mtp`, `enable_tool_spec` | Finish active requests and replace scheduling or runtime policy while preserving resident weights and KV cache. Backend safety limits still apply, including the Hy4.1 Prefill limit of 1536 tokens. |
 | `rebuild` | `max_batch_size`, `max_kv_pages`, `kv_cache_dtype`, `scratch_bytes`, `dflash_block_size`, `enable_cuda_graphs`, `speculation_enabled`; Qwen4 also supports `max_resident_states` | Drain and reconfigure the affected resources. Weights remain loaded. Cached prefixes and graphs may be discarded. Setting `scratch_bytes` to `0` auto-sizes the scratch arena; smaller explicit values clamp up to the model minimum. |
 
-Qwen4 keeps NVFP4 QSA with FP8 indices. Muse accepts `bf16` or `nvfp4`, Hy4.1 accepts `bf16` or `fp8`. A positive Muse watermark reserves prompt and output pages per request, which can reduce concurrency. Speculation requires a draft loaded at startup. Disabling it keeps the draft resident. A change to the model, draft weights, loader, listener or executable requires a restart.
+Qwen4 keeps NVFP4 QSA with FP8 indices. Muse accepts `bf16` or `nvfp4`, Hy4.1 accepts `bf16` or `fp8`. gpt-oss-120b uses BF16 KV cache (up to 131,072 tokens per request). A positive Muse watermark reserves prompt and output pages per request, which can reduce concurrency. Speculation requires a draft loaded at startup. Disabling it keeps the draft resident. A change to the model, draft weights, loader, listener or executable requires a restart.
 
 During a drain, new inference requests and health checks return HTTP 503 with `Retry-After`. Concurrent changes return 409. Poll `GET /admin/config/status` for the phase and revision. A failed update attempts to restore the previous configuration. A failed rollback or lost CUDA context requires a restart. Use `POST /admin/cache/reset` with `{}` to drain and reset the session cache.
 
@@ -343,11 +357,12 @@ The root [CMakeLists.txt](CMakeLists.txt) imports `native/engine/CMakeLists.txt`
 | Layer / CMake Module | Build Targets | Responsibilities | Tests |
 |---|---|---|---|
 | **Core** (`cmake/core.cmake`) | `q4_engine_core` (alias `q4_engine_runtime`) | Model spec parser (`model_spec`), backend registry (`model_registry`), parallel safetensors loader (`fast_loader`), image decoder (`image_decode`), paged session pool, tiered KV cache (`l2_host_tier`, `l4_remote_tier`, `coordinator`), continuous batch scheduler, HTTP/SSE server | `engine_runtime_test`, `engine_kv_tier_test`, `engine_core_utils_test` |
-| **Ops** (`cmake/ops.cmake`) | `q4_engine_ops` | Shared SM120 primitives: BF16/FP32 `gemm`, `nvfp4_gemm`, `paged_gqa_attn`, lossless `sampler` | `engine_nvfp4_test`, `engine_nvfp4_gpu_test`, `engine_gqa_test`, `engine_gqa_gpu_test` |
-| **Tokenizer** (`cmake/tokenizer.cmake`) | `q4_engine_tokenizer` | C++20 `BpeTokenizer` (Qwen4 & O200k pre-tokenization), `IChatTokenizerAdapter` (incl. `MuseGlimmerChatAdapter` / `<atem:function_calls>`), `ChatAdapterRegistry` | `engine_tokenizer_test` |
+| **Ops** (`cmake/ops.cmake`) | `q4_engine_ops` | Shared SM120 primitives: BF16/FP32 `gemm`, `nvfp4_gemm`, `paged_gqa_attn` (incl. `D=64` YaRN + `attn_sinks`), `moe_routing`, `mxfp4_moe`, lossless `sampler` | `engine_nvfp4_test`, `engine_nvfp4_gpu_test`, `engine_gqa_test`, `engine_gqa_gpu_test`, `engine_moe_routing_test`, `engine_mxfp4_moe_test` |
+| **Tokenizer** (`cmake/tokenizer.cmake`) | `q4_engine_tokenizer` | C++20 `BpeTokenizer` (Qwen4 & O200k pre-tokenization), `IChatTokenizerAdapter` (incl. `MuseGlimmerChatAdapter` / `<atem:function_calls>` and `HarmonyChatAdapter`), `ChatAdapterRegistry` | `engine_tokenizer_test` |
 | **Models — Qwen4** (`models/qwen4/CMakeLists.txt`) | `q4_engine_weights`, `q4_engine_hc_gemm`, `q4_engine_moe`, `q4_engine_gdn`, `q4_engine_qsa`, `q4_engine_mtp`, `q4_engine_dflash2`, `q4_engine`, `q4_engine_cuda_backend` | Isolated 40-layer Qwen4 plugin: FP8 MoE, FP32 GDN, NVFP4 QSA, MTP/DFlash2 speculation, CUDA backend registration | `engine_weights_test`, `engine_hc_gemm_test`, `engine_moe_test`, `engine_moe_gpu_test`, `engine_gdn_test`, `engine_gdn_gpu_test`, `engine_qsa_test`, `engine_hc_gpu_test`, `engine_qsa_gpu_test`, `engine_mtp_test`, `engine_mtp_gpu_test`, `engine_dflash2_test`, `engine_dflash2_gpu_test`, `engine_e2e_test`, `engine_cuda_backend_test` |
 | **Models — Muse** (`models/muse/CMakeLists.txt`) | `q4_engine_muse_weights`, `q4_engine_muse_dflash2`, `q4_engine_muse`, `q4_engine_muse_backend` | Isolated 52-layer Muse-Glimmer-1.5-30B-NVFP4 plugin: BF16/NVFP4 paged KV, DFlash2-16 lossless speculation, CUDA backend registration | `engine_muse_weights_test`, `engine_muse_weights_gpu_test`, `engine_muse_dflash2_test`, `engine_muse_dflash2_gpu_test`, `engine_muse_test`, `engine_muse_backend_test`, `engine_muse_gpu_test`, `engine_extensibility_test` |
 | **Models — Hy4.1** (`models/hy41/CMakeLists.txt`) | `q4_engine_hy41_weights`, `q4_engine_hy41_ops`, `q4_engine_hy41_engram`, `q4_engine_hy41_vision`, `q4_engine_hy41_dfly2`, `q4_engine_hy41`, `q4_engine_hy41_backend` | Isolated 42-layer Hy4.1-flash-INT4 multimodal plugin: iHC, FP8 `128×128` linear, INT4 LatentMoE, MLA/SWA-512/IndexPool, native BF16 mmap Engram lookup, 27-layer SigLIP2 vision encoder, DFly2.1 drafter, CUDA backend registration | `engine_hy41_test`, `engine_hy41_gpu_test` |
+| **Models — gpt-oss** (`models/gptoss/CMakeLists.txt`) | `q4_engine_gptoss_weights`, `q4_engine_gptoss`, `q4_engine_gptoss_backend` | Isolated 36-layer gpt-oss-120b plugin: MXFP4 routed MoE, alternating SWA-128 / global GQA (`D=64`, `attn_sinks`, YaRN RoPE), CUDA Graph decode, CUDA backend registration (see [docs/GPTOSS_SM120.md](docs/GPTOSS_SM120.md)) | `engine_gptoss_weights_test`, `engine_gptoss_test`, `engine_gptoss_backend_test`, `engine_gptoss_gpu_test` |
 | **Audit** (`cmake/audit.cmake`) | `engine_math_audit_test` | Operator numerical accuracy and determinism verification | `engine_math_audit_test` |
 | **Apps** (`cmake/apps.cmake`) | `q4_cli`, `q4_serve`, `q4_bench` | Model-agnostic CLI, OpenAI-compatible HTTP/SSE server, benchmark harness (`--arch`, `--mode`, parallel weight loading) | `engine_apps_test`, `engine_extensibility_test` |
 
@@ -358,6 +373,7 @@ The root [CMakeLists.txt](CMakeLists.txt) imports `native/engine/CMakeLists.txt`
 Q4Engine enforces strict numerical and compiled-instruction invariants across every model:
 
 - **Qwen4 routed MoE**: native **FP8 E4M3** weights with original **FP32 `128×128` block scales** (never re-encoded to E8M0).
+- **gpt-oss-120b routed MoE**: native **MXFP4** (`OCP FP4 E2M1` + `UE8M0` block-32 scales) with BF16/FP32 attention (incl. `attn_sinks`), router, embeddings, and `lm_head` using strict FP32 accumulation.
 - **Dense math & primary `lm_head`**: **BF16 storage + strict FP32 accumulation** (TF32 instructions disallowed).
 - **GDN recurrent state**: strictly **FP32** across all 30 layers.
 - **Long-context sparse attention**: Qwen4 QSA keeps NVFP4 main KV + FP8 index cache (top-512 blocks, 4× compression, 1M context); Hy4.1 keeps IndexPool sparse MLA (4× compression, top-512 groups, 1M context) and native 16-bit BF16 mmap Engram lookup tables.

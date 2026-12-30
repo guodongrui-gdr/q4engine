@@ -2,7 +2,7 @@
 
 **English** | [Root README](../README.md) | [README (Simplified Chinese)](../README_zh.md)
 
-Welcome to the Q4Engine documentation hub. The engine-level guides below cover architecture, performance tuning, regression tracking, and production operations for running **Qwen4-35B-A3B-FP8**, **Muse-Glimmer-1.5-30B-NVFP4**, and **Hy4.1-flash-INT4** on NVIDIA Blackwell (SM120) GPUs.
+Welcome to the Q4Engine documentation hub. The engine-level guides below cover architecture, performance tuning, regression tracking, and production operations for running **Qwen4-35B-A3B-FP8**, **Muse-Glimmer-1.5-30B-NVFP4**, **Hy4.1-flash-INT4**, and **gpt-oss-120b** on NVIDIA Blackwell (SM120) GPUs.
 
 > **Note on language:** Top-level repository documents (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, and this index) are maintained in English. For a Chinese overview, see [README_zh.md](../README_zh.md).
 
@@ -19,6 +19,7 @@ Welcome to the Q4Engine documentation hub. The engine-level guides below cover a
 | [MODEL_EXTENSION_GUIDE.md](MODEL_EXTENSION_GUIDE.md) | 5-layer engine architecture (`apps → models + tokenizer → ops → core`), fast safetensors startup infrastructure, and step-by-step guide to adding new model plugins. |
 | [MUSE_GLIMMER_SM120.md](MUSE_GLIMMER_SM120.md) | Architecture, verified NVFP4 math spec, chat/tool templates and CLI/server commands for **Muse-Glimmer-1.5-30B-NVFP4 + DFlash2-16**. |
 | [DESIGN_UNIFIED_MIXED_BATCH.md](DESIGN_UNIFIED_MIXED_BATCH.md) | Design document for unified mixed prefill + decode batching in a single forward pass to reduce redundant weight reads. |
+| [GPTOSS_SM120.md](GPTOSS_SM120.md) | Architecture, reusable SM120 MXFP4 MoE and routing operators, Harmony chat format, CLI/server commands, and verified measurements for **gpt-oss-120b**. |
 
 ### Performance & Benchmarking
 
@@ -53,6 +54,7 @@ All model directories are opened strictly **read-only**. CLI flags take preceden
 |---|---|---|---|
 | `Q4_MODEL_DIR` | `q4_cli`, `q4_serve`, `q4_bench`, CMake | *(required if `--model` omitted)* | Path to a Hugging Face `safetensors` model directory (auto-discovers `*.safetensors` without requiring a weight index). |
 | `Q4_DFLASH_MODEL_DIR` | `q4_cli`, `q4_serve`, `q4_bench`, scripts (`bench_qwen4_concurrency.py`) | *(empty)* | Path to the DFlash2 speculative drafter directory (corresponds to `--dflash-model`). |
+| `Q4_GPTOSS_MODEL_DIR` | `q4_bench` (`--mode gptoss`) | *(empty)* | Optional path to a local `gpt-oss-120b` directory used when `--model` is omitted. |
 | `Q4_MUSE_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Muse-Glimmer-1.5-30B-NVFP4` directory used to register model-backed Muse tests when present. |
 | `Q4_MUSE_DFLASH2_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash2-16 drafter directory for model-backed Muse tests. |
 | `Q4_HY41_MODEL_DIR` | CMake optional tests | *(build cache default)* | Path to a local `Hy4.1-flash-INT4` directory used to register model-backed Hy4.1 tests when present. |
