@@ -1,0 +1,31 @@
+.launch-presets {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: 10px;
+}
+.launch-presets h3 svg {
+  color: var(--accent);
+}
+.launch-presets select {
+  text-overflow: ellipsis;
+}
+.launch-presets .icon-button:hover:enabled {
+  color: var(--red);
+}
+.launch-presets .actions {
+  margin-top: 8px;
+}
+.launch-presets small {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .launch-presets {
+    padding: 10px;
+  }
+  .launch-presets .flex {
+    gap: 5px;
+  }
+}

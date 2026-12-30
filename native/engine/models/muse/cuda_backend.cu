@@ -93,6 +93,7 @@ inline BudgetSnapshot muse_backend_budget_from_engine_config(const MuseEngineCon
             ? (plan.dflash_total_vram_bytes - plan.dflash_kv_cache_bytes)
             : (plan.dflash_weights_bytes + plan.dflash_workspace_bytes);
     snap.cuda_graph_overhead_bytes = plan.cuda_graphs_total_bytes + dflash_non_kv;
+    snap.draft_bytes = plan.dflash_kv_cache_bytes + dflash_non_kv;
     return snap;
 }
 

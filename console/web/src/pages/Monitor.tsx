@@ -1,14 +1,35 @@
 import { Heading } from '../components/UI';
+import { known, metric } from '../format';
 import { useHistory } from '../history';
 import { useText } from '../i18n';
 import { PerformanceMetrics, useCharts } from '../components/Performance';
 import { HistoryNotice, HistoryTools } from '../components/Range';
-import { Chart } from '../components/Chart';
+import { Chart, gauge } from '../components/Chart';
+import { RequestStatistics } from '../components/RequestStatistics';
+import { ResourceHistory } from '../components/ResourceHistory';
+import type { Sample } from '../types';
 
 export default function Monitor() {
   const t = useText();
   const h = useHistory('monitor');
   const series = useCharts();
+  const hasConnections = h.points.some((p) =>
+    known(p.peaks?.connections_active ?? metric(p, 'connections_active')),
+  );
+  const queuePeaks = [
+    ...series.schedule.map((line) => ({
+      ...line,
+      value: (p: Sample) => p.peaks?.[line.key] ?? line.value(p),
+    })),
+    ...(hasConnections
+      ? [
+          {
+            ...gauge('connections_active', t('httpConnections'), 'teal'),
+            value: (p: Sample) => p.peaks?.connections_active ?? metric(p, 'connections_active'),
+          },
+        ]
+      : []),
+  ];
   return (
     <>
       <Heading title={t('monitor')}>
@@ -16,6 +37,7 @@ export default function Monitor() {
       </Heading>
       <HistoryNotice history={h} />
       <PerformanceMetrics history={h} latency />
+      <RequestStatistics history={h} />
       <div className="grid-two">
         <Chart title={t('throughput')} history={h} lines={series.throughput} unit="tok/s" dual />
         <Chart
@@ -26,12 +48,14 @@ export default function Monitor() {
           dual
           sub={t('completionNote')}
         />
+      </div>
+      <div id="monitor-scheduler" className="grid-two" tabIndex={-1}>
         <Chart
           title={t('scheduling')}
           history={h}
-          lines={series.schedule}
+          lines={queuePeaks}
           unit={t('req')}
-          sub={t('scheduleHint')}
+          sub={t('resourceBucket') + ' · ' + t('scheduleHint')}
         />
         <Chart
           title={t('deferred')}
@@ -49,6 +73,7 @@ export default function Monitor() {
           sub={t('errorNote')}
         />
       </div>
+      <ResourceHistory history={h} />
     </>
   );
 }

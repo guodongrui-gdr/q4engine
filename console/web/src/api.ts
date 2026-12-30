@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import { chatFailure } from './chat';
 import i18n from './i18n';
 
 export const queries = new QueryClient({
@@ -17,12 +18,15 @@ export class ApiError extends Error {
   }
 }
 
-export function endSession() {
+export function endSession(expired = false) {
   // Keep the mounted session observer attached while removing private data.
   void queries.cancelQueries({ queryKey: ['session'] });
   queries.removeQueries({ predicate: (q) => q.queryKey[0] !== 'session' });
   queries.getMutationCache().clear();
-  queries.setQueryData(['session'], { authenticated: false });
+  queries.setQueryData(
+    ['session'],
+    expired ? { authenticated: false, expired: true } : { authenticated: false },
+  );
 }
 
 export async function request(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
@@ -47,11 +51,15 @@ export async function request(path: string, body?: unknown, signal?: AbortSignal
     throw new ApiError(0, i18n.t('networkError'));
   }
   if (!response.ok) {
-    if (response.status === 401 && path !== 'login' && path !== 'session') endSession();
+    if (response.status === 401 && path !== 'login' && path !== 'session') endSession(true);
     const payload = await response.json().catch(() => null);
     // Never relay arbitrary completion errors or an upstream HTML error body.
     const message =
-      path !== 'chat' && typeof payload?.detail === 'string' ? payload.detail : i18n.t('requestError');
+      path === 'chat'
+        ? chatFailure(payload?.detail, response.status)
+        : typeof payload?.detail === 'string'
+          ? payload.detail
+          : i18n.t('requestError');
     throw new ApiError(response.status, message);
   }
   return response;

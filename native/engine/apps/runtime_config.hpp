@@ -321,6 +321,15 @@ class RuntimeController {
         data.set("revision", revision_.load());
         data.set("settings", config.settings(spec_.arch));
         data.set("estimated_vram_bytes", int64_t(plan.total_vram_bytes()));
+        json::Value budget;
+        if (!json::parse(format_budget_json(plan), budget)) {
+            throw std::logic_error("Invalid backend memory budget");
+        }
+        if (plan.draft_bytes) budget.set("draft_bytes", int64_t(*plan.draft_bytes));
+        if (plan.gdn_recurrent_state_bytes) {
+            budget.set("gdn_recurrent_state_bytes", int64_t(*plan.gdn_recurrent_state_bytes));
+        }
+        data.set("budget", std::move(budget));
         data.set("speculation_available", config.has_draft(spec_.arch));
         return data;
     }

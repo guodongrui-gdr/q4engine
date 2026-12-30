@@ -57,7 +57,8 @@ export function dateInput(ts: number) {
   return new Date(ts - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 }
 export const metric = (p: Sample, name: string) => p.metrics['q4engine_' + name] ?? null;
-export const sameTrace = (a: Trace, b: Trace) => a.run_id === b.run_id && a.request_id === b.request_id;
+type TraceId = Pick<Trace, 'run_id' | 'request_id'>;
+export const sameTrace = (a: TraceId, b: TraceId) => a.run_id === b.run_id && a.request_id === b.request_id;
 export const traceKey = (t: Trace) => t.run_id + ':' + t.request_id;
 export function serviceState(s: Snapshot) {
   if (s.phase !== 'idle') return s.phase;
@@ -76,6 +77,7 @@ export function modelLabel(architecture: string | null | undefined) {
   if (value.includes('qwen')) return 'Qwen4';
   if (value.includes('muse')) return 'Muse-Glimmer';
   if (value.includes('hy')) return 'Hy4.1';
+  if (value.includes('gpt_oss') || value.includes('gpt-oss') || value.includes('gptoss')) return 'GPT-OSS';
   return architecture && architecture !== 'unknown' ? architecture : dash;
 }
 export function managementHint(s: Snapshot) {

@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { ArrowRight, Check, CloudCog, RefreshCw, Search, Settings2, ShieldCheck } from 'lucide-react';
+import { ArrowRight, CloudCog, RefreshCw, Search, Settings2, ShieldCheck } from 'lucide-react';
 import { api, errorText, queries } from '../api';
+import { useUnsavedGuard } from '../App';
 import { useConfig, useLive } from '../live';
 import { gib, managementHint, metric, num } from '../format';
 import { useText } from '../i18n';
@@ -18,13 +19,18 @@ import {
   Spinner,
   TextLink,
 } from '../components/UI';
-import { displayValue, fieldLabel, groups, isValidSetting, makePatch, Setting } from '../components/Settings';
+import {
+  configGroups,
+  displayValue,
+  fieldLabel,
+  isValidSetting,
+  makePatch,
+  Setting,
+} from '../components/Settings';
 
-const modeText = {
-  online: ['modeOnline', 'onlineHint'],
-  drain: ['modeDrain', 'drainHint'],
-  rebuild: ['modeRebuild', 'rebuildHint'],
-} as const;
+import { ConfigBudget } from '../components/ConfigBudget';
+import { ConfigPreview } from '../components/ConfigPreview';
+import { ConfigurationHistory } from '../components/Events';
 
 export default function Config() {
   const t = useText();
@@ -43,16 +49,18 @@ export default function Config() {
   });
   const apply = useMutation({
     mutationFn: () => api<ConfigData>('config/reload', { ticket: preview!.ticket }),
-    onSuccess: (next) => {
-      load(next);
-      setMessage({ success: true, text: t('applied') + ' · r' + next.revision });
-      queries.setQueryData(['config', next.run_id, next.revision], next);
-    },
+    onSuccess: applied,
     onError: (err) => {
       setMessage({ success: false, text: errorText(err) });
       setPreview(null);
     },
   });
+  function applied(next: ConfigData) {
+    load(next);
+    setMessage({ success: true, text: t('applied') + ' · r' + next.revision });
+    queries.setQueryData(['config', next.run_id, next.revision], next);
+    void queries.invalidateQueries({ queryKey: ['operations'] });
+  }
   function load(data: ConfigData) {
     setBase(data);
     setDraft(data.settings);
@@ -67,9 +75,12 @@ export default function Config() {
     if ((!connected || !s.admin) && !apply.isPending) setPreview(null);
   }, [connected, s.admin, apply.isPending]);
   const patch = base ? makePatch(draft, base.settings) : {};
-  const invalid = Object.keys(patch).filter((k) => !isValidSetting(k, patch[k], base!.architecture));
+  const invalid = Object.keys(patch).filter(
+    (k) => !isValidSetting(k, patch[k], base!.architecture, s.capabilities),
+  );
   const dirty =
     !!base && Object.keys(base.settings).some((key) => String(draft[key]) !== String(base.settings[key]));
+  useUnsavedGuard(dirty);
   const stale = !!base && (s.run_id !== base.run_id || s.revision !== base.revision);
   const locked = !connected || !s.admin || s.phase !== 'idle';
   const waiting = validate.isPending || apply.isPending;
@@ -90,7 +101,7 @@ export default function Config() {
     const read = await result.refetch();
     if (read.data && !read.error) load(read.data);
   }
-  const sections = Object.entries(groups).map(([key, names]) => {
+  const sections = configGroups(base?.architecture ?? '', s.capabilities).map(([key, names]) => {
     const fields = names.filter(
       (name) =>
         Object.hasOwn(draft, name) &&
@@ -98,7 +109,7 @@ export default function Config() {
     );
     if (!fields.length) return null;
     return (
-      <Panel key={key} title={t(key as keyof typeof groups)}>
+      <Panel key={key} title={t(key)}>
         <div className="field-grid">
           {fields.map((name) => (
             <Setting
@@ -106,6 +117,7 @@ export default function Config() {
               name={name}
               value={draft[name]}
               architecture={base?.architecture ?? ''}
+              capabilities={s.capabilities}
               disabled={locked || waiting || (name === 'speculation_enabled' && !base?.speculation_available)}
               changed={Object.hasOwn(patch, name)}
               onChange={(v) => change(name, v)}
@@ -132,6 +144,10 @@ export default function Config() {
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
+        <ConfigurationHistory
+          onApplied={applied}
+          disabled={!base || dirty || stale || locked || waiting || result.isFetching}
+        />
         <button
           className="button"
           disabled={locked || waiting || result.isFetching}
@@ -172,6 +188,7 @@ export default function Config() {
                   [t('active'), num(metric(s, 'scheduler_active_requests'))],
                 ]}
               />
+              <ConfigBudget base={base} />
               <p className="caption">{t('batchNotice')}</p>
               <TextLink href="#/models">{t('models')}</TextLink>
             </Panel>
@@ -186,7 +203,8 @@ export default function Config() {
                       <div key={k}>
                         <span>{fieldLabel(k)}</span>
                         <strong>
-                          {displayValue(base.settings[k])} <ArrowRight size={13} /> {displayValue(patch[k])}
+                          {displayValue(base.settings[k], k)} <ArrowRight size={13} />{' '}
+                          {displayValue(patch[k], k)}
                         </strong>
                       </div>
                     ))}
@@ -246,67 +264,14 @@ export default function Config() {
         </Dialog>
       )}
       {preview && base && (
-        <Dialog
-          title={t('preflightTitle')}
+        <ConfigPreview
+          base={base}
+          preview={preview}
+          patch={patch}
           busy={apply.isPending}
           onClose={() => setPreview(null)}
-          footer={
-            <>
-              <button className="button" onClick={() => setPreview(null)} disabled={apply.isPending}>
-                {t('cancel')}
-              </button>
-              <button
-                className="button primary"
-                onClick={() => apply.mutate()}
-                disabled={apply.isPending || locked || stale}
-              >
-                {apply.isPending ? <Spinner /> : <Check size={16} />}
-                {apply.isPending ? t(s.phase === 'idle' ? 'applying' : s.phase) : t('apply')}
-              </button>
-            </>
-          }
-        >
-          <Rows
-            values={[
-              [
-                t('mode'),
-                <Badge tone={preview.mode === 'online' ? 'green' : 'amber'}>
-                  {t(modeText[preview.mode][0])}
-                </Badge>,
-              ],
-              [
-                t('vramEstimate'),
-                gib(base.estimated_vram_bytes) + ' → ' + gib(preview.estimated_vram_bytes) + ' GiB',
-              ],
-              [t('active'), num(metric(s, 'scheduler_active_requests'))],
-            ]}
-          />
-          <Notice tone={preview.mode === 'online' ? 'blue' : 'amber'}>
-            {t(modeText[preview.mode][1])} {t('estimateNote')}
-          </Notice>
-          {!preview.persistent && <Notice>{t('nonPersistent')}</Notice>}
-          {stale && !apply.isPending && <Notice tone="red">{t('staleConfig')}</Notice>}
-          <h3>{t('preflightChange')}</h3>
-          <div className="change-list">
-            {Object.keys(preview.settings)
-              .filter((k) => names.includes(k) || preview.settings[k] !== base.settings[k])
-              .map((k) => (
-                <div key={k}>
-                  <span>{fieldLabel(k)}</span>
-                  <strong>
-                    {displayValue(base.settings[k])}
-                    <ArrowRight size={13} />
-                    {displayValue(preview.settings[k])}
-                  </strong>
-                  {Object.hasOwn(patch, k) && preview.settings[k] !== patch[k] && (
-                    <small>
-                      {t('requestedValue')} · {displayValue(patch[k])}
-                    </small>
-                  )}
-                </div>
-              ))}
-          </div>
-        </Dialog>
+          onApply={() => apply.mutate()}
+        />
       )}
     </>
   );

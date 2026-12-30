@@ -19,6 +19,7 @@ import {
   clock,
   dash,
   duration,
+  exactTime,
   gib,
   known,
   metric,
@@ -29,11 +30,33 @@ import {
   ratio,
   width,
 } from '../format';
-import { href, type Historical } from '../history';
+import { href, initialFilter, type Historical } from '../history';
 import type { NumberValue, Sample } from '../types';
-import { Badge, Label, Meter, Metric, Panel, Rows, Segments, TextLink } from './UI';
-import { gauge, Plot, rate, type Line } from './Chart';
+import { Badge, Empty, Label, Meter, Metric, Panel, Rows, Segments, TextLink } from './UI';
+import {
+  historicalFilter,
+  lastReading,
+  minuteSamples,
+  weightedMean,
+  type PerformanceRate,
+} from '../performance';
+import { chartRequestHref, gauge, Plot, rate, type Line } from './Chart';
 import './performance.css';
+
+function useDisplaySample(history?: Historical) {
+  const { snapshot } = useLive();
+  const historical = !!history && historicalFilter(history.filter);
+  return { historical, point: historical ? history.points.at(-1) : snapshot, snapshot };
+}
+
+function LastSample({ sample }: { sample: Sample }) {
+  const t = useText();
+  return (
+    <span className="caption perf-stamp" title={exactTime(sample.ts)}>
+      {t('overviewHistoricalSample')} · {clock(sample.ts, true)}
+    </span>
+  );
+}
 
 export function PerformanceMetrics({
   history: h,
@@ -42,73 +65,135 @@ export function PerformanceMetrics({
   history: Historical;
   latency?: boolean;
 }) {
-  const { snapshot: s, samples } = useLive();
+  const { snapshot: s, samples, connected } = useLive();
   const t = useText();
-  const series = samples.slice(-48).filter((p) => p.run_id === s.run_id);
-  const rates = s.rates;
+  const historical = historicalFilter(h.filter);
+  const fresh = connected && s.online && s.api && s.phase === 'idle' && !s.alerts.includes('stale');
+  const sameRun = (p: Sample) => p.run_id === s.run_id && p.model_id === s.model_id;
+  const points = historical ? h.points : h.points.filter(sameRun);
+  // A day or a week is downsampled into buckets longer than a minute. Use
+  // unaggregated live samples for the recent mean and the latest readings.
+  const coarse = !historical && (h.filter.period === 1440 || h.filter.period === 10080);
+  const recent = coarse ? samples.filter(sameRun) : points;
+  const latest = historical ? points.at(-1) : s;
+  const stamp = historical ? latest?.ts : s.last_ok_ms;
+  const minute = minuteSamples(recent, h.range.end_ms);
+  const series = recent.slice(-48);
   const monitor = href('monitor', h.filter);
-  const requests = href('requests', h.filter);
+  const active = latest ? metric(latest, 'scheduler_active_requests') : null;
+  const peak = (coarse ? [...points, ...recent] : points).reduce<number | null>((best, p) => {
+    const n = p.peaks?.scheduler_active_requests ?? metric(p, 'scheduler_active_requests');
+    return known(n) ? Math.max(n, best ?? n) : best;
+  }, null);
+  const cards = {
+    decode_tps: [t('decodeRate'), ArrowUpFromLine, 'var(--accent)'],
+    prefill_tps: [t('prefillRate'), ArrowDownToLine, 'var(--violet)'],
+    ttft_ms: [t('ttft'), Clock3, 'var(--blue)'],
+    tpot_ms: [t('tpot'), Gauge, 'var(--amber)'],
+  } as const;
+  function rateMetric(key: PerformanceRate) {
+    const [title, icon, color] = cards[key];
+    const throughput = key === 'decode_tps' || key === 'prefill_tps';
+    const read = lastReading(recent, key) ?? (coarse ? lastReading(points, key) : null);
+    const value = historical ? weightedMean(points, key) : s.rates[key];
+    const format = (n: NumberValue) => (throughput && known(n) && n >= 1 ? num(n, 1) : precise(n));
+    const total = key === 'decode_tps' ? 'completion_tokens_total' : 'prompt_tokens_total';
+    return (
+      <Metric
+        title={title}
+        icon={icon}
+        color={color}
+        value={format(value)}
+        unit={throughput ? 'tok/s' : 'ms'}
+        href={latency ? chartRequestHref(h.filter, [{ key }]) : monitor}
+        hint={historical ? t('overviewMeanNote') : throughput ? t('perInterval') : t('completionNote')}
+        series={series.map((p) => p.rates[key])}
+      >
+        <span>
+          {historical ? t('overviewHistoricalSample') : t('overviewMinute')}{' '}
+          <span className="mono">
+            {format(historical ? (latest?.rates[key] ?? null) : weightedMean(minute, key))}
+          </span>
+        </span>
+        <span title={read ? exactTime(read.ts) : undefined}>
+          <span>
+            {t(throughput ? 'overviewLastActive' : 'overviewLastSample')}{' '}
+            {read && <time dateTime={new Date(read.ts).toISOString()}>{clock(read.ts, historical)}</time>}
+          </span>
+          <span className="mono">{format(read?.value ?? null)}</span>
+        </span>
+        {throughput && !historical && (
+          <span>
+            {t(key === 'decode_tps' ? 'totalOutput' : 'totalInput')}{' '}
+            <span className="mono">{num(metric(s, total))}</span>
+          </span>
+        )}
+        {!throughput && !historical && (
+          <span>
+            {key === 'ttft_ms' ? 'TTFT' : 'TPOT'} · {known(value) ? t('perInterval') : t('noSamples')}
+          </span>
+        )}
+      </Metric>
+    );
+  }
   return (
-    <div className="grid-four perf-metrics">
-      <Metric
-        title={t('decodeRate')}
-        icon={ArrowUpFromLine}
-        value={num(rates.decode_tps, 1)}
-        unit="tok/s"
-        href={monitor}
-        series={series.map((p) => p.rates.decode_tps)}
-      >
-        {t('totalOutput')} <span className="mono">{num(metric(s, 'completion_tokens_total'))}</span>
-      </Metric>
-      <Metric
-        title={t('prefillRate')}
-        icon={ArrowDownToLine}
-        value={num(rates.prefill_tps, 1)}
-        unit="tok/s"
-        color="var(--violet)"
-        href={monitor}
-        series={series.map((p) => p.rates.prefill_tps)}
-      >
-        {t('totalInput')} <span className="mono">{num(metric(s, 'prompt_tokens_total'))}</span>
-      </Metric>
-      <Metric
-        title={t('ttft')}
-        icon={Clock3}
-        value={precise(rates.ttft_ms)}
-        unit="ms"
-        color="var(--blue)"
-        href={latency ? requests : monitor}
-        hint={t('completionNote')}
-        series={series.map((p) => p.rates.ttft_ms)}
-      >
-        TTFT · {known(rates.ttft_ms) ? t('perInterval') : t('noSamples')}
-      </Metric>
-      {latency ? (
-        <Metric
-          title={t('tpot')}
-          icon={Gauge}
-          value={precise(rates.tpot_ms)}
-          unit="ms"
-          color="var(--amber)"
-          href={requests}
-          hint={t('completionNote')}
-          series={series.map((p) => p.rates.tpot_ms)}
-        >
-          TPOT · {known(rates.tpot_ms) ? t('perInterval') : t('noSamples')}
-        </Metric>
-      ) : (
-        <Metric
-          title={t('active')}
-          icon={Activity}
-          value={num(metric(s, 'scheduler_active_requests'))}
-          color="var(--amber)"
-          href={requests}
-          series={series.map((p) => metric(p, 'scheduler_active_requests'))}
-        >
-          {t('queuedOne')} <span className="mono">{num(metric(s, 'admission_waiting_requests'))}</span>
-        </Metric>
-      )}
-    </div>
+    <section className="perf-summary" aria-label={t('inference')}>
+      <div className="perf-scope caption">
+        <Badge dot tone={historical ? 'blue' : fresh ? 'green' : 'muted'}>
+          {historical ? t('overviewHistory') : fresh ? t('live') : t('overviewObserved')}
+        </Badge>
+        {historical ? (
+          <span title={t('overviewMeanNote')}>
+            {t('overviewMean')} · {h.activeSource === 'sqlite' ? 'SQLite' : 'Prometheus'}
+          </span>
+        ) : (
+          <span>{t('perInterval')}</span>
+        )}
+        {latest && (
+          <span className="perf-meta" title={latest.run_id ?? undefined}>
+            {t('lastUpdate')} {clock(stamp, historical)}
+            {latest.model_id && ' · ' + latest.model_id}
+            {latest.run_id && ' · ' + latest.run_id.slice(-8)}
+          </span>
+        )}
+        {historical && points.some((p) => p.partial) && <span className="amber">{t('overviewPartial')}</span>}
+        {historical && (
+          <button className="text-link" type="button" onClick={() => h.setFilter(initialFilter)}>
+            {t('overviewBackLive')}
+          </button>
+        )}
+      </div>
+      <div className="grid-four perf-metrics" data-mode={historical ? 'history' : fresh ? 'live' : 'stale'}>
+        {rateMetric('decode_tps')}
+        {rateMetric('prefill_tps')}
+        {rateMetric('ttft_ms')}
+        {latency ? (
+          rateMetric('tpot_ms')
+        ) : (
+          <Metric
+            title={t('active')}
+            icon={Activity}
+            value={num(active)}
+            color="var(--amber)"
+            href={chartRequestHref(h.filter, [])}
+            series={series.map((p) => metric(p, 'scheduler_active_requests'))}
+          >
+            {historical && <span>{t('overviewHistoricalSample')}</span>}
+            <span>
+              {t('queuedOne')}{' '}
+              <span className="mono">{num(latest && metric(latest, 'admission_waiting_requests'))}</span>
+            </span>
+            <span>
+              {t('queuedTwo')}{' '}
+              <span className="mono">{num(latest && metric(latest, 'scheduler_waiting_requests'))}</span>
+            </span>
+            <span>
+              {t('overviewPeak')} <span className="mono">{num(peak)}</span>
+            </span>
+          </Metric>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -161,7 +246,11 @@ export function useCharts() {
       gauge('admission_waiting_requests', t('queuedOne'), 'violet'),
       gauge('scheduler_waiting_requests', t('queuedTwo'), 'amber'),
     ],
-    issues: [rate('errors', t('errors'), 'red'), rate('rejected', t('rejections'), 'amber')],
+    issues: [
+      rate('errors', t('errors'), 'red'),
+      rate('rejected', t('rejections'), 'amber'),
+      rate('cancelled', t('cancelled'), 'violet'),
+    ],
     speculative: speculativeSeries,
     deferrals: [rate('watermark_deferrals', t('deferred'), 'amber')],
   };
@@ -187,7 +276,14 @@ export function Trend({ history: h }: { history: Historical }) {
         />
       }
     >
-      <Plot history={h} lines={lines[tab]} unit={tab === 'throughput' ? 'tok/s' : 'ms'} dual height={222} />
+      <Plot
+        history={h}
+        lines={lines[tab]}
+        unit={tab === 'throughput' ? 'tok/s' : 'ms'}
+        timeMode={tab === 'latency' ? 'end' : 'overlap'}
+        dual
+        height={222}
+      />
     </Panel>
   );
 }
@@ -238,10 +334,17 @@ function BoardDial({ value }: { value: NumberValue }) {
     </div>
   );
 }
-export function Board() {
+export function Board({ history }: { history: Historical }) {
   const t = useText();
-  const { snapshot: s } = useLive();
+  const { point: s, historical, snapshot } = useDisplaySample(history);
   const { data } = useConfig();
+  if (!s) {
+    return (
+      <Panel title={t('gpu')} icon={Cpu} className="board-panel">
+        <Empty title={t(history.result.isPending ? 'loadingHistory' : 'noHistory')} />
+      </Panel>
+    );
+  }
   const gpu = s.gpu;
   const memory = gpu ? ratio(gpu.used_bytes, gpu.total_bytes) : null;
   const uptime = metric(s, 'uptime_seconds');
@@ -250,7 +353,13 @@ export function Board() {
       title={t('gpu')}
       icon={Cpu}
       className="board-panel"
-      action={<span className="caption">{gpu ? t('gpuMetrics') : t('gpuMissing')}</span>}
+      action={
+        historical ? (
+          <LastSample sample={s} />
+        ) : (
+          <span className="caption">{gpu ? t('gpuMetrics') : t('gpuMissing')}</span>
+        )
+      }
     >
       {gpu ? (
         <div className="board-content">
@@ -300,14 +409,21 @@ export function Board() {
         <div className="board-fallback">
           <div className="fallback-title">
             <Cpu size={24} />
-            <span>{s.dry_run ? t('gpuDry') : t('gpuNote')}</span>
+            <span>{historical ? t('gpuMissing') : snapshot.dry_run ? t('gpuDry') : t('gpuNote')}</span>
           </div>
           <Rows
             values={[
-              [t('model'), modelLabel(s.architecture)],
-              [t('revision'), known(s.revision) ? 'r' + s.revision : dash],
-              [t('maxBatch'), data?.settings.max_batch_size ?? dash],
-              [t('vramEstimate'), data ? gib(data.estimated_vram_bytes) + ' GiB' : dash],
+              [t('model'), s.model_id || modelLabel(s.architecture)],
+              ...(historical
+                ? [
+                    [t('runId'), s.run_id ?? dash] as const,
+                    [t('architecture'), modelLabel(s.architecture)] as const,
+                  ]
+                : [
+                    [t('revision'), known(snapshot.revision) ? 'r' + snapshot.revision : dash] as const,
+                    [t('maxBatch'), data?.settings.max_batch_size ?? dash] as const,
+                    [t('vramEstimate'), data ? gib(data.estimated_vram_bytes) + ' GiB' : dash] as const,
+                  ]),
               [t('uptime'), known(uptime) ? duration(uptime * 1000) : dash],
             ]}
           />
@@ -331,9 +447,24 @@ export function pageStats(p: Sample) {
   };
 }
 
-export function CacheUsage({ extended = false }: { extended?: boolean }) {
+export function CacheUsage({ extended = false, history }: { extended?: boolean; history?: Historical }) {
   const t = useText();
-  const { snapshot: s } = useLive();
+  const { point: s, historical } = useDisplaySample(history);
+  const link = (
+    <TextLink href={history ? href('cache', history.filter) : '#/cache'}>{t('seeDetails')}</TextLink>
+  );
+  if (!s) {
+    return (
+      <Panel
+        title={extended ? t('pageStats') : t('cache')}
+        icon={Database}
+        className="cache-usage"
+        action={!extended && link}
+      >
+        <Empty title={t(history?.result.isPending ? 'loadingHistory' : 'noHistory')} />
+      </Panel>
+    );
+  }
   const { total, used, reclaimable, busy, free } = pageStats(s);
   const slots = metric(s, 'resident_states_used'),
     slotTotal = metric(s, 'resident_states_total');
@@ -342,13 +473,8 @@ export function CacheUsage({ extended = false }: { extended?: boolean }) {
       title={extended ? t('pageStats') : t('cache')}
       icon={Database}
       className="cache-usage"
-      action={
-        extended ? (
-          <span className="caption">{t('previewCurrent')}</span>
-        ) : (
-          <TextLink href="#/cache">{t('seeDetails')}</TextLink>
-        )
-      }
+      sub={historical && <LastSample sample={s} />}
+      action={extended ? !historical && <span className="caption">{t('previewCurrent')}</span> : link}
     >
       <div className="spread">
         <strong className="big-number">{percent(ratio(used, total))}</strong>
@@ -390,33 +516,56 @@ export function CacheUsage({ extended = false }: { extended?: boolean }) {
   );
 }
 
-export function Scheduling() {
+export function Scheduling({ history }: { history: Historical }) {
   const t = useText();
-  const { snapshot: s } = useLive();
+  const { point: s, historical } = useDisplaySample(history);
+  const connActive = s ? metric(s, 'connections_active') : null;
+  const connMax = s ? metric(s, 'connections_max') : null;
   return (
     <Panel
       title={t('scheduling')}
       icon={Network}
-      action={<TextLink href="#/requests">{t('seeRequests')}</TextLink>}
+      sub={historical && s && <LastSample sample={s} />}
+      action={<TextLink href={chartRequestHref(history.filter, [])}>{t('seeRequests')}</TextLink>}
     >
-      <Rows
-        values={[
-          [t('active'), num(metric(s, 'scheduler_active_requests'))],
-          [t('queuedOne'), num(metric(s, 'admission_waiting_requests'))],
-          [t('queuedTwo'), num(metric(s, 'scheduler_waiting_requests'))],
-          [t('deferred'), num(s.rates.watermark_deferrals)],
-          [t('errors'), num(s.rates.errors)],
-          [t('rejections'), num(s.rates.rejected)],
-        ]}
-      />
+      {!s ? (
+        <Empty title={t(history.result.isPending ? 'loadingHistory' : 'noHistory')} />
+      ) : (
+        <Rows
+          values={[
+            [t('active'), num(metric(s, 'scheduler_active_requests'))],
+            [t('queuedOne'), num(metric(s, 'admission_waiting_requests'))],
+            [t('queuedTwo'), num(metric(s, 'scheduler_waiting_requests'))],
+            ...(known(connActive) || known(connMax)
+              ? [
+                  [
+                    t('httpConnections'),
+                    known(connMax) ? num(connActive) + ' / ' + num(connMax) : num(connActive),
+                  ] as const,
+                ]
+              : []),
+            [t('deferred'), num(s.rates.watermark_deferrals)],
+            [t('errors'), num(s.rates.errors)],
+            [t('rejections'), num(s.rates.rejected)],
+            ...(known(s.rates.cancelled) ? [[t('cancelled'), num(s.rates.cancelled)] as const] : []),
+          ]}
+        />
+      )}
     </Panel>
   );
 }
 
-export function Speculation() {
+export function Speculation({ history }: { history: Historical }) {
   const t = useText();
-  const { snapshot: s } = useLive();
+  const { point: s, historical } = useDisplaySample(history);
   const { data } = useConfig();
+  if (!s) {
+    return (
+      <Panel title={t('speculative')} icon={Layers3}>
+        <Empty title={t(history.result.isPending ? 'loadingHistory' : 'noHistory')} />
+      </Panel>
+    );
+  }
   const current = metric(s, 'mtp_accepted_tokens_total'),
     reject = metric(s, 'mtp_rejected_tokens_total');
   const kind = draftKind(s);
@@ -434,12 +583,13 @@ export function Speculation() {
       color: 'var(--violet)',
     },
   ].filter((d) => d.draft !== null && d.draft > 0 && d.title === kind);
-  const enabled = data?.settings.speculation_enabled;
+  const enabled = historical ? undefined : data?.settings.speculation_enabled;
   return (
     <Panel
       title={t('speculative')}
       icon={Layers3}
       className="speculation"
+      sub={historical && <LastSample sample={s} />}
       action={
         typeof enabled === 'boolean' ? (
           <Badge tone={enabled ? 'green' : 'muted'}>{t(enabled ? 'enabled' : 'disabled')}</Badge>
@@ -464,7 +614,7 @@ export function Speculation() {
             </div>
           </div>
         ))}
-        {!details.length && <div className="caption">{t('noDrafts')}</div>}
+        {!details.length && <div className="caption">{t(historical ? 'noSamples' : 'noDrafts')}</div>}
         <Rows
           values={[
             [t('verifySteps'), kind === 'MTP' ? dash : num(metric(s, 'dflash_verify_steps_total'))],
@@ -477,7 +627,7 @@ export function Speculation() {
             ],
           ]}
         />
-        <div className="caption">{t('totalsSinceLaunch')}</div>
+        <div className="caption">{t(historical ? 'overviewLaunchTotals' : 'totalsSinceLaunch')}</div>
       </div>
     </Panel>
   );

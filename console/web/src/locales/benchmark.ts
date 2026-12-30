@@ -1,0 +1,128 @@
+import results from './benchmarkResults';
+
+export default {
+  ...results,
+  benchSetup: ['启用性能测试', 'Enable benchmarks'],
+  benchSetupHint: [
+    '在服务器上启动 Console 时指定测试程序、推理服务程序和只读模型目录。请将示例路径替换为实际路径。',
+    'Start Console on the server with the benchmark binary, server binary and read-only model directory. Replace the example paths with your own.',
+  ],
+  benchReadonly: ['仅查看测试记录', 'History only'],
+  benchSettings: ['测试条件', 'Test settings'],
+  benchSafety: ['运行要求', 'Run requirements'],
+  benchRunning: [
+    '请先在模型管理中停止推理服务，再开始测试。测试不会自动停止服务。',
+    'Stop inference in Models before starting a benchmark. Console will not stop it automatically.',
+  ],
+  benchBusy: [
+    '当前有其他操作正在执行。请在操作结束后刷新状态。',
+    'Another operation is in progress. Refresh the status when it finishes.',
+  ],
+  benchNoModels: [
+    '没有可测试的模型。请检查 --model-root 下的权重文件和模型架构。模拟实例不支持 GPU 性能测试。',
+    'No eligible models. Check the weights and model architecture under --model-root. Dry runs cannot be used for GPU benchmarks.',
+  ],
+  benchGuard: [
+    '启动前会获取 GPU 独占锁并检查空闲状态。GPU 忙碌时不会加载模型，也不会中断其他进程。',
+    'Console acquires the exclusive GPU lock and checks for an idle device before loading the model. It leaves other processes running.',
+  ],
+  benchLiveCheck: ['启动前检查 GPU', 'GPU check at launch'],
+  benchMode: ['测试类型', 'Benchmark type'],
+  benchDecode: ['单请求与并发', 'Single & concurrent'],
+  benchCold: ['长上下文 Prefill', 'Long-context Prefill'],
+  benchMtp: ['MTP 对比', 'Compare MTP'],
+  benchDflash: ['DFlash2 对比', 'Compare DFlash2'],
+  benchDfly: ['DFly2.1 对比', 'Compare DFly2.1'],
+  benchDecodeHint: [
+    '并发数设为 1 时测试单请求。切换并发数后，可分别查看单请求速度和总吞吐。',
+    'Use a batch of 1 for a single request. Larger batches measure per-request speed and aggregate throughput.',
+  ],
+  benchColdHint: [
+    '单请求冷启动 Prefill，生成首个 token 后结束。可对比不同输入长度下的 Prefill 吞吐和 TTFT。',
+    'Run cold Prefill on one request and stop at the first token. Compare Prefill throughput and TTFT across input lengths.',
+  ],
+  benchCompareHint: [
+    '按相同条件依次运行两次测试，先关闭投机解码，再启用所选模式。对比生成速度并核对贪心解码结果。',
+    'Run twice with matching settings, first without speculation and then with the selected mode. Compare speeds and verify greedy output.',
+  ],
+  benchBatch: ['并发数', 'Batch size'],
+  benchContext: ['每个请求的输入 token', 'Input tokens per request'],
+  benchSteps: ['Decode 步数', 'Decode steps'],
+  benchDraft: ['草稿模型', 'Draft model'],
+  benchSingleLimit: ['单请求上限', 'Per-request limit'],
+  benchBatchLimit: ['批次 token 上限', 'Batch token limit'],
+  benchBadSteps: [
+    'Decode 步数须为 2 至 512 的整数。',
+    'Enter an integer between 2 and 512 for Decode steps.',
+  ],
+  benchOverContext: [
+    '输入与输出 token 总数超过单请求上限，请缩短输入或输出。',
+    'Input and output tokens exceed the per-request limit. Reduce the input or output length.',
+  ],
+  benchOverBudget: [
+    '总 token 数超过批次上限。请降低并发数或缩短输入。',
+    'The batch exceeds the token limit. Reduce the batch size or input length.',
+  ],
+  benchReview: ['检查测试条件', 'Review benchmark'],
+  benchConfirm: ['确认开始性能测试', 'Confirm benchmark'],
+  benchStart: ['开始测试', 'Start benchmark'],
+  benchCancel: ['取消测试', 'Cancel benchmark'],
+  benchKeep: ['继续测试', 'Keep running'],
+  benchCancelHint: [
+    '将停止所选测试。未完成的测试无法用于性能对比。',
+    'This stops the selected run. Incomplete runs cannot be compared.',
+  ],
+  benchActive: ['正在执行的测试', 'Active benchmark'],
+  benchWaiting: ['等待 GPU 检查', 'Checking GPU availability'],
+  benchCancelling: ['取消中', 'Cancelling'],
+  benchActivate: [
+    '测试会独占 GPU，期间无法启动受管推理服务。离开页面后测试仍会继续。',
+    'The benchmark needs exclusive GPU access. Managed inference stays stopped during the run. The benchmark continues if you leave the page.',
+  ],
+  benchGpuBusy: ['GPU 忙碌，请在空闲时重试。', 'The GPU is busy. Retry when idle.'],
+  benchGpuUnavailable: [
+    '无法确认 GPU 空闲状态，请检查驱动和 GPU 监控工具。',
+    'Could not verify GPU availability. Check the driver and GPU monitoring tools.',
+  ],
+  benchLaunchFailed: [
+    '无法启动测试程序，请检查 --bench-bin 路径和执行权限。',
+    'Could not launch the benchmark. Check --bench-bin and execution permissions.',
+  ],
+  benchFailed: [
+    '测试程序运行失败。请检查模型权重和显存容量，或尝试缩短输入。',
+    'The benchmark failed. Check the weights and GPU memory capacity or try a shorter input.',
+  ],
+  benchInvalidReport: [
+    '测试程序返回的结果格式无效，请检查 q4_bench 版本。',
+    'Unrecognized benchmark report. Check the q4_bench version.',
+  ],
+  benchMismatch: [
+    '投机解码与基准的贪心输出不一致，本次结果不可用于性能对比。',
+    'Greedy output differed from the baseline. This run cannot be used for performance comparisons.',
+  ],
+  benchTimeout: ['测试超时。请尝试减少 token 数。', 'Benchmark timed out. Try fewer tokens.'],
+  benchStorage: [
+    '无法保存测试结果，请检查磁盘空间和权限。',
+    'Could not save results. Check disk space and permissions.',
+  ],
+  benchModelChanged: [
+    '模型或测试条件已变化，请刷新并重新选择。',
+    'The model or test settings have changed. Refresh and select them again.',
+  ],
+  benchmarking: ['性能测试中', 'Benchmarking'],
+  benchStage: ['当前阶段', 'Current stage'],
+  benchStageWaitingGpu: ['等待 GPU 检查', 'Checking GPU availability'],
+  benchStageVersion: ['检查测试程序版本', 'Checking binary version'],
+  benchStageBaseline: ['运行基准测试', 'Running baseline'],
+  benchStageSpeculative: ['运行投机解码测试', 'Running speculative pass'],
+  benchStageRunning: ['运行性能测试', 'Running benchmark'],
+  benchStageVerifying: ['校验贪心输出', 'Verifying greedy output'],
+  benchStageCancelling: ['正在取消', 'Cancelling'],
+  benchStepGpu: ['GPU 检查', 'GPU Check'],
+  benchStepBaseline: ['基准', 'Baseline'],
+  benchStepSpeculative: ['投机解码', 'Speculative'],
+  benchStepVerify: ['校验', 'Verify'],
+  benchStepRun: ['测试', 'Run'],
+  benchMtpDepth: ['MTP 深度', 'MTP depth'],
+  benchDflashBlock: ['DFlash2 块大小', 'DFlash2 block size'],
+} as const;

@@ -13,7 +13,15 @@ import pytest
 
 from q4engine_console import process_linux as linux
 from q4engine_console.process import ProcessError, ProcessManager
-from q4engine_console.process_models import HY, MUSE, QWEN, discover, launch_flags
+from q4engine_console.process_models import (
+    GPTOSS,
+    HY,
+    MUSE,
+    QWEN,
+    capabilities,
+    discover,
+    launch_flags,
+)
 
 
 def _checkpoint(path: Path, **config: Any) -> None:
@@ -33,6 +41,7 @@ def test_catalog_and_boundaries(tmp_path: Path) -> None:
     (qwen / "tokenizer.json").rename(qwen / "tokenizer-compat" / "tokenizer.json")
     _checkpoint(one / "Muse", model_type=MUSE)
     _checkpoint(one / "Hy4.1", architectures=["HYV4FlashForConditionalGeneration"])
+    _checkpoint(one / "gpt-oss-120b", model_type=GPTOSS, architectures=["GptOssForCausalLM"])
     _checkpoint(one / "Missing", model_type=MUSE)
     (one / "Missing" / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"missing": "file-not-present.safetensors"}})
@@ -49,13 +58,15 @@ def test_catalog_and_boundaries(tmp_path: Path) -> None:
     assert not models["link"]["available"]
     assert "Other" not in models and "symlink" not in models
     assert models["Qwen4"]["available"]
-    assert {m["architecture"] for m in models.values()} == {QWEN, MUSE, HY}
-    assert sum(model["available"] for model in models.values()) == 4
+    assert {m["architecture"] for m in models.values()} == {QWEN, MUSE, HY, GPTOSS}
+    assert sum(model["available"] for model in models.values()) == 5
+    assert models["gpt-oss-120b"]["available"]
+    assert models["gpt-oss-120b"]["architecture"] == GPTOSS
     assert discover(roots[::-1], False)[0] == models
     assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
 
 
-@pytest.mark.parametrize("arch", [QWEN, MUSE, HY])
+@pytest.mark.parametrize("arch", [QWEN, MUSE, HY, GPTOSS])
 def test_hub_snapshot(tmp_path: Path, arch: str) -> None:
     repo = tmp_path / "models--org--checkpoint"
     blobs = repo / "blobs"
@@ -247,12 +258,101 @@ def test_watermark_and_log_format() -> None:
         ("dry-run-hy41", {"--help": "yes"}),
         ("dry-run-hy41", {"model": "/etc"}),
         ("dry-run-hy41", {"admin_key": "unexpected"}),
+        ("dry-run-gptoss", {"max_batch_size": 65}),
+        ("dry-run-gptoss", {"kv_cache_dtype": "nvfp4"}),
+        ("dry-run-gptoss", {"kv_cache_dtype": "fp8"}),
+        ("dry-run-gptoss", {"max_resident_states": 8}),
+        ("dry-run-gptoss", {"mtp_depth": 1}),
+        ("dry-run-gptoss", {"dflash_block_size": 8}),
+        ("dry-run-gptoss", {"dflash_model": "draft"}),
+        ("dry-run-gptoss", {"prefix_coalesce_min_tokens": 1024}),
+        ("dry-run-gptoss", {"enable_lpm_admission": True}),
+        ("dry-run-gptoss", {"enable_tree_mtp": True}),
+        ("dry-run-gptoss", {"enable_mixed_mtp": True}),
+        ("dry-run-gptoss", {"enable_tool_spec": True}),
+        ("dry-run-gptoss", {"ple_on_cpu": True}),
+        ("dry-run-gptoss", {"max_kv_pages": 4096, "gpu_memory_utilization": 0.9}),
     ],
 )
 def test_option_whitelist(model: str, options: dict[str, Any]) -> None:
     models, drafts = discover((), True)
     with pytest.raises(ProcessError):
         launch_flags(models[model], options, drafts)
+
+
+def test_gptoss_aliases_capabilities_and_launch_flags(tmp_path: Path) -> None:
+    variants = (
+        ("by-model-type", {"model_type": "gpt_oss"}),
+        ("by-hyphen", {"model_type": "gpt-oss"}),
+        ("by-compact", {"model_type": "gptoss"}),
+        ("by-arch-class", {"architectures": ["GptOssForCausalLM"]}),
+    )
+    for name, cfg in variants:
+        _checkpoint(tmp_path / name, **cfg)
+    models, drafts = discover((tmp_path,), True)
+    assert not drafts
+    for name, _ in variants:
+        assert models[name]["available"]
+        assert models[name]["architecture"] == GPTOSS
+    assert models["dry-run-gptoss"]["architecture"] == GPTOSS
+    assert models["dry-run-gptoss"]["dry_run"] is True
+
+    cap = capabilities(GPTOSS)
+    assert cap["kv_cache_dtypes"] == ("bf16",)
+    assert cap["default_kv_cache_dtype"] == "bf16"
+    assert cap["max_batch_size"] == 64
+    assert cap["uses_resident_states"] is False
+    assert cap["supports_mtp"] is False
+    assert cap["supports_external_draft"] is False
+    assert cap["supports_dflash_block_size"] is False
+    assert cap["supports_ple_on_cpu"] is False
+    assert cap["reasoning_efforts"] == ("low", "medium", "high")
+
+    args = launch_flags(
+        models["by-model-type"],
+        {
+            "max_batch_size": 64,
+            "kv_cache_dtype": "bf16",
+            "max_kv_pages": 4096,
+            "enable_mixed_batch": True,
+            "prewarm_graphs": True,
+            "max_prefill_chunk": 4096,
+            "max_prefill_chunk_with_decode": 1024,
+            "decode_steps_per_prefill_chunk": 2,
+            "decode_recent_grace_steps": 4,
+            "short_prefill_fast_tokens": 256,
+            "kv_admission_watermark": 0.85,
+            "max_connections": 256,
+            "log_format": "json",
+            "shutdown_timeout_ms": 15000,
+        },
+        drafts,
+    )
+    assert args[:4] == ["--model-id", "by-model-type", "--model", str(tmp_path / "by-model-type")]
+    assert "--max-batch-size" in args and args[args.index("--max-batch-size") + 1] == "64"
+    assert "--kv-cache-dtype" in args and args[args.index("--kv-cache-dtype") + 1] == "bf16"
+    assert "--max-kv-pages" in args and args[args.index("--max-kv-pages") + 1] == "4096"
+
+    dry_args = launch_flags(
+        models["dry-run-gptoss"], {"gpu_memory_utilization": 0.9, "max_batch_size": 32}, drafts
+    )
+    assert dry_args[:5] == ["--model-id", "dry-run-gptoss", "--dry-run", "--arch", GPTOSS]
+    assert "--gpu-memory-utilization" in dry_args
+
+    # Reject even a synthetic draft that claims to match gpt_oss.
+    with pytest.raises(ProcessError, match="compatible draft"):
+        launch_flags(
+            models["by-model-type"],
+            {"dflash_model": "fake"},
+            {"fake": {"id": "fake", "path": str(tmp_path), "architecture": GPTOSS}},
+        )
+
+    real_checkpoint = Path("/var/models/gpt-oss-120b")
+    if real_checkpoint.is_dir():
+        real_models, _ = discover((real_checkpoint,), False)
+        assert "gpt-oss-120b" in real_models
+        assert real_models["gpt-oss-120b"]["architecture"] == GPTOSS
+        assert real_models["gpt-oss-120b"]["available"] is True
 
 
 def test_no_writes_under_models(tmp_path: Path) -> None:
@@ -355,3 +455,78 @@ def test_pidfd_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(os, "pidfd_open", raising=False)
     monkeypatch.delattr(linux.signal, "pidfd_send_signal", raising=False)
     linux.check_pidfds()
+
+
+def test_nested_two_level_model_discovery_and_rejections(tmp_path: Path) -> None:
+    root = tmp_path / "models"
+    _checkpoint(root / "org" / "qwen-nested", model_type=QWEN)
+    _checkpoint(root / "org" / "sub" / "too-deep", model_type=MUSE)
+    _checkpoint(root / "org" / ".hidden-model", model_type=HY)
+    _checkpoint(root / ".hidden-org" / "hidden-nested", model_type=HY)
+    _checkpoint(tmp_path / "outside", model_type=GPTOSS)
+    (root / "org" / "linked-model").symlink_to(tmp_path / "outside")
+    (root / "linked-org").symlink_to(root / "org")
+
+    models, drafts = discover((root,), False)
+    assert not drafts
+    assert set(models) == {"qwen-nested"}
+    assert models["qwen-nested"]["available"] is True
+
+
+def test_qwen_reasoning_efforts_and_model_capabilities(tmp_path: Path) -> None:
+    qwen_cap = capabilities(QWEN)
+    assert qwen_cap["reasoning_efforts"] == ("off", "low", "high", "xhigh")
+
+    root = tmp_path / "models"
+    _checkpoint(root / "Qwen4", model_type=QWEN)
+    _checkpoint(root / "Broken", model_type=MUSE)
+    (root / "Broken" / "model.safetensors").unlink()
+
+    mgr = ProcessManager(
+        data_dir=tmp_path / "state",
+        binary=None,
+        engine_url="http://127.0.0.1:31004",
+        model_roots=(root,),
+        allow_dry_run=True,
+    )
+    by_id = {item["id"]: item for item in mgr.models()["models"]}
+    assert by_id["Qwen4"]["capabilities"] == qwen_cap
+    assert by_id["dry-run-gptoss"]["capabilities"] == capabilities(GPTOSS)
+    assert "capabilities" not in by_id["Broken"]
+
+
+def test_gpu_index_forwarding_in_process_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        flag = cmd[3]
+        stdout = "" if "compute-apps" in flag else "0, 0\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(linux.subprocess, "run", fake_run)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    assert linux._gpu_idle(gpu_index=2) is True
+    assert all(cmd[1:3] == ["-i", "2"] for cmd in seen_cmds)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(ProcessError, match="device 2"):
+        linux._gpu_idle(gpu_index=2)
+
+    with pytest.raises(ProcessError, match="non-negative"):
+        linux._gpu_query("--query-gpu=name", gpu_index=-1)
+
+    lock = tmp_path / "gpu.lock"
+    monkeypatch.setattr(linux, "_GPU_LOCK", lock)
+    seen_indices: list[int] = []
+
+    def fake_idle(idle_context: str | None = None, gpu_index: int = 0) -> bool:
+        seen_indices.append(gpu_index)
+        return True
+
+    monkeypatch.setattr(linux, "_gpu_idle", fake_idle)
+    with linux.gpu_lease(False, gpu_index=3):
+        pass
+    assert seen_indices == [3]

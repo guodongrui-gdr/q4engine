@@ -1,4 +1,4 @@
-"""Read-only discovery and typed launch settings for the three Q4Engine backends."""
+"""Read-only discovery and typed launch settings for the Q4Engine backends."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from typing import Any
 QWEN = "qwen4_moe"
 MUSE = "muse_glimmer"
 HY = "hy_v4_flash"
-_DRY_RUN = {"dry-run-qwen4": QWEN, "dry-run-muse": MUSE, "dry-run-hy41": HY}
+GPTOSS = "gpt_oss"
+_DRY_RUN = {
+    "dry-run-qwen4": QWEN,
+    "dry-run-muse": MUSE,
+    "dry-run-hy41": HY,
+    "dry-run-gptoss": GPTOSS,
+}
 _ARCHITECTURES = {
     QWEN: {
         QWEN,
@@ -30,8 +36,64 @@ _ARCHITECTURES = {
         "museglimmerforcausallm",
     },
     HY: {HY, "hy41", "hy41_flash", "hyv4flashforconditionalgeneration", "hyv4flashforcausallm"},
+    GPTOSS: {
+        GPTOSS,
+        "gpt-oss",
+        "gptoss",
+        "gptossforcausallm",
+    },
 }
-_DTYPES = {QWEN: ("nvfp4",), MUSE: ("bf16", "nvfp4"), HY: ("bf16", "fp8")}
+_CAPABILITIES: dict[str, dict[str, Any]] = {
+    QWEN: {
+        "kv_cache_dtypes": ("nvfp4",),
+        "default_kv_cache_dtype": "nvfp4",
+        "max_batch_size": 64,
+        "uses_resident_states": True,
+        "supports_mtp": True,
+        "supports_external_draft": True,
+        "supports_dflash_block_size": True,
+        "max_dflash_block_size": 8,
+        "supports_ple_on_cpu": False,
+        "reasoning_efforts": ("off", "low", "high", "xhigh"),
+    },
+    MUSE: {
+        "kv_cache_dtypes": ("bf16", "nvfp4"),
+        "default_kv_cache_dtype": "bf16",
+        "max_batch_size": 64,
+        "uses_resident_states": False,
+        "supports_mtp": False,
+        "supports_external_draft": True,
+        "supports_dflash_block_size": True,
+        "max_dflash_block_size": 16,
+        "supports_ple_on_cpu": False,
+        "reasoning_efforts": ("low", "medium", "high", "xhigh"),
+    },
+    HY: {
+        "kv_cache_dtypes": ("bf16", "fp8"),
+        "default_kv_cache_dtype": "bf16",
+        "max_batch_size": 32,
+        "uses_resident_states": False,
+        "supports_mtp": False,
+        "supports_external_draft": False,
+        "supports_dflash_block_size": True,
+        "max_dflash_block_size": 8,
+        "supports_ple_on_cpu": False,
+        "reasoning_efforts": ("high", "no_think"),
+    },
+    GPTOSS: {
+        "kv_cache_dtypes": ("bf16",),
+        "default_kv_cache_dtype": "bf16",
+        "max_batch_size": 64,
+        "uses_resident_states": False,
+        "supports_mtp": False,
+        "supports_external_draft": False,
+        "supports_dflash_block_size": False,
+        "max_dflash_block_size": 0,
+        "supports_ple_on_cpu": False,
+        "reasoning_efforts": ("low", "medium", "high"),
+    },
+}
+_DTYPES = {arch: cap["kv_cache_dtypes"] for arch, cap in _CAPABILITIES.items()}
 # q4_serve uses BackendConfig::max_batched_tokens for the runtime limits.
 _MAX_BATCHED_TOKENS = 8192
 _CLI_FLAGS = {
@@ -49,24 +111,62 @@ class ProcessError(RuntimeError):
         self.status_code = status_code
 
 
-def _directories(root: Path) -> Iterator[Path]:
-    """Search explicit checkpoints, their siblings in a root, and Hub snapshots."""
-    if not root.is_dir() or root.is_symlink():
+def _has_checkpoint_files(path: Path) -> bool:
+    return (path / "config.json").exists() or any(path.glob("*.safetensors"))
+
+
+def _hub_snapshots(path: Path) -> Iterator[Path]:
+    snapshots = path / "snapshots"
+    if snapshots.is_symlink() or not snapshots.is_dir():
         return
-    for path in [root] + sorted(root.iterdir()):
+    for revision in sorted(snapshots.iterdir()):
+        if (
+            not revision.is_symlink()
+            and revision.is_dir()
+            and not revision.name.startswith(".")
+            and (revision / "config.json").exists()
+        ):
+            yield revision
+
+
+def _directories(root: Path) -> Iterator[Path]:
+    """Search explicit checkpoints, one or two nested levels under a root, and Hub snapshots."""
+    if not root.is_dir() or root.is_symlink() or root.name.startswith("."):
+        return
+    seen: set[Path] = set()
+
+    def emit(candidate: Path) -> Iterator[Path]:
+        if candidate not in seen:
+            seen.add(candidate)
+            yield candidate
+
+    if _has_checkpoint_files(root):
+        yield from emit(root)
+    root_snapshots = root / "snapshots"
+    if not root_snapshots.is_symlink() and root_snapshots.is_dir():
+        for revision in _hub_snapshots(root):
+            yield from emit(revision)
+        return
+    for path in sorted(root.iterdir()):
         if path.is_symlink() or not path.is_dir() or path.name.startswith("."):
             continue
-        if (path / "config.json").exists() or any(path.glob("*.safetensors")):
-            yield path
+        if _has_checkpoint_files(path):
+            yield from emit(path)
+            continue
         snapshots = path / "snapshots"
         if not snapshots.is_symlink() and snapshots.is_dir():
-            for revision in sorted(snapshots.iterdir()):
-                if (
-                    not revision.is_symlink()
-                    and revision.is_dir()
-                    and (revision / "config.json").exists()
-                ):
-                    yield revision
+            for revision in _hub_snapshots(path):
+                yield from emit(revision)
+            continue
+        # Allow a second level for grouped layouts such as /var/models/org/model.
+        for child in sorted(path.iterdir()):
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                continue
+            if _has_checkpoint_files(child):
+                yield from emit(child)
+                continue
+            for revision in _hub_snapshots(child):
+                yield from emit(revision)
 
 
 def _regular(path: Path, root: Path) -> bool:
@@ -190,6 +290,13 @@ def discover(
     return models, drafts
 
 
+def capabilities(arch: str) -> dict[str, Any]:
+    """Return a copy of the static launch and feature capabilities for an architecture."""
+    if arch not in _CAPABILITIES:
+        raise ProcessError(f"Unsupported architecture: {arch}")
+    return dict(_CAPABILITIES[arch])
+
+
 def launch_flags(model: Model, options: Model, drafts: dict[str, Model]) -> list[str]:
     """Only emit known flags. Paths can come exclusively from the operator's model roots."""
     arch = model["architecture"]
@@ -197,10 +304,10 @@ def launch_flags(model: Model, options: Model, drafts: dict[str, Model]) -> list
         raise ProcessError("Model is unavailable. Check the checkpoint files.")
     if not isinstance(options, dict):
         raise ProcessError("Expected a JSON object for launch options")
+    cap = capabilities(arch)
     integers = {
-        "max_batch_size": (1, 32 if arch == HY else 64),
+        "max_batch_size": (1, cap["max_batch_size"]),
         "max_kv_pages": (2, 65536),
-        "dflash_block_size": (2, 16 if arch == MUSE else 8),
         "max_prefill_chunk": (1, _MAX_BATCHED_TOKENS),
         "decode_recent_grace_steps": (0, 1024),
         "max_prefill_chunk_with_decode": (0, _MAX_BATCHED_TOKENS),
@@ -210,6 +317,8 @@ def launch_flags(model: Model, options: Model, drafts: dict[str, Model]) -> list
         "max_connections": (1, 2**53 - 1),
         "shutdown_timeout_ms": (0, 600000),
     }
+    if cap["supports_dflash_block_size"]:
+        integers["dflash_block_size"] = (2, cap["max_dflash_block_size"])
     if arch == QWEN:
         integers.update(
             mtp_depth=(0, 5),
@@ -254,7 +363,12 @@ def launch_flags(model: Model, options: Model, drafts: dict[str, Model]) -> list
             continue
         elif key == "dflash_model":
             draft = drafts.get(value) if isinstance(value, str) else None
-            if not draft or model["dry_run"] or arch == HY or draft.get("architecture") != arch:
+            if (
+                not draft
+                or model["dry_run"]
+                or not cap["supports_external_draft"]
+                or draft.get("architecture") != arch
+            ):
                 raise ProcessError("Choose a compatible draft model in the configured roots")
             if options.get("mtp_depth"):
                 raise ProcessError("MTP and DFlash2 cannot be enabled together")

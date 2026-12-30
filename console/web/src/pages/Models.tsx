@@ -1,20 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Boxes,
   Box,
   Check,
   ChevronDown,
+  Copy,
   Cpu,
+  FileText,
   FolderSearch,
   Play,
+  RefreshCw,
   RotateCcw,
   Settings2,
   SlidersHorizontal,
   Square,
   ArrowRightLeft,
 } from 'lucide-react';
-import { api, errorText, queries } from '../api';
+import { api, ApiError, errorText, queries } from '../api';
+import { staleLaunch, type LaunchPreview } from '../launch';
 import { useConfig, useLive } from '../live';
 import { useText } from '../i18n';
 import { dash, duration, gib, metric, modelLabel, num, serviceState, statusTone } from '../format';
@@ -31,7 +35,10 @@ import {
   TextLink,
 } from '../components/UI';
 import { launchGroups, Setting, settingsForLaunch } from '../components/Settings';
-import type { Model, Models as Catalog, ProcessAction, ProcessInfo, Settings } from '../types';
+import { LaunchPresets } from '../components/LaunchPresets';
+import { LaunchComparison, LaunchProgress } from '../components/LaunchPreview';
+import type { EngineLog, Model, Models as Catalog, ProcessAction, ProcessInfo, Settings } from '../types';
+import './models.css';
 
 interface Action {
   action: ProcessAction;
@@ -48,6 +55,93 @@ const actionNames = {
   restore: 'restore',
 } as const;
 
+function EngineLogDialog({ onClose }: { onClose: () => void }) {
+  const t = useText();
+  const preRef = useRef<HTMLPreElement>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const log = useQuery({
+    queryKey: ['models-log'],
+    queryFn: ({ signal }) => api<EngineLog>('models/log', undefined, signal),
+    staleTime: 0,
+    gcTime: 0,
+  });
+
+  const lines = log.data?.lines ?? [];
+  const text = lines.join('\n');
+
+  useEffect(() => {
+    if (preRef.current) {
+      preRef.current.scrollTop = preRef.current.scrollHeight;
+    }
+  }, [text]);
+
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    const timer = window.setTimeout(() => setCopyState('idle'), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  async function copyLog() {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState('copied');
+    } catch {
+      setCopyState('error');
+    }
+  }
+
+  return (
+    <Dialog
+      title={t('engineLog')}
+      className="log-dialog"
+      onClose={onClose}
+      footer={
+        <>
+          <button className="button" disabled={log.isFetching} onClick={() => void log.refetch()}>
+            {log.isFetching ? <Spinner /> : <RefreshCw size={14} />}
+            {t('refresh')}
+          </button>
+          <button
+            className="button"
+            disabled={!log.data?.enabled || !lines.length}
+            onClick={() => void copyLog()}
+          >
+            {copyState === 'copied' ? <Check size={14} /> : <Copy size={14} />}
+            {t(copyState === 'copied' ? 'copied' : copyState === 'error' ? 'copyError' : 'copy')}
+          </button>
+          <button className="button primary" onClick={onClose}>
+            {t('close')}
+          </button>
+        </>
+      }
+    >
+      <p className="caption">{t('engineLogReadonly')}</p>
+      {log.isPending ? (
+        <Loading />
+      ) : log.error ? (
+        <Notice tone="red">{errorText(log.error)}</Notice>
+      ) : !log.data.enabled ? (
+        <Notice tone="blue">{t('engineLogDisabled')}</Notice>
+      ) : (
+        <>
+          <div className="log-meta flex wrap">
+            <span className="caption">{t('engineLogLines', { n: lines.length })}</span>
+            {log.data.truncated && <Badge tone="amber">{t('engineLogTruncated')}</Badge>}
+          </div>
+          {lines.length ? (
+            <pre ref={preRef} className="engine-log-output" tabIndex={0}>
+              {text}
+            </pre>
+          ) : (
+            <Empty icon={FileText} title={t('engineLogEmpty')} />
+          )}
+        </>
+      )}
+    </Dialog>
+  );
+}
+
 function ProfileDialog({
   model,
   drafts,
@@ -63,12 +157,14 @@ function ProfileDialog({
 }) {
   const t = useText();
   const [values, setValues] = useState<Settings>(model.options);
+  const [presetBusy, setPresetBusy] = useState(false);
   const sections = launchGroups(model);
   const options = settingsForLaunch(values, sections);
   const save = useMutation({
-    mutationFn: () => api<Model>('models/save', { id: model.id, options }),
+    mutationFn: () => api<Model>('models/save', { id: model.id, options, expected_options: model.options }),
     onSuccess: onSave,
   });
+  const busy = presetBusy || save.isPending;
   const draftIds = drafts.filter((d) => d.architecture === model.architecture).map((d) => d.id);
   function setting(name: string) {
     return (
@@ -79,7 +175,7 @@ function ProfileDialog({
         value={values[name]}
         optional
         choices={name === 'dflash_model' ? draftIds : undefined}
-        disabled={locked || save.isPending || (name === 'dflash_model' && !draftIds.length && !values[name])}
+        disabled={locked || busy || (name === 'dflash_model' && !draftIds.length && !values[name])}
         onChange={(v) => {
           setValues({ ...values, [name]: v });
           save.reset();
@@ -98,14 +194,20 @@ function ProfileDialog({
       title={t('launchSettings')}
       className="profile-dialog"
       onClose={onClose}
-      busy={save.isPending}
+      busy={busy}
       footer={
         <>
           {conflict && <Notice tone="red">{t(conflict)}</Notice>}
-          {save.error && <Notice tone="red">{errorText(save.error)}</Notice>}
+          {save.error && (
+            <Notice tone="red">
+              {save.error instanceof ApiError && save.error.status === 409
+                ? t('modelSaveConflict')
+                : errorText(save.error)}
+            </Notice>
+          )}
           <button
             className="button quiet"
-            disabled={locked || save.isPending}
+            disabled={locked || busy}
             onClick={() => {
               setValues({});
               save.reset();
@@ -113,12 +215,12 @@ function ProfileDialog({
           >
             {t('resetOptions')}
           </button>
-          <button className="button" disabled={save.isPending} onClick={onClose}>
+          <button className="button" disabled={busy} onClick={onClose}>
             {t('cancel')}
           </button>
           <button
             className="button primary"
-            disabled={!!conflict || save.isPending || locked}
+            disabled={!!conflict || busy || locked}
             type="submit"
             form="profile"
           >
@@ -132,6 +234,17 @@ function ProfileDialog({
       <p>
         {t('optionsNote')} {t('profileNote')}
       </p>
+      <LaunchPresets
+        model={model}
+        options={options}
+        disabled={locked || save.isPending}
+        conflict={!!conflict}
+        onBusy={setPresetBusy}
+        onLoad={(settings) => {
+          setValues(settings);
+          save.reset();
+        }}
+      />
       <form
         id="profile"
         onInvalidCapture={(e) => {
@@ -140,7 +253,7 @@ function ProfileDialog({
         }}
         onSubmit={(e) => {
           e.preventDefault();
-          if (!locked && !save.isPending && !conflict) save.mutate();
+          if (!locked && !busy && !conflict) save.mutate();
         }}
       >
         <div className="field-grid">{sections.main.map(setting)}</div>
@@ -170,6 +283,7 @@ export default function Models() {
   const { snapshot: s, connected } = useLive();
   const [profile, setProfile] = useState<Model | null>(null);
   const [action, setAction] = useState<Action | null>(null);
+  const [logOpen, setLogOpen] = useState(false);
   const [saved, setSaved] = useState('');
   const process = s.process;
   const activeId = process.managed ? process.model_id : s.online ? s.model_id : null;
@@ -179,38 +293,63 @@ export default function Models() {
     queryKey: ['models'],
     queryFn: ({ signal }) => api<Catalog>('models', undefined, signal),
   });
-  const execute = useMutation({
+  const prepare = useMutation({
     mutationFn: (cmd: Action) =>
-      api<ProcessInfo>('models/action', { action: cmd.action, model_id: cmd.model_id }),
+      api<LaunchPreview>('models/preview', { action: cmd.action, model_id: cmd.model_id }),
+  });
+  const execute = useMutation({
+    mutationFn: ({ action, model_id, confirmation }: Action & { confirmation: string }) =>
+      api<ProcessInfo>('models/action', { action, model_id, confirmation }),
     onSettled: () => {
-      setAction(null);
+      dismiss();
       void queries.invalidateQueries({ queryKey: ['models'] });
       void queries.invalidateQueries({ queryKey: ['config'] });
+      void queries.invalidateQueries({ queryKey: ['operations'] });
     },
   });
   function ask(kind: ProcessAction, model_id?: string) {
     execute.reset();
     setSaved('');
-    setAction({ action: kind, model_id, previous: activeId, pid: process.pid });
+    const cmd = { action: kind, model_id, previous: activeId, pid: process.pid };
+    setAction(cmd);
+    prepare.mutate(cmd);
+  }
+  function dismiss() {
+    setAction(null);
+    prepare.reset();
   }
 
-  const busy =
-    execute.isPending ||
+  const changingProcess =
+    !!process.progress ||
     process.state === 'starting' ||
     process.state === 'loading' ||
     process.state === 'stopping' ||
-    (s.phase !== 'idle' && s.phase !== 'failed');
+    ['starting', 'switching', 'restarting', 'stopping', 'loading'].includes(s.phase);
+  const busy = execute.isPending || changingProcess || (s.phase !== 'idle' && s.phase !== 'failed');
   const locked = busy || !connected || !process.managed;
-  const stale = !!action && (action.pid !== process.pid || action.previous !== activeId);
   const models = list.data?.models ?? [];
   const restore = process.last_good_model_id;
+  const preview = prepare.data;
   const targetId = action?.action === 'restore' ? restore : action?.model_id;
   const target = models.find((m) => m.id === targetId);
-  const deadline = config?.settings.shutdown_timeout_ms;
+  const stale =
+    !!action &&
+    (action.pid !== process.pid ||
+      action.previous !== activeId ||
+      (!!preview &&
+        (preview.model_id !== targetId ||
+          staleLaunch(preview, { pid: process.pid, run_id: s.run_id, revision: s.revision }))));
+  const deadline = preview?.current?.shutdown_timeout_ms ?? config?.settings.shutdown_timeout_ms;
   const stopping = action && ['restart', 'switch', 'stop'].includes(action.action);
-  const lastError = execute.error ? errorText(execute.error) : process.error;
+  const lastError =
+    execute.error instanceof ApiError && execute.error.status === 0
+      ? t('modelLaunchUnknown')
+      : execute.error
+        ? errorText(execute.error)
+        : process.error;
   const current = s.online && s.model_id;
   const architecture = modelLabel(s.architecture);
+  const benchmarking = s.phase === 'benchmarking';
   return (
     <>
       <Heading title={t('models')}>
@@ -220,7 +359,25 @@ export default function Models() {
         </button>
       </Heading>
       {!process.managed && <Notice tone="blue">{t('externalHint')}</Notice>}
-      {lastError && <Notice tone="red">{lastError}</Notice>}
+      {benchmarking && (
+        <Notice tone="blue" action={<TextLink href="#/benchmark">{t('benchmark')}</TextLink>}>
+          {t('modelBenchmarkingHint')}
+        </Notice>
+      )}
+      {(lastError || process.state === 'failed') && (
+        <Notice
+          tone="red"
+          action={
+            <button className="button small" disabled={!connected} onClick={() => setLogOpen(true)}>
+              <FileText size={14} />
+              {t('engineLog')}
+            </button>
+          }
+        >
+          {lastError || t('failed')}
+          {execute.error instanceof ApiError && execute.error.status === 409 && ' ' + t('modelConflict')}
+        </Notice>
+      )}
       {saved && (
         <Notice tone="green">
           {saved} · {t('optionsSaved')}
@@ -256,6 +413,10 @@ export default function Models() {
             </div>
           </div>
           <div className="actions">
+            <button className="button" disabled={!connected} onClick={() => setLogOpen(true)}>
+              <FileText size={15} />
+              {t('engineLog')}
+            </button>
             {current && s.admin && (
               <a href="#/config" className="button">
                 <SlidersHorizontal size={15} />
@@ -310,12 +471,22 @@ export default function Models() {
             </div>
           </div>
         )}
-        {busy && (
-          <div className="operation">
-            <Spinner />
-            {t(process.state === 'stopping' ? 'waitingExit' : 'launchBusy')} {process.target_model_id}
-          </div>
-        )}
+        {busy &&
+          !action &&
+          (changingProcess ? (
+            <LaunchProgress process={process} stopping={s.phase === 'stopping'} />
+          ) : benchmarking ? (
+            <div className="operation">
+              <Spinner />
+              <span>{t('benchmarking')}</span>
+              <TextLink href="#/benchmark">{t('benchmark')}</TextLink>
+            </div>
+          ) : (
+            <div className="operation">
+              <Spinner />
+              {t(s.phase)}
+            </div>
+          ))}
       </Panel>
       <div className="model-list-head">
         <h2>
@@ -357,6 +528,9 @@ export default function Models() {
                       {m.dry_run && <Badge tone="amber">{t('simulated')}</Badge>}
                       {!m.available && <Badge tone="red">{t('unavailable')}</Badge>}
                       <span className="caption">{modelLabel(m.architecture)}</span>
+                      {!!m.presets?.length && (
+                        <span className="caption">{t('modelPresetCount', { n: m.presets.length })}</span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -375,6 +549,7 @@ export default function Models() {
                 )}
                 <div className="model-entry-actions">
                   <span className="caption">
+                    {t('modelNextLaunch')} ·{' '}
                     {opts.length ? t('customOptions', { n: opts.length }) : t('defaultProfile')}
                   </span>
                   <div className="actions">
@@ -408,9 +583,10 @@ export default function Models() {
           })}
         </div>
       )}
+      {logOpen && <EngineLogDialog onClose={() => setLogOpen(false)} />}
       {profile && (
         <ProfileDialog
-          model={profile}
+          model={{ ...profile, presets: models.find((m) => m.id === profile.id)?.presets }}
           drafts={list.data?.drafts ?? []}
           locked={locked}
           onClose={() => setProfile(null)}
@@ -420,7 +596,7 @@ export default function Models() {
               (previous) =>
                 previous && {
                   ...previous,
-                  models: previous.models.map((m) => (m.id === updated.id ? updated : m)),
+                  models: previous.models.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)),
                 },
             );
             setSaved(updated.id);
@@ -432,19 +608,23 @@ export default function Models() {
       {action && (
         <Dialog
           title={t(actionNames[action.action])}
+          className="launch-dialog"
           busy={execute.isPending}
-          onClose={() => setAction(null)}
+          onClose={dismiss}
           footer={
             <>
-              <button className="button" disabled={execute.isPending} onClick={() => setAction(null)}>
+              <button className="button" disabled={execute.isPending} onClick={dismiss}>
                 {t('cancel')}
               </button>
               <button
                 className={'button ' + (stopping ? 'danger' : 'primary')}
-                disabled={locked || stale}
-                onClick={() => execute.mutate(action)}
+                disabled={locked || stale || !preview?.confirmation}
+                onClick={() => {
+                  if (preview && !stale && !locked)
+                    execute.mutate({ ...action, confirmation: preview.confirmation });
+                }}
               >
-                {execute.isPending && <Spinner />}
+                {(execute.isPending || prepare.isPending) && <Spinner />}
                 {t('confirmService')}
               </button>
             </>
@@ -456,6 +636,10 @@ export default function Models() {
                 ? [
                     [t('activeModel'), action.previous] as const,
                     [t('active'), num(metric(s, 'scheduler_active_requests'))] as const,
+                    [t('queuedOne'), num(metric(s, 'admission_waiting_requests'))] as const,
+                    [t('queuedTwo'), num(metric(s, 'scheduler_waiting_requests'))] as const,
+                    ...(preview?.run_id ? [[t('runId'), preview.run_id] as const] : []),
+                    ...(preview?.revision != null ? [[t('revision'), 'r' + preview.revision] as const] : []),
                     [
                       t('shutdownDeadline'),
                       typeof deadline === 'number' ? duration(deadline) : dash,
@@ -465,7 +649,12 @@ export default function Models() {
               ...(action.action !== 'stop'
                 ? [
                     [t('selectedModel'), targetId] as const,
-                    [t('modelPath'), target?.dry_run ? t('dryLaunch') : target?.path || dash] as const,
+                    [
+                      t('modelPath'),
+                      (preview?.dry_run ?? target?.dry_run)
+                        ? t('dryLaunch')
+                        : preview?.path || target?.path || dash,
+                    ] as const,
                   ]
                 : []),
             ]}
@@ -474,15 +663,23 @@ export default function Models() {
             {t(action.action === 'stop' ? 'stopHint' : stopping ? 'switchHint' : 'startHint')}
           </Notice>
           {stopping && s.persistent === false && <Notice>{t('nonPersistent')}</Notice>}
-          {stale && !execute.isPending && <Notice>{t('staleConfig')}</Notice>}
-          {execute.isPending && (
-            <div className="operation">
-              <Spinner />
-              {t(
-                process.state === 'stopping' || action.action === 'stop' ? 'waitingExit' : 'launchBusy',
-              )}{' '}
-              {process.target_model_id}
-            </div>
+          {prepare.error && (
+            <Notice
+              tone="red"
+              action={
+                <button className="button" disabled={locked || stale} onClick={() => prepare.mutate(action)}>
+                  {t('retry')}
+                </button>
+              }
+            >
+              {errorText(prepare.error)}
+            </Notice>
+          )}
+          {stale && !execute.isPending && <Notice>{t('modelConflict')}</Notice>}
+          {execute.isPending ? (
+            <LaunchProgress process={process} stopping={action.action === 'stop'} />
+          ) : (
+            preview && !stale && action.action !== 'stop' && <LaunchComparison preview={preview} />
           )}
         </Dialog>
       )}

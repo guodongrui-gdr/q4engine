@@ -1,0 +1,23 @@
+.log-dialog {
+  width: min(820px, calc(100vw - 24px));
+}
+.log-meta {
+  justify-content: space-between;
+}
+.engine-log-output {
+  background: var(--input);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--sub);
+  max-height: min(56vh, 520px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+.engine-log-output:focus-visible {
+  outline: 2px solid var(--accent);
+}

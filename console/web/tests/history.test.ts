@@ -138,6 +138,22 @@ describe('history filters', () => {
     ).toEqual([persistent[1], current]);
   });
 
+  it('retains aggregate weights and removes expired peaks without mutating the cached bucket', () => {
+    const stored = point(100, {
+      peaks: { power_w: 99, utilization: 60 },
+      peak_ts: { power_w: 20, utilization: 90 },
+      totals: { seconds: 10, joules: 720 },
+    });
+    const live = point(100, { totals: { seconds: 2, joules: 48 } });
+    const [merged] = mergeSamples([stored], [live], initialFilter, { start_ms: 90, end_ms: 150 });
+    expect(merged.totals).toEqual(stored.totals);
+    expect(merged.peaks).toEqual({ utilization: 60 });
+    expect(merged.peak_ts).toEqual({ utilization: 90 });
+    expect(merged.partial).toBe(true);
+    expect(stored.peaks?.power_w).toBe(99);
+    expect(stored.peak_ts?.power_w).toBe(20);
+  });
+
   it('fits sparse data while preserving a trailing outage or an explicit selection', () => {
     const range = { start_ms: 0, end_ms: 900_000 };
     const points = [point(810_000), point(820_000)];
@@ -183,7 +199,9 @@ describe('monitoring metrics', () => {
     expect(usesResidentStates(point(0, { architecture: 'qwen4_moe' }))).toBe(true);
     expect(usesResidentStates(point(0, { architecture: 'muse_glimmer' }))).toBe(false);
     expect(usesResidentStates(point(0, { architecture: 'hy_v4_flash' }))).toBe(false);
+    expect(usesResidentStates(point(0, { architecture: 'gpt_oss' }))).toBe(false);
     expect(usesResidentStates(point(0, { model_id: 'dry-run-qwen4' }))).toBe(true);
+    expect(usesResidentStates(point(0, { model_id: 'dry-run-gptoss' }))).toBe(false);
   });
 
   it('counts reclaimable pages only inside used pages', () => {
