@@ -39,6 +39,13 @@ namespace q4::engine {
 void register_hy41_cuda_backend() noexcept;
 }
 #endif
+#if __has_include("engine/models/gptoss/backend_register.hpp")
+#include "engine/models/gptoss/backend_register.hpp"
+#else
+namespace q4::engine {
+void register_gptoss_cuda_backend() noexcept;
+}
+#endif
 namespace q4::engine {
 class IEngineBackend;
 uint64_t get_backend_extra_graph_bucket_hits(const IEngineBackend& backend, size_t bucket)
@@ -46,9 +53,14 @@ uint64_t get_backend_extra_graph_bucket_hits(const IEngineBackend& backend, size
 uint64_t get_muse_backend_extra_graph_bucket_hits(const IEngineBackend& backend,
                                                   size_t bucket) noexcept
     __attribute__((weak));
+uint64_t get_gptoss_backend_extra_graph_bucket_hits(const IEngineBackend& backend,
+                                                    size_t bucket) noexcept
+    __attribute__((weak));
 std::optional<ColdStartProfile> get_muse_backend_cold_start_profile(
     const IEngineBackend& backend) __attribute__((weak));
 std::optional<ColdStartProfile> get_hy41_backend_cold_start_profile(
+    const IEngineBackend& backend) __attribute__((weak));
+std::optional<ColdStartProfile> get_gptoss_backend_cold_start_profile(
     const IEngineBackend& backend) __attribute__((weak));
 } // namespace q4::engine
 #else
@@ -66,6 +78,7 @@ inline void register_builtin_backends() {
     ::q4::engine::register_q4_cuda_backend();
     ::q4::engine::register_muse_cuda_backend();
     ::q4::engine::register_hy41_cuda_backend();
+    ::q4::engine::register_gptoss_cuda_backend();
 #endif
 }
 
@@ -78,6 +91,9 @@ inline uint64_t query_extra_graph_bucket_hits(const IEngineBackend& backend, siz
     }
     if (::q4::engine::get_muse_backend_extra_graph_bucket_hits != nullptr) {
         hits += ::q4::engine::get_muse_backend_extra_graph_bucket_hits(backend, bucket);
+    }
+    if (::q4::engine::get_gptoss_backend_extra_graph_bucket_hits != nullptr) {
+        hits += ::q4::engine::get_gptoss_backend_extra_graph_bucket_hits(backend, bucket);
     }
 #else
     (void)backend;
@@ -117,6 +133,11 @@ inline std::optional<ColdStartProfile> query_cold_start_profile(const IEngineBac
     }
     if (::q4::engine::get_hy41_backend_cold_start_profile != nullptr) {
         if (auto cs = ::q4::engine::get_hy41_backend_cold_start_profile(backend)) {
+            return cs;
+        }
+    }
+    if (::q4::engine::get_gptoss_backend_cold_start_profile != nullptr) {
+        if (auto cs = ::q4::engine::get_gptoss_backend_cold_start_profile(backend)) {
             return cs;
         }
     }

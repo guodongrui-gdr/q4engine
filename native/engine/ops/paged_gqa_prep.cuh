@@ -235,7 +235,254 @@ void gqa_qkv_prep_d128_kernel(
     }
 }
 
-// General fallback for arbitrary even head_dim (e.g., 64, 256) in BF16 KV modes.
+// Fast power-of-two ring wrap with exact modulo fallback for arbitrary window sizes.
+__device__ __forceinline__ int32_t fast_ring_mod(int32_t pos, int32_t window_size) {
+    return ((window_size & (window_size - 1)) == 0)
+        ? (pos & (window_size - 1))
+        : (pos % window_size);
+}
+
+__device__ __forceinline__ int64_t swa_kv_offset_fast(
+    const SwaRingKvView& kv, int32_t slot, int32_t pos, int32_t kvh) {
+    const int32_t ring_pos = fast_ring_mod(pos, kv.window_size);
+    return static_cast<int64_t>(slot) * kv.slot_stride_elems +
+           static_cast<int64_t>(kv.layer_idx) * kv.layer_stride_elems +
+           static_cast<int64_t>(ring_pos) * kv.token_stride_elems +
+           static_cast<int64_t>(kvh) * kv.head_stride_elems;
+}
+
+__device__ __forceinline__ int64_t paged_bf16_kv_offset_fast(
+    const PagedBf16KvView& kv, int32_t slot, int32_t pos, int32_t kvh) {
+    const bool pow2 = (kv.page_tokens & (kv.page_tokens - 1)) == 0;
+    const int32_t shift = __ffs(kv.page_tokens) - 1;
+    const int32_t logical_page = pow2 ? (pos >> shift) : (pos / kv.page_tokens);
+    const int32_t page_off = pow2 ? (pos & (kv.page_tokens - 1))
+                                  : (pos - logical_page * kv.page_tokens);
+    const int32_t phys_page =
+        kv.page_table[static_cast<int64_t>(slot) * kv.max_pages_per_seq + logical_page];
+    return static_cast<int64_t>(phys_page) * kv.page_stride_elems +
+           static_cast<int64_t>(kv.layer_idx) * kv.layer_stride_elems +
+           static_cast<int64_t>(page_off) * kv.token_stride_elems +
+           static_cast<int64_t>(kvh) * kv.head_stride_elems;
+}
+
+// Compute RoPE sin/cos with FP64 range reduction modulo 2*pi so long-context positions
+// (128K-1M) keep exact phase while using hardware __sincosf (zero stack/local memory).
+__device__ __forceinline__ void compute_rope_sincos_f32(
+    int32_t pos,
+    int pair_idx,
+    const float* rope_inv_freq,
+    float neg_two_log2_theta_over_d,
+    float rope_concentration,
+    float& s,
+    float& c) {
+    const double inv_freq = (rope_inv_freq != nullptr)
+        ? static_cast<double>(__ldg(rope_inv_freq + pair_idx))
+        : static_cast<double>(exp2f(static_cast<float>(pair_idx) * neg_two_log2_theta_over_d));
+    const double a = static_cast<double>(pos) * inv_freq;
+    const double turns = rint(a * 0x1.45f306dc9c883p-3);
+    const double reduced = __fma_rn(
+        -0x1.1a62633145c07p-52, turns, __fma_rn(-0x1.921fb54442d18p+2, turns, a));
+    __sincosf(static_cast<float>(reduced), &s, &c);
+    s *= rope_concentration;
+    c *= rope_concentration;
+}
+
+// Warp-level QK-Norm + optional RoPE (with YaRN inv_freq table and concentration) for head_dim=64.
+// Each lane owns its exact RoPE pair (d0, d1) in registers: zero RoPE warp shuffles, zero shared memory.
+__device__ __forceinline__ void apply_qk_norm_and_rope_64_warp(
+    float& v0, float& v1,
+    int lane,
+    int d0, int d1,
+    GqaQkNormKind norm_kind,
+    float norm_eps,
+    const BF16* norm_weight,
+    bool norm_unit_offset,
+    float post_norm_scale,
+    bool apply_rope,
+    int32_t pos,
+    float neg_two_log2_theta_over_d,
+    const float* rope_inv_freq,
+    float rope_concentration) {
+    if (norm_kind != GqaQkNormKind::None) {
+        const float sq = fmaf(v1, v1, v0 * v0);
+        const float sum_sq = warp_sum(sq);
+        const float denom = (norm_kind == GqaQkNormKind::RmsNorm)
+            ? (sum_sq * (1.0f / 64.0f) + norm_eps)
+            : (sum_sq + norm_eps);
+        const float inv = rsqrtf(denom) * post_norm_scale;
+        if (norm_weight != nullptr) {
+            float w0 = __bfloat162float(norm_weight[d0]);
+            float w1 = __bfloat162float(norm_weight[d1]);
+            if (norm_unit_offset) {
+                w0 += 1.0f;
+                w1 += 1.0f;
+            }
+            v0 *= inv * w0;
+            v1 *= inv * w1;
+        } else {
+            v0 *= inv;
+            v1 *= inv;
+        }
+    } else if (post_norm_scale != 1.0f) {
+        v0 *= post_norm_scale;
+        v1 *= post_norm_scale;
+    }
+
+    if (apply_rope) {
+        float s, c;
+        compute_rope_sincos_f32(
+            pos, lane, rope_inv_freq, neg_two_log2_theta_over_d, rope_concentration, s, c);
+        const float nv0 = fmaf(v0, c, -v1 * s);
+        const float nv1 = fmaf(v1, c, v0 * s);
+        v0 = nv0;
+        v1 = nv1;
+    }
+}
+
+// Fast head_dim=64 fused QKV preparation & KV write kernel (zero RoPE shuffle, zero shared memory).
+// 1 warp (32 lanes) per head:
+// - HalfSplit: lane l owns (l, l + 32)
+// - Interleaved: lane l owns (2*l, 2*l + 1)
+// Supports optional QKV bias, QK-Norm, YaRN inv_freq + concentration, and contiguous chunk KV output.
+template <GqaKvMode kKvMode, bool kHalfSplit, bool kPdlWait, bool kPdlTrigger>
+__global__ __launch_bounds__(128)
+void gqa_qkv_prep_d64_kernel(
+    const BF16* __restrict__ qkv_in,
+    BF16* __restrict__ q_out,
+    const BF16* __restrict__ q_norm_weight,
+    const BF16* __restrict__ k_norm_weight,
+    const BF16* __restrict__ qkv_bias,
+    const float* __restrict__ rope_inv_freq,
+    float rope_concentration,
+    BF16* __restrict__ k_chunk_out,
+    BF16* __restrict__ v_chunk_out,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ slot_ids,
+    int32_t num_tokens,
+    int32_t qkv_row_stride,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    GqaQkNormKind qk_norm_kind,
+    float qk_norm_eps,
+    bool qk_norm_unit_offset,
+    float q_post_norm_scale,
+    float k_post_norm_scale,
+    bool apply_rope,
+    float neg_two_log2_theta_over_d,
+    SwaRingKvView swa_kv,
+    PagedBf16KvView paged_bf16_kv) {
+    if constexpr (kPdlWait) {
+        pdl_wait_primary();
+    }
+    if constexpr (kKvMode == GqaKvMode::LocalSwaBf16) {
+        (void)paged_bf16_kv;
+    } else {
+        (void)swa_kv;
+    }
+
+    const int global_warp = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                             static_cast<int>(threadIdx.x)) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int heads_per_tok = num_q_heads + num_kv_heads;
+    const int total_warps = num_tokens * heads_per_tok;
+    if (global_warp >= total_warps) {
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        return;
+    }
+
+    const int tok = global_warp / heads_per_tok;
+    const int h = global_warp - tok * heads_per_tok;
+    const int d0 = kHalfSplit ? lane : (lane * 2);
+    const int d1 = kHalfSplit ? (lane + 32) : (lane * 2 + 1);
+    const BF16* row = qkv_in + static_cast<int64_t>(tok) * qkv_row_stride;
+
+    if (h < num_q_heads) {
+        const int32_t pos = apply_rope ? positions[tok] : 0;
+        const int64_t head_off = static_cast<int64_t>(h) * 64;
+        const BF16* src_q = row + head_off;
+        float q0 = __bfloat162float(src_q[d0]);
+        float q1 = __bfloat162float(src_q[d1]);
+        if (qkv_bias != nullptr) {
+            const BF16* b_q = qkv_bias + head_off;
+            q0 += __bfloat162float(b_q[d0]);
+            q1 += __bfloat162float(b_q[d1]);
+        }
+        apply_qk_norm_and_rope_64_warp(
+            q0, q1, lane, d0, d1,
+            qk_norm_kind, qk_norm_eps, q_norm_weight, qk_norm_unit_offset,
+            q_post_norm_scale, apply_rope, pos, neg_two_log2_theta_over_d,
+            rope_inv_freq, rope_concentration);
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        BF16* dst_q = q_out + (static_cast<int64_t>(tok) * num_q_heads + h) * 64;
+        dst_q[d0] = __float2bfloat16_rn(q0);
+        dst_q[d1] = __float2bfloat16_rn(q1);
+    } else {
+        const int kvh = h - num_q_heads;
+        const bool use_chunk_out = (k_chunk_out != nullptr && v_chunk_out != nullptr);
+        const int32_t pos = (apply_rope || !use_chunk_out) ? positions[tok] : 0;
+        const int64_t k_off = static_cast<int64_t>(num_q_heads + kvh) * 64;
+        const int64_t v_off = static_cast<int64_t>(num_q_heads + num_kv_heads + kvh) * 64;
+        const BF16* src_k = row + k_off;
+        const BF16* src_v = row + v_off;
+
+        float k0 = __bfloat162float(src_k[d0]);
+        float k1 = __bfloat162float(src_k[d1]);
+        if (qkv_bias != nullptr) {
+            const BF16* b_k = qkv_bias + k_off;
+            k0 += __bfloat162float(b_k[d0]);
+            k1 += __bfloat162float(b_k[d1]);
+        }
+        apply_qk_norm_and_rope_64_warp(
+            k0, k1, lane, d0, d1,
+            qk_norm_kind, qk_norm_eps, k_norm_weight, qk_norm_unit_offset,
+            k_post_norm_scale, apply_rope, pos, neg_two_log2_theta_over_d,
+            rope_inv_freq, rope_concentration);
+
+        BF16 v0_out = src_v[d0];
+        BF16 v1_out = src_v[d1];
+        if (qkv_bias != nullptr) {
+            const BF16* b_v = qkv_bias + v_off;
+            v0_out = __float2bfloat16_rn(__bfloat162float(v0_out) + __bfloat162float(b_v[d0]));
+            v1_out = __float2bfloat16_rn(__bfloat162float(v1_out) + __bfloat162float(b_v[d1]));
+        }
+
+        BF16* dst_k = nullptr;
+        BF16* dst_v = nullptr;
+        if (use_chunk_out) {
+            const int64_t chunk_off =
+                (static_cast<int64_t>(tok) * num_kv_heads + kvh) * 64;
+            dst_k = k_chunk_out + chunk_off;
+            dst_v = v_chunk_out + chunk_off;
+        } else {
+            const int32_t slot = slot_ids[tok];
+            if constexpr (kKvMode == GqaKvMode::LocalSwaBf16) {
+                const int64_t off = swa_kv_offset_fast(swa_kv, slot, pos, kvh);
+                dst_k = static_cast<BF16*>(swa_kv.k_base) + off;
+                dst_v = static_cast<BF16*>(swa_kv.v_base) + off;
+            } else {
+                const int64_t off = paged_bf16_kv_offset_fast(paged_bf16_kv, slot, pos, kvh);
+                dst_k = static_cast<BF16*>(paged_bf16_kv.k_base) + off;
+                dst_v = static_cast<BF16*>(paged_bf16_kv.v_base) + off;
+            }
+        }
+
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        dst_k[d0] = __float2bfloat16_rn(k0);
+        dst_k[d1] = __float2bfloat16_rn(k1);
+        dst_v[d0] = v0_out;
+        dst_v[d1] = v1_out;
+    }
+}
+
+// General fallback for arbitrary even head_dim (including head_dim=128 with optional extensions)
+// in BF16 KV modes.
 template <GqaKvMode kKvMode, bool kPdlWait, bool kPdlTrigger>
 __global__ __launch_bounds__(128)
 void gqa_qkv_prep_generic_kernel(
@@ -243,6 +490,11 @@ void gqa_qkv_prep_generic_kernel(
     BF16* __restrict__ q_out,
     const BF16* __restrict__ q_norm_weight,
     const BF16* __restrict__ k_norm_weight,
+    const BF16* __restrict__ qkv_bias,
+    const float* __restrict__ rope_inv_freq,
+    float rope_concentration,
+    BF16* __restrict__ k_chunk_out,
+    BF16* __restrict__ v_chunk_out,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ slot_ids,
     int32_t num_tokens,
@@ -263,8 +515,14 @@ void gqa_qkv_prep_generic_kernel(
     if constexpr (kPdlWait) {
         pdl_wait_primary();
     }
+    if constexpr (kKvMode == GqaKvMode::LocalSwaBf16) {
+        (void)paged_bf16_kv;
+    } else {
+        (void)swa_kv;
+    }
     const int work_id = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
     const int heads_per_tok = num_q_heads + num_kv_heads;
     if (work_id >= num_tokens * heads_per_tok) {
         if constexpr (kPdlTrigger) {
@@ -275,25 +533,31 @@ void gqa_qkv_prep_generic_kernel(
 
     const int tok = work_id / heads_per_tok;
     const int h = work_id - tok * heads_per_tok;
-    const int32_t pos = positions[tok];
     const BF16* row = qkv_in + static_cast<int64_t>(tok) * qkv_row_stride;
 
     const bool is_q = (h < num_q_heads);
     const int kvh = h - num_q_heads;
-    const BF16* src = is_q
-        ? (row + static_cast<int64_t>(h) * head_dim)
-        : (row + static_cast<int64_t>(num_q_heads + kvh) * head_dim);
+    const bool use_chunk_out = (!is_q && k_chunk_out != nullptr && v_chunk_out != nullptr);
+    const int32_t pos = (apply_rope || (!is_q && !use_chunk_out)) ? positions[tok] : 0;
+    const int64_t src_off = is_q
+        ? (static_cast<int64_t>(h) * head_dim)
+        : (static_cast<int64_t>(num_q_heads + kvh) * head_dim);
+    const BF16* src = row + src_off;
+    const BF16* src_bias = (qkv_bias != nullptr) ? (qkv_bias + src_off) : nullptr;
     const BF16* w_norm = is_q ? q_norm_weight : k_norm_weight;
     const float post_scale = is_q ? q_post_norm_scale : k_post_norm_scale;
 
-    // Stage into dynamic SMEM (head_dim floats) for arbitrary-D norm + RoPE.
+    // Stage into dynamic shared memory (head_dim floats) for arbitrary-D norm + RoPE.
     extern __shared__ float smem[];
-    float* buf = smem; // [head_dim]
+    float* buf = smem;            // [head_dim]
     float* red = smem + head_dim; // [4]
 
     float sq = 0.0f;
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        const float v = __bfloat162float(src[d]);
+    for (int d = tid; d < head_dim; d += stride) {
+        float v = __bfloat162float(src[d]);
+        if (src_bias != nullptr) {
+            v += __bfloat162float(src_bias[d]);
+        }
         buf[d] = v;
         sq = fmaf(v, v, sq);
     }
@@ -315,7 +579,7 @@ void gqa_qkv_prep_generic_kernel(
             : (sum_sq + qk_norm_eps);
         scale = rsqrtf(denom) * post_scale;
     }
-    for (int d = tid; d < head_dim; d += blockDim.x) {
+    for (int d = tid; d < head_dim; d += stride) {
         float w = 1.0f;
         if (qk_norm_kind != GqaQkNormKind::None && w_norm != nullptr) {
             w = __bfloat162float(w_norm[d]);
@@ -333,19 +597,32 @@ void gqa_qkv_prep_generic_kernel(
     if (is_q) {
         dst = q_out + (static_cast<int64_t>(tok) * num_q_heads + h) * head_dim;
     } else {
-        const int32_t slot = slot_ids[tok];
-        if constexpr (kKvMode == GqaKvMode::LocalSwaBf16) {
-            dst = const_cast<BF16*>(swa_k_ptr(swa_kv, slot, pos, kvh));
-            BF16* dst_v = const_cast<BF16*>(swa_v_ptr(swa_kv, slot, pos, kvh));
-            const BF16* src_v = row + static_cast<int64_t>(num_q_heads + num_kv_heads + kvh) * head_dim;
-            for (int d = tid; d < head_dim; d += blockDim.x) {
-                dst_v[d] = src_v[d];
-            }
+        const int64_t v_off = static_cast<int64_t>(num_q_heads + num_kv_heads + kvh) * head_dim;
+        const BF16* src_v = row + v_off;
+        const BF16* v_bias = (qkv_bias != nullptr) ? (qkv_bias + v_off) : nullptr;
+        BF16* dst_v = nullptr;
+        if (use_chunk_out) {
+            const int64_t chunk_off =
+                (static_cast<int64_t>(tok) * num_kv_heads + kvh) * head_dim;
+            dst = k_chunk_out + chunk_off;
+            dst_v = v_chunk_out + chunk_off;
         } else {
-            dst = const_cast<BF16*>(paged_bf16_k_ptr(paged_bf16_kv, slot, pos, kvh));
-            BF16* dst_v = const_cast<BF16*>(paged_bf16_v_ptr(paged_bf16_kv, slot, pos, kvh));
-            const BF16* src_v = row + static_cast<int64_t>(num_q_heads + num_kv_heads + kvh) * head_dim;
-            for (int d = tid; d < head_dim; d += blockDim.x) {
+            const int32_t slot = slot_ids[tok];
+            if constexpr (kKvMode == GqaKvMode::LocalSwaBf16) {
+                const int64_t off = swa_kv_offset_fast(swa_kv, slot, pos, kvh);
+                dst = static_cast<BF16*>(swa_kv.k_base) + off;
+                dst_v = static_cast<BF16*>(swa_kv.v_base) + off;
+            } else {
+                const int64_t off = paged_bf16_kv_offset_fast(paged_bf16_kv, slot, pos, kvh);
+                dst = static_cast<BF16*>(paged_bf16_kv.k_base) + off;
+                dst_v = static_cast<BF16*>(paged_bf16_kv.v_base) + off;
+            }
+        }
+        for (int d = tid; d < head_dim; d += stride) {
+            if (v_bias != nullptr) {
+                dst_v[d] = __float2bfloat16_rn(
+                    __bfloat162float(src_v[d]) + __bfloat162float(v_bias[d]));
+            } else {
                 dst_v[d] = src_v[d];
             }
         }
@@ -353,11 +630,10 @@ void gqa_qkv_prep_generic_kernel(
 
     if (apply_rope) {
         const int half = head_dim >> 1;
-        const double pos_d = static_cast<double>(pos);
-        for (int p = tid; p < half; p += blockDim.x) {
-            const float inv_freq = exp2f(static_cast<float>(p) * neg_two_log2_theta_over_d);
+        for (int p = tid; p < half; p += stride) {
             float s, c;
-            __sincosf(static_cast<float>(pos_d * static_cast<double>(inv_freq)), &s, &c);
+            compute_rope_sincos_f32(
+                pos, p, rope_inv_freq, neg_two_log2_theta_over_d, rope_concentration, s, c);
             const int i0 = (rope_layout == GqaRopeLayout::HalfSplit) ? p : (2 * p);
             const int i1 = (rope_layout == GqaRopeLayout::HalfSplit) ? (p + half) : (2 * p + 1);
             const float x0 = buf[i0];
@@ -366,10 +642,107 @@ void gqa_qkv_prep_generic_kernel(
             dst[i1] = __float2bfloat16_rn(fmaf(x1, c, x0 * s));
         }
     } else {
-        for (int d = tid; d < head_dim; d += blockDim.x) {
+        for (int d = tid; d < head_dim; d += stride) {
             dst[d] = __float2bfloat16_rn(buf[d]);
         }
     }
+}
+
+// ============================================================================
+// CUDA-Graph-Safe SWA Ring Tail Commit Kernel
+// Copies trailing min(q_len, swa_kv.window_size) tokens per sequence from contiguous
+// chunk K/V scratch buffers into the physical SWA ring at (pos % swa_kv.window_size).
+// ============================================================================
+template <bool kVec128, bool kPdlWait, bool kPdlTrigger>
+__global__ __launch_bounds__(256)
+void gqa_swa_ring_commit_tail_kernel(
+    const BF16* __restrict__ k_chunk,
+    const BF16* __restrict__ v_chunk,
+    const int32_t* __restrict__ cu_q_seqlens,
+    const int32_t* __restrict__ seq_slot_ids,
+    const int32_t* __restrict__ seq_kv_lens,
+    int32_t num_seqs,
+    SwaRingKvView swa_kv) {
+    if constexpr (kPdlWait) {
+        pdl_wait_primary();
+    }
+    const int32_t seq = static_cast<int32_t>(blockIdx.y);
+    if (seq >= num_seqs) {
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        return;
+    }
+
+    const int32_t q_start = cu_q_seqlens[seq];
+    const int32_t q_end = cu_q_seqlens[seq + 1];
+    const int32_t q_len = q_end - q_start;
+    if (q_len <= 0) {
+        if constexpr (kPdlTrigger) {
+            pdl_trigger_launch();
+        }
+        return;
+    }
+
+    const int32_t window_size = swa_kv.window_size;
+    const int32_t copy_count = (q_len < window_size) ? q_len : window_size;
+    const int32_t kv_len = seq_kv_lens[seq];
+    const int32_t slot = seq_slot_ids[seq];
+    const int32_t src_base_tok = q_end - copy_count;
+    const int32_t pos_base = kv_len - copy_count;
+
+    const int32_t num_kv_heads = swa_kv.num_kv_heads;
+    const int32_t head_dim = swa_kv.head_dim;
+    const int32_t units_per_head = kVec128 ? (head_dim >> 3) : head_dim;
+    const int64_t units_per_tok = static_cast<int64_t>(num_kv_heads) * units_per_head;
+    const int64_t total_units = static_cast<int64_t>(copy_count) * units_per_tok;
+
+    const int64_t slot_layer_off =
+        static_cast<int64_t>(slot) * swa_kv.slot_stride_elems +
+        static_cast<int64_t>(swa_kv.layer_idx) * swa_kv.layer_stride_elems;
+    BF16* dst_k_base = static_cast<BF16*>(swa_kv.k_base);
+    BF16* dst_v_base = static_cast<BF16*>(swa_kv.v_base);
+
+    if constexpr (kPdlTrigger) {
+        pdl_trigger_launch();
+    }
+
+    const int64_t start_idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+        static_cast<int64_t>(threadIdx.x);
+    const int64_t stride =
+        static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+
+    for (int64_t idx = start_idx; idx < total_units; idx += stride) {
+        const int32_t i = static_cast<int32_t>(idx / units_per_tok);
+        const int64_t rem = idx - static_cast<int64_t>(i) * units_per_tok;
+        const int32_t kvh = static_cast<int32_t>(rem / units_per_head);
+        const int32_t unit = static_cast<int32_t>(rem - static_cast<int64_t>(kvh) * units_per_head);
+        const int32_t elem_off = kVec128 ? (unit << 3) : unit;
+
+        const int32_t tok_idx = src_base_tok + i;
+        const int32_t ring_pos = fast_ring_mod(pos_base + i, window_size);
+        const int64_t src_off =
+            (static_cast<int64_t>(tok_idx) * num_kv_heads + kvh) * head_dim + elem_off;
+        const int64_t dst_off =
+            slot_layer_off +
+            static_cast<int64_t>(ring_pos) * swa_kv.token_stride_elems +
+            static_cast<int64_t>(kvh) * swa_kv.head_stride_elems + elem_off;
+
+        if constexpr (kVec128) {
+            const uint4 kv_k = gqa_detail::ld_global_ca_u4(k_chunk + src_off);
+            const uint4 kv_v = gqa_detail::ld_global_ca_u4(v_chunk + src_off);
+            *reinterpret_cast<uint4*>(dst_k_base + dst_off) = kv_k;
+            *reinterpret_cast<uint4*>(dst_v_base + dst_off) = kv_v;
+        } else {
+            dst_k_base[dst_off] = k_chunk[src_off];
+            dst_v_base[dst_off] = v_chunk[src_off];
+        }
+    }
+}
+
+inline bool prep_ptr_aligned16(const void* p) noexcept {
+    return p == nullptr || (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
 // ============================================================================
@@ -922,16 +1295,24 @@ inline bool try_launch_qkv_prep_w3_muse(const GqaQkvPrepParams& p, cudaStream_t 
 
 template <GqaKvMode kKvMode>
 inline void dispatch_qkv_prep_pdl(const GqaQkvPrepParams& p, cudaStream_t stream) {
-    if (try_launch_qkv_prep_w3_muse<kKvMode>(p, stream)) {
+    const bool has_extensions =
+        (p.qkv_bias != nullptr) ||
+        (p.rope_inv_freq != nullptr) ||
+        (p.rope_concentration != 1.0f) ||
+        (p.k_chunk_out != nullptr) ||
+        (p.v_chunk_out != nullptr);
+
+    if (!has_extensions && try_launch_qkv_prep_w3_muse<kKvMode>(p, stream)) {
         return;
     }
-    const float neg_two_log2_theta_over_d = (p.apply_rope && p.rope_theta > 0.0f)
+    const float neg_two_log2_theta_over_d =
+        (p.apply_rope && p.rope_inv_freq == nullptr && p.rope_theta > 0.0f)
         ? static_cast<float>(-2.0 * std::log2(static_cast<double>(p.rope_theta)) /
                              static_cast<double>(p.head_dim))
         : 0.0f;
     const bool use_pdl = p.pdl_wait || p.pdl_trigger;
 
-    if (p.head_dim == 128) {
+    if (p.head_dim == 128 && !has_extensions) {
         const int total_warps = p.num_tokens * (p.num_q_heads + p.num_kv_heads);
         const int warps_per_cta = (p.num_tokens <= 8) ? 1 : 4;
         const dim3 block(static_cast<unsigned int>(warps_per_cta * 32));
@@ -952,9 +1333,42 @@ inline void dispatch_qkv_prep_pdl(const GqaQkvPrepParams& p, cudaStream_t stream
         else if (p.pdl_wait)                   run.template operator()<true, false>();
         else if (p.pdl_trigger)                run.template operator()<false, true>();
         else                                   run.template operator()<false, false>();
-    } else {
+    } else if (p.head_dim == 64) {
         if constexpr (kKvMode == GqaKvMode::GlobalPagedNvfp4) {
             throw std::invalid_argument("launch_gqa_qkv_prep: GlobalPagedNvfp4 requires head_dim == 128");
+        } else {
+            const int total_warps = p.num_tokens * (p.num_q_heads + p.num_kv_heads);
+            const int warps_per_cta = (p.num_tokens <= 8) ? 1 : 4;
+            const dim3 block(static_cast<unsigned int>(warps_per_cta * 32));
+            const dim3 grid(static_cast<unsigned int>((total_warps + warps_per_cta - 1) / warps_per_cta));
+            const bool is_half_split = (p.rope_layout == GqaRopeLayout::HalfSplit);
+
+            auto run_layout = [&]<bool kHalfSplit>() {
+                auto run = [&]<bool kW, bool kT>() {
+                    gqa_detail::launch_gqa_kernel(
+                        gqa_qkv_prep_d64_kernel<kKvMode, kHalfSplit, kW, kT>,
+                        grid, block, 0, stream, use_pdl,
+                        p.qkv_in, p.q_out, p.q_norm_weight, p.k_norm_weight,
+                        p.qkv_bias, p.rope_inv_freq, p.rope_concentration,
+                        p.k_chunk_out, p.v_chunk_out,
+                        p.positions, p.slot_ids, p.num_tokens, p.qkv_row_stride,
+                        p.num_q_heads, p.num_kv_heads, p.qk_norm_kind, p.qk_norm_eps,
+                        p.qk_norm_unit_offset, p.q_post_norm_scale, p.k_post_norm_scale,
+                        p.apply_rope, neg_two_log2_theta_over_d,
+                        p.swa_kv, p.paged_bf16_kv);
+                };
+                if (p.pdl_wait && p.pdl_trigger)       run.template operator()<true, true>();
+                else if (p.pdl_wait)                   run.template operator()<true, false>();
+                else if (p.pdl_trigger)                run.template operator()<false, true>();
+                else                                   run.template operator()<false, false>();
+            };
+            if (is_half_split) run_layout.template operator()<true>();
+            else               run_layout.template operator()<false>();
+        }
+    } else {
+        if constexpr (kKvMode == GqaKvMode::GlobalPagedNvfp4) {
+            throw std::invalid_argument(
+                "launch_gqa_qkv_prep: GlobalPagedNvfp4 requires head_dim == 128 without optional extensions");
         } else {
             const int total_heads = p.num_tokens * (p.num_q_heads + p.num_kv_heads);
             const dim3 grid(static_cast<unsigned int>(total_heads));
@@ -966,6 +1380,8 @@ inline void dispatch_qkv_prep_pdl(const GqaQkvPrepParams& p, cudaStream_t stream
                     gqa_qkv_prep_generic_kernel<kKvMode, kW, kT>,
                     grid, block, smem_bytes, stream, use_pdl,
                     p.qkv_in, p.q_out, p.q_norm_weight, p.k_norm_weight,
+                    p.qkv_bias, p.rope_inv_freq, p.rope_concentration,
+                    p.k_chunk_out, p.v_chunk_out,
                     p.positions, p.slot_ids, p.num_tokens, p.qkv_row_stride,
                     p.num_q_heads, p.num_kv_heads, p.head_dim, p.qk_norm_kind,
                     p.qk_norm_eps, p.qk_norm_unit_offset, p.q_post_norm_scale,
@@ -980,14 +1396,62 @@ inline void dispatch_qkv_prep_pdl(const GqaQkvPrepParams& p, cudaStream_t stream
     }
 }
 
+inline void dispatch_swa_ring_commit_tail_pdl(
+    const GqaSwaRingCommitTailParams& p, cudaStream_t stream) {
+    const auto& kv = p.swa_kv;
+    const bool vec128 = ((kv.head_dim & 7) == 0) &&
+                        prep_ptr_aligned16(p.k_chunk) &&
+                        prep_ptr_aligned16(p.v_chunk) &&
+                        prep_ptr_aligned16(kv.k_base) &&
+                        prep_ptr_aligned16(kv.v_base) &&
+                        ((kv.slot_stride_elems & 7) == 0) &&
+                        ((kv.layer_stride_elems & 7) == 0) &&
+                        ((kv.token_stride_elems & 7) == 0) &&
+                        ((kv.head_stride_elems & 7) == 0);
+
+    const int64_t units_per_head = vec128 ? (kv.head_dim >> 3) : kv.head_dim;
+    const int64_t max_units_per_seq =
+        static_cast<int64_t>(kv.window_size) * kv.num_kv_heads * units_per_head;
+    const int64_t max_blocks_needed = (max_units_per_seq + 255) / 256;
+    const int64_t cap_per_seq =
+        std::max<int64_t>(1, (2 * static_cast<int64_t>(kGqaSm120DefaultSms) + p.num_seqs - 1) / p.num_seqs);
+    const unsigned int blocks_x = static_cast<unsigned int>(
+        std::max<int64_t>(1, std::min<int64_t>(max_blocks_needed, cap_per_seq)));
+    const dim3 grid(blocks_x, static_cast<unsigned int>(p.num_seqs));
+    const dim3 block(256);
+    const bool use_pdl = p.pdl_wait || p.pdl_trigger;
+
+    auto run_vec = [&]<bool kVec128>() {
+        auto run = [&]<bool kW, bool kT>() {
+            gqa_detail::launch_gqa_kernel(
+                gqa_swa_ring_commit_tail_kernel<kVec128, kW, kT>,
+                grid, block, 0, stream, use_pdl,
+                p.k_chunk, p.v_chunk, p.cu_q_seqlens, p.seq_slot_ids,
+                p.seq_kv_lens, p.num_seqs, p.swa_kv);
+        };
+        if (p.pdl_wait && p.pdl_trigger)       run.template operator()<true, true>();
+        else if (p.pdl_wait)                   run.template operator()<true, false>();
+        else if (p.pdl_trigger)                run.template operator()<false, true>();
+        else                                   run.template operator()<false, false>();
+    };
+    if (vec128) run_vec.template operator()<true>();
+    else        run_vec.template operator()<false>();
+}
+
 } // namespace q4::engine::gqa_prep_detail
 
 namespace q4::engine {
 
 void launch_gqa_qkv_prep(const GqaQkvPrepParams& params, cudaStream_t stream) {
     if (params.num_tokens <= 0) return;
+    if ((params.k_chunk_out != nullptr) != (params.v_chunk_out != nullptr)) {
+        throw std::invalid_argument(
+            "launch_gqa_qkv_prep: k_chunk_out and v_chunk_out must both be null or both non-null");
+    }
+    const bool use_chunk_out =
+        (params.k_chunk_out != nullptr && params.v_chunk_out != nullptr);
     if (params.qkv_in == nullptr || params.q_out == nullptr ||
-        params.positions == nullptr || params.slot_ids == nullptr) {
+        params.positions == nullptr || (!use_chunk_out && params.slot_ids == nullptr)) {
         throw std::invalid_argument("launch_gqa_qkv_prep: null required pointer");
     }
     if (params.num_q_heads <= 0 || params.num_kv_heads <= 0 ||
@@ -1007,6 +1471,24 @@ void launch_gqa_qkv_prep(const GqaQkvPrepParams& params, cudaStream_t stream) {
         default:
             throw std::invalid_argument("launch_gqa_qkv_prep: unknown GqaKvMode");
     }
+}
+
+void launch_gqa_swa_ring_commit_tail(
+    const GqaSwaRingCommitTailParams& params, cudaStream_t stream) {
+    if (params.num_seqs <= 0) return;
+    if (params.k_chunk == nullptr || params.v_chunk == nullptr ||
+        params.cu_q_seqlens == nullptr || params.seq_slot_ids == nullptr ||
+        params.seq_kv_lens == nullptr ||
+        params.swa_kv.k_base == nullptr || params.swa_kv.v_base == nullptr) {
+        throw std::invalid_argument(
+            "launch_gqa_swa_ring_commit_tail: null required pointer");
+    }
+    if (params.swa_kv.window_size <= 0 || params.swa_kv.num_kv_heads <= 0 ||
+        params.swa_kv.head_dim <= 0) {
+        throw std::invalid_argument(
+            "launch_gqa_swa_ring_commit_tail: invalid SwaRingKvView geometry");
+    }
+    gqa_prep_detail::dispatch_swa_ring_commit_tail_pdl(params, stream);
 }
 
 } // namespace q4::engine

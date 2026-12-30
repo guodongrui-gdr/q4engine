@@ -82,6 +82,9 @@ int main(int argc, char** argv) {
     if (opts.mode == bench::BenchMode::Hy41) {
         return run_mode_dispatch(bench::run_hy41_mode);
     }
+    if (opts.mode == bench::BenchMode::GptOss) {
+        return run_mode_dispatch(bench::run_gptoss_mode);
+    }
     if (opts.mode == bench::BenchMode::MtpReal) {
         return run_mode_dispatch(bench::run_mtp_real_mode);
     }

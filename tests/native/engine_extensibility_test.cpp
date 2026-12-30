@@ -130,6 +130,17 @@ std::string build_muse_layer_types_json() {
     return out;
 }
 
+std::string build_gptoss_layer_types_json(size_t num_layers) {
+    std::string out = "[";
+    for (size_t i = 0; i < num_layers; ++i) {
+        if (i > 0) out += ",";
+        // Alternating even=sliding_attention, odd=full_attention.
+        out += ((i & 1u) == 0u) ? "\"sliding_attention\"" : "\"full_attention\"";
+    }
+    out += "]";
+    return out;
+}
+
 // -----------------------------------------------------------------------------
 // 1. ModelSpec & parse_model_spec_from_json
 // -----------------------------------------------------------------------------
@@ -1301,6 +1312,470 @@ void test_live_muse_glimmer_chat_adapter() {
     ++g_tests_run;
 }
 
+// -----------------------------------------------------------------------------
+// 10. ModelArchitecture::GptOss ModelSpec & real checkpoint loading
+// -----------------------------------------------------------------------------
+
+void test_gptoss_model_spec_parsing() {
+    // 10a. Preset fields on ModelSpec::gpt_oss_120b_mxfp4().
+    {
+        const ModelSpec spec = ModelSpec::gpt_oss_120b_mxfp4();
+        CHECK(spec.arch == ModelArchitecture::GptOss);
+        CHECK(model_architecture_name(ModelArchitecture::GptOss) == "gpt_oss");
+        CHECK(spec.model_type == "gpt_oss");
+        CHECK(spec.architecture_class == "GptOssForCausalLM");
+        CHECK(spec.vocab_size == 201088);
+        CHECK(spec.hidden_size == 2880);
+        CHECK(spec.intermediate_size == 2880);
+        CHECK(spec.num_hidden_layers == 36);
+        CHECK(spec.num_attention_heads == 64);
+        CHECK(spec.num_key_value_heads == 8);
+        CHECK(spec.head_dim == 64);
+        CHECK(spec.max_position_embeddings == 131072);
+        CHECK(spec.sliding_window == 128);
+        CHECK(spec.num_global_attention_layers == 18);
+        CHECK(spec.num_sliding_attention_layers == 18);
+        CHECK(spec.num_linear_attention_layers == 0);
+        CHECK(spec.bos_token_id == 199998);
+        CHECK(spec.eos_token_ids.size() == 3);
+        CHECK(contains_eos(spec.eos_token_ids, 200002));
+        CHECK(contains_eos(spec.eos_token_ids, 199999));
+        CHECK(contains_eos(spec.eos_token_ids, 200012));
+        CHECK(spec.quant_method == "mxfp4");
+        CHECK(spec.estimated_weight_vram_bytes == 65248815744ULL);
+        CHECK(spec.session_geometry.uses_resident_states == false);
+        CHECK(spec.session_geometry.page_tokens == 256);
+        CHECK(spec.session_geometry.compress_ratio == 1);
+        CHECK(spec.session_geometry.kv_page_bytes == 9437184ULL);
+        CHECK(spec.session_geometry.resident_state_bytes == 0ULL);
+        CHECK(spec.session_geometry.max_context_tokens == 131072);
+        CHECK(spec.moe.n_routed_experts == 128);
+        CHECK(spec.moe.n_shared_experts == 0);
+        CHECK(spec.moe.num_experts_per_tok == 4);
+        CHECK(spec.moe.moe_intermediate_size == 2880);
+        CHECK(std::abs(spec.moe.swiglu_limit - 7.0) < 1e-9);
+    }
+
+    // 10b. parse_model_architecture() aliases (case-insensitive).
+    for (std::string_view alias : {
+             "gpt_oss",
+             "gpt-oss",
+             "gpt_oss_120b",
+             "gpt-oss-120b",
+             "gpt-oss-20b",
+             "gpt_oss_20b",
+             "gptoss",
+             "GptOssForCausalLM",
+             "GPT_OSS",
+             "GPT-OSS-120B",
+         }) {
+        CHECK(parse_model_architecture(alias) == ModelArchitecture::GptOss);
+    }
+
+    // 10c. Synthetic gpt_oss 120B config.json parsing.
+    {
+        std::ostringstream oss;
+        oss << R"({
+            "architectures": ["GptOssForCausalLM"],
+            "model_type": "gpt_oss",
+            "vocab_size": 201088,
+            "hidden_size": 2880,
+            "intermediate_size": 2880,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "max_position_embeddings": 131072,
+            "sliding_window": 128,
+            "num_local_experts": 128,
+            "experts_per_token": 4,
+            "swiglu_limit": 7.0,
+            "eos_token_id": 200002,
+            "quantization_config": {
+                "quant_method": "mxfp4"
+            },
+            "layer_types": )"
+            << build_gptoss_layer_types_json(36) << R"(
+        })";
+        ModelSpec spec;
+        std::string err;
+        CHECK(parse_model_spec_from_json(oss.str(), spec, &err));
+        CHECK(err.empty());
+        CHECK(spec.arch == ModelArchitecture::GptOss);
+        CHECK(spec.model_type == "gpt_oss");
+        CHECK(spec.num_hidden_layers == 36);
+        CHECK(spec.num_global_attention_layers == 18);
+        CHECK(spec.num_sliding_attention_layers == 18);
+        CHECK(spec.num_linear_attention_layers == 0);
+        CHECK(spec.sliding_window == 128);
+        CHECK(spec.moe.n_routed_experts == 128);
+        CHECK(spec.moe.num_experts_per_tok == 4);
+        CHECK(spec.moe.moe_intermediate_size == 2880);
+        CHECK(std::abs(spec.moe.swiglu_limit - 7.0) < 1e-9);
+        CHECK(spec.quant_method == "mxfp4");
+        CHECK(spec.session_geometry.uses_resident_states == false);
+        CHECK(spec.session_geometry.page_tokens == 256);
+        CHECK(spec.session_geometry.compress_ratio == 1);
+        CHECK(spec.session_geometry.kv_page_bytes == 9437184ULL);
+        CHECK(spec.session_geometry.resident_state_bytes == 0ULL);
+        CHECK(contains_eos(spec.eos_token_ids, 200002));
+    }
+
+    // 10d. Synthetic gpt_oss 20B-like config without explicit layer_types falls back to half/half.
+    {
+        constexpr std::string_view kGptOss20bJson = R"({
+            "architectures": ["GptOssForCausalLM"],
+            "model_type": "gpt_oss",
+            "vocab_size": 201088,
+            "hidden_size": 2880,
+            "intermediate_size": 2880,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "max_position_embeddings": 131072,
+            "sliding_window": 128,
+            "num_local_experts": 32,
+            "num_experts_per_tok": 4,
+            "swiglu_limit": 7.0
+        })";
+        ModelSpec spec;
+        std::string err;
+        CHECK(parse_model_spec_from_json(kGptOss20bJson, spec, &err));
+        CHECK(err.empty());
+        CHECK(spec.arch == ModelArchitecture::GptOss);
+        CHECK(spec.num_hidden_layers == 24);
+        CHECK(spec.num_global_attention_layers == 12);
+        CHECK(spec.num_sliding_attention_layers == 12);
+        CHECK(spec.moe.n_routed_experts == 32);
+        CHECK(spec.moe.num_experts_per_tok == 4);
+        // 256 tokens * 12 global layers * 2 (K/V) * 8 kv_heads * 64 head_dim * 2 bytes = 6,291,456 B.
+        CHECK(spec.session_geometry.uses_resident_states == false);
+        CHECK(spec.session_geometry.kv_page_bytes == 6291456ULL);
+    }
+
+    ++g_tests_run;
+}
+
+void test_real_gptoss_checkpoint() {
+    std::filesystem::path dir = env_model_dir("Q4_GPTOSS_MODEL_DIR");
+    if (dir.empty()) {
+        dir = std::filesystem::path("/var/models/gpt-oss-120b");
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / "config.json", ec)) {
+        throw q4::test::TestSkip("gpt-oss-120b config.json absent");
+    }
+
+    ModelSpec spec;
+    std::string err;
+    CHECK(load_model_spec_from_dir(dir, spec, &err));
+    CHECK(err.empty());
+    CHECK(spec.arch == ModelArchitecture::GptOss);
+    CHECK(spec.vocab_size == 201088);
+    CHECK(spec.hidden_size == 2880);
+    CHECK(spec.intermediate_size == 2880);
+    CHECK(spec.num_hidden_layers == 36);
+    CHECK(spec.num_global_attention_layers == 18);
+    CHECK(spec.num_sliding_attention_layers == 18);
+    CHECK(spec.num_linear_attention_layers == 0);
+    CHECK(spec.num_attention_heads == 64);
+    CHECK(spec.num_key_value_heads == 8);
+    CHECK(spec.head_dim == 64);
+    CHECK(spec.sliding_window == 128);
+    CHECK(spec.moe.n_routed_experts == 128);
+    CHECK(spec.moe.num_experts_per_tok == 4);
+    CHECK(std::abs(spec.moe.swiglu_limit - 7.0) < 1e-9);
+    CHECK(spec.bos_token_id == 199998);
+    CHECK(spec.eos_token_ids.size() == 3);
+    CHECK(contains_eos(spec.eos_token_ids, 200002));
+    CHECK(contains_eos(spec.eos_token_ids, 199999));
+    CHECK(contains_eos(spec.eos_token_ids, 200012));
+    CHECK(spec.session_geometry.uses_resident_states == false);
+    CHECK(spec.session_geometry.page_tokens == 256);
+    CHECK(spec.session_geometry.kv_page_bytes == 9437184ULL);
+
+    ++g_tests_run;
+}
+
+// -----------------------------------------------------------------------------
+// 11. GPT-OSS Harmony prompt rendering & reasoning effort resolution
+// -----------------------------------------------------------------------------
+
+void test_gptoss_harmony_prompt_rendering() {
+    // 11a. Reasoning effort resolution across low/medium/high/default/off.
+    CHECK(resolve_gptoss_reasoning_effort("low") == "low");
+    CHECK(resolve_gptoss_reasoning_effort("medium") == "medium");
+    CHECK(resolve_gptoss_reasoning_effort("high") == "high");
+    CHECK(resolve_gptoss_reasoning_effort("") == "medium");
+    CHECK(resolve_gptoss_reasoning_effort("unknown") == "medium");
+    CHECK(resolve_gptoss_reasoning_effort("off") == "low");
+    CHECK(resolve_gptoss_reasoning_effort("none") == "low");
+    CHECK(resolve_gptoss_reasoning_effort("high", /*enable_thinking=*/false) == "low");
+
+    GptOssTemplateOptions opts{};
+    opts.cutoff_date = "2024-06";
+    opts.current_date = "2026-12-29";
+    opts.add_generation_prompt = true;
+
+    // 11b. System header + reasoning_effort low/medium/high.
+    for (std::string_view effort : {"low", "medium", "high"}) {
+        ChatCompletionRequest req{};
+        req.reasoning_effort = std::string(effort);
+        req.messages.push_back(ChatMessage{.role = "user", .content = "Hello"});
+        const std::string prompt = render_gptoss_chat_prompt(req, opts);
+        CHECK(prompt.starts_with("<|start|>system<|message|>"));
+        CHECK(prompt.find("Knowledge cutoff: 2024-06\n") != std::string::npos);
+        CHECK(prompt.find("Current date: 2026-12-29\n\n") != std::string::npos);
+        CHECK(prompt.find("Reasoning: " + std::string(effort) + "\n\n") != std::string::npos);
+        CHECK(prompt.find(
+                  "# Valid channels: analysis, commentary, final. Channel must be included for every message.") !=
+              std::string::npos);
+        CHECK(prompt.find("<|end|><|start|>user<|message|>Hello<|end|><|start|>assistant") !=
+              std::string::npos);
+        CHECK(prompt.ends_with("<|start|>assistant"));
+    }
+
+    // 11c. Developer instructions + TypeScript functions namespace + multi-turn CoT pruning + tool responses.
+    {
+        ToolDefinition weather{};
+        weather.name = "get_weather";
+        weather.raw_json =
+            R"({"type":"function","function":{"name":"get_weather","description":"Fetch local weather","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"days":{"type":"integer","default":3}},"required":["city"]}}})";
+
+        ToolDefinition ping{};
+        ping.name = "ping";
+        ping.raw_json =
+            R"({"type":"function","function":{"name":"ping","description":"Check health","parameters":{}}})";
+
+        ChatCompletionRequest req{};
+        req.reasoning_effort = "high";
+        req.tools = {weather, ping};
+        req.messages.push_back(ChatMessage{
+            .role = "developer",
+            .content = "Always answer concisely.",
+        });
+        req.messages.push_back(ChatMessage{
+            .role = "user",
+            .content = "Weather in Tokyo?",
+        });
+        // Earlier assistant turn with reasoning + tool call followed by a later final assistant turn:
+        // its analysis chain-of-thought must be pruned.
+        req.messages.push_back(ChatMessage{
+            .role = "assistant",
+            .content = "",
+            .reasoning_content = "OLD_COT_MUST_BE_PRUNED",
+            .tool_calls = {ToolCall{
+                .id = "call_1",
+                .type = "function",
+                .name = "get_weather",
+                .arguments = R"({"city":"Tokyo","days":2})",
+            }},
+        });
+        req.messages.push_back(ChatMessage{
+            .role = "tool",
+            .content = "Sunny 22C",
+            .tool_call_id = "call_1",
+        });
+        req.messages.push_back(ChatMessage{
+            .role = "assistant",
+            .content = "Tokyo is sunny and 22C.",
+        });
+        // Latest user turn with a tool call and tool response, no subsequent final answer yet:
+        // its analysis chain-of-thought must be preserved.
+        req.messages.push_back(ChatMessage{
+            .role = "user",
+            .content = "And Paris?",
+        });
+        req.messages.push_back(ChatMessage{
+            .role = "assistant",
+            .content = "",
+            .reasoning_content = "ACTIVE_COT_MUST_STAY",
+            .tool_calls = {ToolCall{
+                .id = "call_2",
+                .type = "function",
+                .name = "get_weather",
+                .arguments = R"({"city":"Paris"})",
+            }},
+        });
+        req.messages.push_back(ChatMessage{
+            .role = "tool",
+            .content = "Rainy 14C",
+            .tool_call_id = "call_2",
+        });
+
+        const std::string prompt = render_gptoss_chat_prompt(req, opts);
+        CHECK(prompt.find("Calls to these tools must go to the commentary channel: 'functions'.") !=
+              std::string::npos);
+        CHECK(prompt.find("<|start|>developer<|message|># Instructions\n\nAlways answer concisely.\n\n# Tools\n\n") !=
+              std::string::npos);
+        CHECK(prompt.find("namespace functions {") != std::string::npos);
+        CHECK(prompt.find("type get_weather = (_: {\n// City name\ncity: string,\ndays?: number, // default: 3,\n}) => any;") !=
+              std::string::npos);
+        CHECK(prompt.find("type ping = () => any;") != std::string::npos);
+        CHECK(prompt.find("} // namespace functions") != std::string::npos);
+
+        // CoT pruning vs preservation.
+        CHECK(prompt.find("OLD_COT_MUST_BE_PRUNED") == std::string::npos);
+        CHECK(prompt.find("<|start|>assistant<|channel|>analysis<|message|>ACTIVE_COT_MUST_STAY<|end|>") !=
+              std::string::npos);
+
+        // Tool call & tool response formatting.
+        CHECK(prompt.find("<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>") !=
+              std::string::npos);
+        CHECK(prompt.find("<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"Sunny 22C\"<|end|>") !=
+              std::string::npos);
+        CHECK(prompt.find("<|start|>assistant<|channel|>final<|message|>Tokyo is sunny and 22C.<|end|>") !=
+              std::string::npos);
+        CHECK(prompt.find("<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"Rainy 14C\"<|end|>") !=
+              std::string::npos);
+        CHECK(prompt.ends_with("<|start|>assistant"));
+    }
+
+    // 11d. add_generation_prompt=false emits <|return|> on final assistant message.
+    {
+        ChatCompletionRequest req{};
+        req.messages.push_back(ChatMessage{.role = "user", .content = "2+2?"});
+        req.messages.push_back(ChatMessage{
+            .role = "assistant",
+            .content = "4",
+            .reasoning_content = "Simple sum.",
+        });
+        GptOssTemplateOptions no_gen = opts;
+        no_gen.add_generation_prompt = false;
+        no_gen.omit_current_date = true;
+        const std::string prompt = render_gptoss_chat_prompt(req, no_gen);
+        CHECK(prompt.find("Current date:") == std::string::npos);
+        CHECK(prompt.find("<|start|>assistant<|channel|>analysis<|message|>Simple sum.<|end|>") !=
+              std::string::npos);
+        CHECK(prompt.ends_with("<|start|>assistant<|channel|>final<|message|>4<|return|>"));
+    }
+
+    ++g_tests_run;
+}
+
+// -----------------------------------------------------------------------------
+// 12. Live GPT-OSS Harmony ChatAdapter & GptOssHarmonyStreamParser
+// -----------------------------------------------------------------------------
+
+void test_live_gptoss_harmony_adapter() {
+    std::filesystem::path dir = env_model_dir("Q4_GPTOSS_MODEL_DIR");
+    if (dir.empty()) {
+        dir = std::filesystem::path("/var/models/gpt-oss-120b");
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / "config.json", ec) ||
+        !std::filesystem::exists(dir / "tokenizer.json", ec)) {
+        throw q4::test::TestSkip("gpt-oss-120b config.json or tokenizer.json absent");
+    }
+
+    ModelSpec spec;
+    std::string err;
+    CHECK(load_model_spec_from_dir(dir, spec, &err));
+    CHECK(err.empty());
+
+    std::unique_ptr<IChatTokenizerAdapter> adapter = create_chat_adapter(spec, dir, &err);
+    CHECK(adapter != nullptr);
+    CHECK(err.empty());
+    CHECK(adapter->is_loaded());
+    CHECK(adapter->adapter_name() == "gpt_oss");
+    CHECK(adapter->architecture() == ModelArchitecture::GptOss);
+
+    // 12a. Stop tokens: {200002, 199999, 200012}; <|end|> (200007) is NOT EOS.
+    const std::vector<int32_t> stops = adapter->stop_token_ids();
+    CHECK(contains_eos(stops, 200002));
+    CHECK(contains_eos(stops, 199999));
+    CHECK(contains_eos(stops, 200012));
+    CHECK(adapter->is_eos_token(200002));
+    CHECK(adapter->is_eos_token(199999));
+    CHECK(adapter->is_eos_token(200012));
+    CHECK(!adapter->is_eos_token(200007));
+
+    // 12b. encode_chat_request matches render_gptoss_chat_prompt().
+    ToolDefinition weather{};
+    weather.name = "get_weather";
+    weather.raw_json =
+        R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}})";
+    weather.param_types = {
+        {"city", "string"},
+        {"days", "integer"},
+    };
+    const std::vector<ToolDefinition> tools = {weather};
+
+    ChatCompletionRequest req{};
+    req.reasoning_effort = "medium";
+    req.tools = tools;
+    req.messages.push_back(ChatMessage{.role = "developer", .content = "Be helpful."});
+    req.messages.push_back(ChatMessage{.role = "user", .content = "Check Tokyo weather."});
+
+    std::vector<int32_t> encoded32;
+    adapter->encode_chat_request(req, encoded32, spec.vocab_size);
+    CHECK(!encoded32.empty());
+    std::vector<int64_t> encoded64;
+    encoded64.reserve(encoded32.size());
+    for (int32_t id : encoded32) {
+        CHECK(id >= 0 && static_cast<size_t>(id) < spec.vocab_size);
+        encoded64.push_back(static_cast<int64_t>(id));
+    }
+    const std::string decoded = adapter->decode(encoded64, /*skip_special=*/false);
+    CHECK(decoded == render_gptoss_chat_prompt(req));
+
+    // 12c. Harmony stream parser: analysis -> reasoning_delta, final -> content_delta,
+    //      commentary to=functions.<name> ... <|call|> -> ToolCall, plus UTF-8 multi-byte safety.
+    {
+        const std::string utf8_reasoning = "思考：查询东京天气 🌤️ 和多字节测试";
+        const std::string utf8_final = "完成！东京晴朗 🚀✨。";
+        const std::string stream_text =
+            "<|channel|>analysis<|message|>" + utf8_reasoning + "<|end|>"
+            "<|start|>assistant to=functions.get_weather<|channel|>commentary<|constrain|>json<|message|>"
+            "{\"city\":\"Tokyo\",\"days\":3}<|call|>"
+            "<|start|>assistant<|channel|>final<|message|>" + utf8_final + "<|return|>";
+
+        const std::vector<int64_t> ids = adapter->encode(stream_text, /*parse_special=*/true);
+        CHECK(!ids.empty());
+        CHECK(ids.back() == 200002); // <|return|>
+
+        std::unique_ptr<IChatStreamParser> parser =
+            adapter->make_chat_stream_parser(tools, "medium", /*call_group_id=*/42);
+        CHECK(parser != nullptr);
+
+        std::string streamed_reasoning;
+        std::string streamed_content;
+        size_t tool_events = 0;
+        const IChatStreamParser::EventFn emit = [&](const ChatStreamEvent& ev) -> bool {
+            if (!ev.reasoning_delta.empty()) streamed_reasoning.append(ev.reasoning_delta);
+            if (!ev.content_delta.empty()) streamed_content.append(ev.content_delta);
+            if (ev.tool_call != nullptr) ++tool_events;
+            return true;
+        };
+
+        for (size_t i = 0; i + 1 < ids.size(); ++i) {
+            CHECK(parser->push_token(static_cast<int32_t>(ids[i]), emit));
+        }
+        parser->flush(emit);
+
+        // Verify zero U+FFFD replacement characters in streamed multi-byte UTF-8 output.
+        const std::string kReplacementChar = "\xEF\xBF\xBD";
+        CHECK(streamed_reasoning.find(kReplacementChar) == std::string::npos);
+        CHECK(streamed_content.find(kReplacementChar) == std::string::npos);
+
+        CHECK(parser->reasoning_text() == utf8_reasoning);
+        CHECK(streamed_reasoning == utf8_reasoning);
+        CHECK(parser->content_text() == utf8_final);
+        CHECK(streamed_content == utf8_final);
+        CHECK(parser->tool_parse_failures() == 0);
+        CHECK(!parser->has_unclosed_tool_call());
+        CHECK(tool_events == 1);
+        CHECK(parser->tool_calls().size() == 1);
+        CHECK(parser->tool_calls()[0].id == "call_42_0");
+        CHECK(parser->tool_calls()[0].type == "function");
+        CHECK(parser->tool_calls()[0].name == "get_weather");
+        CHECK(parser->tool_calls()[0].arguments == "{\"city\":\"Tokyo\",\"days\":3}");
+    }
+
+    ++g_tests_run;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1316,5 +1791,9 @@ int main(int argc, char** argv) {
     runner.run("test_muse_glimmer_prompt_rendering", test_muse_glimmer_prompt_rendering);
     runner.run("test_parse_atem_function_calls", test_parse_atem_function_calls);
     runner.run("test_live_muse_glimmer_chat_adapter", test_live_muse_glimmer_chat_adapter);
+    runner.run("test_gptoss_model_spec_parsing", test_gptoss_model_spec_parsing);
+    runner.run("test_real_gptoss_checkpoint", test_real_gptoss_checkpoint);
+    runner.run("test_gptoss_harmony_prompt_rendering", test_gptoss_harmony_prompt_rendering);
+    runner.run("test_live_gptoss_harmony_adapter", test_live_gptoss_harmony_adapter);
     return runner.finish();
 }

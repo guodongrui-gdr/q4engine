@@ -45,6 +45,7 @@ std::string_view mode_name(BenchMode m) noexcept {
         case BenchMode::MixedTemp: return "mixed-temp";
         case BenchMode::Muse: return "muse";
         case BenchMode::Hy41: return "hy41";
+        case BenchMode::GptOss: return "gptoss";
     }
     return "all";
 }
@@ -327,9 +328,10 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
             else if (ms == "mixed-temp") opts.mode = BenchMode::MixedTemp;
             else if (ms == "muse") opts.mode = BenchMode::Muse;
             else if (ms == "hy41") opts.mode = BenchMode::Hy41;
+            else if (ms == "gptoss") opts.mode = BenchMode::GptOss;
             else {
                 err = "invalid --mode: " + std::string(ms) +
-                      " (expected all|cold|incremental|decode|mtp-real|dflash-real|hybrid-spec|multi-concurrency-soak|mixed-temp|muse|hy41)";
+                      " (expected all|cold|incremental|decode|mtp-real|dflash-real|hybrid-spec|multi-concurrency-soak|mixed-temp|muse|hy41|gptoss)";
                 return false;
             }
         } else if (arg == "--mtp-depth") {
@@ -543,7 +545,8 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
         return true;
     }
     if (!opts.model_dir_explicit &&
-        opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41) {
+        opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41 &&
+        opts.mode != BenchMode::GptOss) {
         if (const char* env_model = std::getenv("Q4_MODEL_DIR");
             env_model != nullptr && env_model[0] != '\0') {
             opts.model_dir = env_model;
@@ -560,6 +563,7 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
     bool dflash_model_from_env = false;
     if (!opts.dflash_model_dir_explicit &&
         opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41 &&
+        opts.mode != BenchMode::GptOss &&
         opts.mtp_depth == 0) {
         if (const char* env_dflash = std::getenv("Q4_DFLASH_MODEL_DIR");
             env_dflash != nullptr && env_dflash[0] != '\0') {
@@ -571,8 +575,9 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
     if (dflash_model_from_env && (!opts.model_dir.empty() || !opts.architecture.empty())) {
         const ModelSpec spec = resolve_model_spec(opts.model_dir, opts.architecture);
         if (spec.arch == ModelArchitecture::Hy41Flash ||
-            spec.arch == ModelArchitecture::MuseGlimmer) {
-            // Do not inherit Q4_DFLASH_MODEL_DIR into Hy4.1 or Muse unless explicitly passed.
+            spec.arch == ModelArchitecture::MuseGlimmer ||
+            spec.arch == ModelArchitecture::GptOss) {
+            // Do not inherit Q4_DFLASH_MODEL_DIR into Hy4.1, Muse, or gpt-oss unless explicitly passed.
             opts.dflash_model_dir.clear();
             opts.dflash_model_dir_explicit = false;
         }
@@ -631,7 +636,8 @@ bool parse_bench_args(int argc, char** argv, BenchOptions& opts, std::string& er
         return false;
     }
     if (!opts.dry_run && opts.model_dir.empty() &&
-        opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41) {
+        opts.mode != BenchMode::Muse && opts.mode != BenchMode::Hy41 &&
+        opts.mode != BenchMode::GptOss) {
         err = "missing model directory: pass --model <dir> or set Q4_MODEL_DIR";
         return false;
     }
@@ -650,7 +656,7 @@ void print_usage(std::ostream& os) {
     const BenchOptions def{};
     os << "Usage: q4_bench [options]\n"
        << "  --dry-run                     Run CPU-only simulation sweep (no GPU)\n"
-       << "  --mode <all|cold|incremental|decode|mtp-real|dflash-real|hybrid-spec|multi-concurrency-soak|mixed-temp|muse|hy41>\n"
+       << "  --mode <all|cold|incremental|decode|mtp-real|dflash-real|hybrid-spec|multi-concurrency-soak|mixed-temp|muse|hy41|gptoss>\n"
        << "                                Benchmark suite selection (default: all; dflash-real aliases mtp-real with --dflash-model)\n"
        << "  --json                        Emit JSON report (and JSON error envelopes on failure)\n"
        << "  --profile-stages              Collect per-stage CUDA-Event micro-profile breakdown (live CUDA mode)\n"
@@ -664,7 +670,7 @@ void print_usage(std::ostream& os) {
        << "  --dflash-block-size <2..16>   DFlash2 speculative block size (default: " << def.dflash_block_size << ")\n"
        << "  --kv-cache-dtype <bf16|nvfp4|fp8> Global KV cache dtype (nvfp4 for Muse, fp8 for Hy4.1; default: " << def.kv_cache_dtype << ")\n"
        << "  --decode-steps <N>            Decode steps per concurrency point (default: " << def.decode_steps << ")\n"
-       << "  --batches <csv>               Batch sizes for decode/soak sweep (default: 1,2,4,8,16,32; mtp-real/dflash-real: 1,4,8,16; hy41: 1,2,4)\n"
+       << "  --batches <csv>               Batch sizes for decode/soak sweep (default: 1,2,4,8,16,32; mtp-real/dflash-real: 1,4,8,16; hy41: 1,2,4; gptoss: 1,2,4,8,16,32,64)\n"
        << "  --cold-lens <csv>             Custom prompt lengths for cold prefill (supports K/M suffixes, e.g. 132096,175104,147456)\n"
        << "  --inc-history-lens <csv>      History lengths for incremental prefill (supports K/M suffixes, e.g. 64K,128K,256K,512K)\n"
        << "  --inc-append-lens <csv>       Append lengths for incremental prefill (supports K/M suffixes; Cartesian product with --inc-history-lens)\n"

@@ -244,6 +244,54 @@ void derive_session_geometry(ModelSpec& spec) noexcept {
             }
             break;
         }
+        case ModelArchitecture::GptOss: {
+            const size_t fallback_global =
+                spec.num_hidden_layers >= 2 ? (spec.num_hidden_layers / 2u)
+                                            : (spec.num_hidden_layers > 0 ? 1u : 18u);
+            const size_t global_layers =
+                spec.num_global_attention_layers > 0 ? spec.num_global_attention_layers
+                                                     : fallback_global;
+            const size_t kv_heads = spec.num_key_value_heads > 0 ? spec.num_key_value_heads : 8u;
+            const size_t hdim = spec.head_dim > 0 ? spec.head_dim : 64u;
+            // BF16 full-attention KV cache per 256-token page (9,437,184 B for 120B).
+            const size_t page_bytes = kPurePageTokens * global_layers * 2u * kv_heads * hdim * 2u;
+            spec.session_geometry = SessionGeometrySpec::pure_attention(
+                kPurePageTokens, page_bytes, max_ctx);
+            if (spec.estimated_weight_vram_bytes == 0) {
+                const size_t moe_inter = spec.moe.moe_intermediate_size > 0
+                                             ? spec.moe.moe_intermediate_size
+                                             : spec.intermediate_size;
+                if (spec.num_hidden_layers == 36 && spec.moe.n_routed_experts == 128 &&
+                    spec.hidden_size == 2880 && spec.intermediate_size == 2880 &&
+                    spec.vocab_size == 201088) {
+                    spec.estimated_weight_vram_bytes = 65248815744ULL;
+                } else {
+                    const size_t num_layers =
+                        spec.num_hidden_layers > 0 ? spec.num_hidden_layers : 36u;
+                    const size_t attn_heads =
+                        spec.num_attention_heads > 0 ? spec.num_attention_heads : 64u;
+                    const size_t num_experts =
+                        spec.moe.n_routed_experts > 0 ? spec.moe.n_routed_experts : 1u;
+                    // Embeddings, lm_head, attention, routers, and MoE biases are stored in BF16;
+                    // routed expert projections use MXFP4 (0.5 bytes/weight + 1 scale byte / 32).
+                    const size_t bf16_embed = 2u * spec.vocab_size * spec.hidden_size * 2u;
+                    const size_t bf16_attn =
+                        num_layers * spec.hidden_size * (2u * attn_heads + 2u * kv_heads) * hdim *
+                        2u;
+                    const size_t bf16_router = num_layers * spec.hidden_size * num_experts * 2u;
+                    const size_t bf16_moe_bias =
+                        num_layers * num_experts * (2u * moe_inter + spec.hidden_size) * 2u;
+                    const double mxfp4_moe =
+                        static_cast<double>(num_layers) * static_cast<double>(num_experts) * 3.0 *
+                        static_cast<double>(spec.hidden_size) * static_cast<double>(moe_inter) *
+                        (17.0 / 32.0);
+                    spec.estimated_weight_vram_bytes =
+                        bf16_embed + bf16_attn + bf16_router + bf16_moe_bias +
+                        static_cast<size_t>(mxfp4_moe);
+                }
+            }
+            break;
+        }
         case ModelArchitecture::GenericDense:
         case ModelArchitecture::GenericMoe:
         case ModelArchitecture::Unknown: {
@@ -283,6 +331,11 @@ void apply_architecture_override(ModelSpec& spec, ModelArchitecture arch) {
         if (spec.architecture_class.empty()) {
             spec.architecture_class = "HYV4FlashForConditionalGeneration";
         }
+    } else if (arch == ModelArchitecture::GptOss) {
+        spec.model_type = "gpt_oss";
+        if (spec.architecture_class.empty()) {
+            spec.architecture_class = "GptOssForCausalLM";
+        }
     } else if (arch == ModelArchitecture::GenericDense) {
         if (spec.model_type.empty() || spec.model_type == "qwen4_moe") {
             spec.model_type = "generic_dense";
@@ -302,6 +355,7 @@ std::string_view model_architecture_name(ModelArchitecture arch) noexcept {
         case ModelArchitecture::Qwen4Moe: return "qwen4_moe";
         case ModelArchitecture::MuseGlimmer: return "muse_glimmer";
         case ModelArchitecture::Hy41Flash: return "hy_v4_flash";
+        case ModelArchitecture::GptOss: return "gpt_oss";
         case ModelArchitecture::GenericDense: return "generic_dense";
         case ModelArchitecture::GenericMoe: return "generic_moe";
         case ModelArchitecture::Unknown: return "unknown";
@@ -330,6 +384,16 @@ ModelArchitecture parse_model_architecture(std::string_view name) noexcept {
         ascii_iequals(name, "hyv4flashforconditionalgeneration") ||
         ascii_iequals(name, "hyv4flashforcausallm")) {
         return ModelArchitecture::Hy41Flash;
+    }
+    if (ascii_iequals(name, "gpt_oss") ||
+        ascii_iequals(name, "gpt-oss") ||
+        ascii_iequals(name, "gpt_oss_120b") ||
+        ascii_iequals(name, "gpt-oss-120b") ||
+        ascii_iequals(name, "gpt-oss-20b") ||
+        ascii_iequals(name, "gpt_oss_20b") ||
+        ascii_iequals(name, "gptoss") ||
+        ascii_iequals(name, "gptossforcausallm")) {
+        return ModelArchitecture::GptOss;
     }
     if (ascii_iequals(name, "generic_moe") ||
         ascii_iequals(name, "qwen3_moe") ||
@@ -542,6 +606,38 @@ ModelSpec ModelSpec::hy41_flash_int4() {
     return s;
 }
 
+ModelSpec ModelSpec::gpt_oss_120b_mxfp4() {
+    ModelSpec s{};
+    s.arch = ModelArchitecture::GptOss;
+    s.model_type = "gpt_oss";
+    s.architecture_class = "GptOssForCausalLM";
+    s.vocab_size = 201088;
+    s.hidden_size = 2880;
+    s.intermediate_size = 2880;
+    s.num_hidden_layers = 36;
+    s.num_attention_heads = 64;
+    s.num_key_value_heads = 8;
+    s.head_dim = 64;
+    s.max_position_embeddings = 131072;
+    s.sliding_window = 128;
+    s.num_global_attention_layers = 18;
+    s.num_sliding_attention_layers = 18;
+    s.num_linear_attention_layers = 0;
+    s.bos_token_id = 199998;
+    s.eos_token_ids = {200002, 199999, 200012};
+    s.quant_method = "mxfp4";
+    s.estimated_weight_vram_bytes = 65248815744ULL;
+    // BF16 global KV per 256-token page: 256 * 18 * 2 * 8 * 64 * 2 = 9,437,184 B.
+    s.session_geometry = SessionGeometrySpec::pure_attention(256, 9437184ULL, 131072);
+
+    s.moe.n_routed_experts = 128;
+    s.moe.n_shared_experts = 0;
+    s.moe.num_experts_per_tok = 4;
+    s.moe.moe_intermediate_size = 2880;
+    s.moe.swiglu_limit = 7.0;
+    return s;
+}
+
 std::vector<std::string> load_safetensors_index_shards(const std::filesystem::path& path) {
     std::string text, error;
     if (!read_text_file(path, text, &error)) throw std::runtime_error(error);
@@ -611,6 +707,21 @@ bool parse_model_spec_from_json(std::string_view config_json,
         spec.arch = parse_model_architecture(spec.architecture_class);
     }
     if (spec.arch == ModelArchitecture::Unknown) {
+        if (const json::Value* archs = root.find("architectures");
+            archs != nullptr && archs->is_array()) {
+            for (const auto& elem : *archs->as_array()) {
+                if (const std::string* cls = elem.as_string()) {
+                    const ModelArchitecture parsed = parse_model_architecture(*cls);
+                    if (parsed != ModelArchitecture::Unknown) {
+                        spec.arch = parsed;
+                        spec.architecture_class = *cls;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (spec.arch == ModelArchitecture::Unknown) {
         std::string text_type;
         if (get_string_field(text_cfg, "model_type", text_type)) {
             spec.arch = parse_model_architecture(text_type);
@@ -639,6 +750,13 @@ bool parse_model_spec_from_json(std::string_view config_json,
         if (!mtype.empty()) spec.model_type = mtype;
         if (!acls.empty()) spec.architecture_class = acls;
         spec.estimated_weight_vram_bytes = 0; // 读完实际配置后再重新计算预算
+    } else if (spec.arch == ModelArchitecture::GptOss) {
+        const std::string mtype = spec.model_type;
+        const std::string acls = spec.architecture_class;
+        spec = ModelSpec::gpt_oss_120b_mxfp4();
+        if (!mtype.empty()) spec.model_type = mtype;
+        if (!acls.empty()) spec.architecture_class = acls;
+        spec.estimated_weight_vram_bytes = 0; // re-evaluate after reading actual dimensions
     } else {
         spec.vocab_size = 0;
         spec.hidden_size = 0;
@@ -709,6 +827,15 @@ bool parse_model_spec_from_json(std::string_view config_json,
             spec.num_global_attention_layers = full_cnt;
             spec.num_sliding_attention_layers = sliding_cnt;
             spec.num_linear_attention_layers = linear_cnt;
+        }
+    } else if (spec.arch == ModelArchitecture::GptOss) {
+        if (spec.num_hidden_layers > 0 &&
+            (spec.num_global_attention_layers + spec.num_sliding_attention_layers) !=
+                spec.num_hidden_layers) {
+            spec.num_global_attention_layers = spec.num_hidden_layers / 2u;
+            spec.num_sliding_attention_layers =
+                spec.num_hidden_layers - spec.num_global_attention_layers;
+            spec.num_linear_attention_layers = 0;
         }
     } else if (spec.arch == ModelArchitecture::GenericDense ||
                spec.arch == ModelArchitecture::GenericMoe) {
@@ -805,8 +932,13 @@ bool parse_model_spec_from_json(std::string_view config_json,
         }
     }
     (void)get_size_field(text_cfg, "n_shared_experts", spec.moe.n_shared_experts);
-    (void)get_size_field(text_cfg, "num_experts_per_tok", spec.moe.num_experts_per_tok);
-    (void)get_size_field(text_cfg, "moe_intermediate_size", spec.moe.moe_intermediate_size);
+    if (!get_size_field(text_cfg, "num_experts_per_tok", spec.moe.num_experts_per_tok)) {
+        (void)get_size_field(text_cfg, "experts_per_token", spec.moe.num_experts_per_tok);
+    }
+    if (!get_size_field(text_cfg, "moe_intermediate_size", spec.moe.moe_intermediate_size) &&
+        spec.arch == ModelArchitecture::GptOss && spec.intermediate_size > 0) {
+        spec.moe.moe_intermediate_size = spec.intermediate_size;
+    }
     (void)get_size_field(text_cfg, "routed_expert_hidden_size", spec.moe.routed_expert_hidden_size);
     (void)get_size_field(text_cfg, "first_k_dense_replace", spec.moe.first_k_dense_replace);
     (void)get_double_field(text_cfg, "routed_scaling_factor", spec.moe.routed_scaling_factor);
@@ -915,7 +1047,8 @@ bool load_model_spec_from_dir(const std::filesystem::path& model_dir,
     }
     spec.model_dir = model_dir.string();
 
-    // Optionally merge generation_config.json eos_token_id (e.g. Muse Glimmer [200001, 200008]).
+    // Optionally merge generation_config.json eos_token_id and bos_token_id
+    // (for example Muse Glimmer [200001, 200008] or gpt-oss [200002, 199999, 200012]).
     const std::filesystem::path gen_path = model_dir / "generation_config.json";
     if (std::filesystem::exists(gen_path)) {
         std::string gen_text;
@@ -923,6 +1056,10 @@ bool load_model_spec_from_dir(const std::filesystem::path& model_dir,
             json::Value gen_root;
             if (json::parse(gen_text, gen_root) && gen_root.is_object()) {
                 extract_eos_token_ids(gen_root, spec.eos_token_ids, /*clear_first=*/false);
+                int32_t gen_bos = -1;
+                if (get_i32_field(gen_root, "bos_token_id", gen_bos) && gen_bos >= 0) {
+                    spec.bos_token_id = gen_bos;
+                }
             }
         }
     }
@@ -958,6 +1095,9 @@ ModelSpec resolve_model_spec(const std::filesystem::path& model_dir,
                 spec.model_dir = model_dir.string();
             } else if (!has_config && ov == ModelArchitecture::Hy41Flash) {
                 spec = ModelSpec::hy41_flash_int4();
+                spec.model_dir = model_dir.string();
+            } else if (!has_config && ov == ModelArchitecture::GptOss) {
+                spec = ModelSpec::gpt_oss_120b_mxfp4();
                 spec.model_dir = model_dir.string();
             } else {
                 apply_architecture_override(spec, ov);

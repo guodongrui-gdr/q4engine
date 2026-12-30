@@ -2592,6 +2592,8 @@ int main(int argc, char** argv) {
     scfg.default_sampling = std::move(defaults);
     if (backend->model_spec().arch == ModelArchitecture::Hy41Flash) {
         scfg.max_model_len = hy41_serving_context_limit(*backend);
+    } else if (backend->model_spec().arch == ModelArchitecture::GptOss) {
+        scfg.max_model_len = backend->model_spec().max_position_embeddings;
     }
     HttpServer server(scfg);
     if (!admin_key.empty()) {
